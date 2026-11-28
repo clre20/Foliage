@@ -19,6 +19,23 @@
 
 測試用 `-Dfoliage.serial-mode=false` 可以關閉（之後只有標示 folia-supported 的插件能載入）。相容層的回歸測試插件在 [tools/compat-test](tools/compat-test)。
 
+## 光錐區域（階段 B，預設關閉）
+在 `config/paper-global.yml` 打開（改完要重開服）：
+```yaml
+threaded-regions:
+  light-cone:
+    enabled: true            # 啟用光錐區域
+    section-exponent: 2      # 區段大小：2 = 4×4 區塊（關閉時用 grid-exponent）
+    lookahead-ticks: 20      # 實體速度往前推算幾 tick
+    buffer-blocks: 32        # 推算距離再加幾格
+    decouple-after: 5        # 連續幾次更新都不需要那麼遠，才縮回去（避免反覆合併拆開）
+    update-interval-ticks: 20
+```
+- 區段縮成 4×4 區塊，玩家分散時能分出更多區域。
+- 區段裡有快速移動的實體（例如 TNT、大砲、礦車）時，區段的範圍會往外延伸「速度 × lookahead + buffer」，讓它在 lookahead 內可能碰到的區域先合併；最遠不超過模擬距離。實體慢下來後，連續 decouple-after 次更新都不需要時才縮回，區域再拆開。
+- 一般玩家走路、鞘翅飛行不會觸發延伸（速度不夠）。
+- `/foliage` 的「光錐區域」一行顯示區段大小、正在延伸的區段數與最遠延伸距離、最快實體速度、累計合併與解耦次數。
+
 ## 下載與安裝
 1. 到 [Releases](https://github.com/clre20/Foliage/releases) 下載 `Foliage-<Minecraft 版本>-<build>.jar`，例如 `Foliage-26.3-12.jar`。
 2. 取代原本的 Paper jar，啟動參數不變（需要 Java 25）。
