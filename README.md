@@ -47,7 +47,7 @@ threaded-regions:
 | `/version` | 顯示 Foliage 版本，並向 GitHub Releases 比對同一個 Minecraft 版本的最新 build（結果快取 10 分鐘） |
 | `/foliage` | 狀態總覽：模式、可用 CPU（含容器額度）、執行緒數、伺服器 tick 時間、時空（區域）數與每個時空平均人數、體感 TPS（玩家所在區域依人數平均）、卡頓玩家比例（所在區域低於 15 TPS）、第 1／5／10／20 差的區域 TPS，以及光錐區域、CPU 綁定、區域內實體平行的狀態。權限 `foliage.command.status`（預設 OP） |
 | `/foliage threads` | 目前所有執行緒依名稱分組統計（前 20 組） |
-| `/foliage plugins [插件]` | 插件分析（階段 C）：開服後在背景讀每個插件的位元組碼（依 jar 的 SHA-256 快取），分成「可平行（已支援 Folia）」「可平行（各自加鎖）」「需排隊（全域鎖）」三類並列出原因；檔案在 `foliage/analysis/`（summary.txt 與 plugins/ 各插件一份）。目前只分析，不改變執行方式 |
+| `/foliage plugins [插件]` | 插件分析（階段 C）：開服後在背景讀每個插件的位元組碼（依 jar 的 SHA-256 快取），每個事件處理各自沿呼叫圖分類成「不需鎖／自己的插件鎖／自己＋被呼叫插件的鎖／全域鎖」並列出原因，插件整體再分成「可平行（已支援 Folia）」「可平行（各自加鎖）」「需排隊（全域鎖）」；檔案在 `foliage/analysis/`。`threaded-regions.plugin-locks.enabled: true` 時，事件處理與排程任務執行時會照分類加鎖（預設關閉；單執行緒模式下不會互搶，只用來量成本） |
 | `/tps` | 區域健康報告（Folia 原有），另加體感 TPS、卡頓玩家比例與最差區域 TPS。權限 `bukkit.command.tps` |
 
 開服時也會非同步檢查一次；兩者都可用 `paper-global.yml` 的 `update-checker.enabled` 關閉。
