@@ -1,0 +1,399 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clre20 <167730039+clre20@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 20:02:56 +0800
+Subject: [PATCH] Serial mode vanilla commands, functions and schedule
+
+
+diff --git a/io/papermc/paper/threadedregions/RegionizedServer.java b/io/papermc/paper/threadedregions/RegionizedServer.java
+index 6906d60e0e9130c54ce412c0f55641f61be923ae..ac5ed07c1d64f75c78dc707b180ce0e56a3cdc89 100644
+--- a/io/papermc/paper/threadedregions/RegionizedServer.java
++++ b/io/papermc/paper/threadedregions/RegionizedServer.java
+@@ -269,6 +269,11 @@ public final class RegionizedServer {
+ 
+         // commands
+         ((DedicatedServer)MinecraftServer.getServer()).handleConsoleInputs();
++        // Foliage start - serial mode: datapack #tick / #load functions and /schedule run on the global tick, like Paper's main thread
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) {
++            MinecraftServer.getServer().getFunctions().tick();
++        }
++        // Foliage end - serial mode
+ 
+         // needs
+         // player ping sample
+@@ -436,6 +441,11 @@ public final class RegionizedServer {
+     private void tickTime(final ServerLevel world, final long tickCount) {
+         if (world.tickTime) {
+             world.serverLevelData.setGameTime(world.serverLevelData.getGameTime() + tickCount);
++            // Foliage start - serial mode: /schedule timers per level, like Paper (Folia leaves them unticked)
++            if (io.github.clre20.foliage.compat.SerialMode.ENABLED) {
++                world.scheduledEvents.tick(MinecraftServer.getServer(), world.serverLevelData.getGameTime());
++            }
++            // Foliage end - serial mode
+         }
+     }
+ 
+diff --git a/net/minecraft/commands/Commands.java b/net/minecraft/commands/Commands.java
+index 8db0bf6c5500fab0b278a9afdf8c2c161097a5d3..9ef9139941ca55ac585ba2cc50a3af6fb63411c7 100644
+--- a/net/minecraft/commands/Commands.java
++++ b/net/minecraft/commands/Commands.java
+@@ -206,16 +206,16 @@ public class Commands {
+         AdvancementCommands.register(this.dispatcher);
+         AttributeCommand.register(this.dispatcher, context);
+         ExecuteCommand.register(this.dispatcher, context);
+-        //BossBarCommands.register(this.dispatcher, context); // Folia - region threading - TODO
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) BossBarCommands.register(this.dispatcher, context); // Foliage - serial mode: registered like Paper // Folia - region threading - TODO
+         ClearInventoryCommands.register(this.dispatcher, context);
+-        //CloneCommands.register(this.dispatcher, context); // Folia - region threading - TODO
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) CloneCommands.register(this.dispatcher, context); // Foliage - serial mode: registered like Paper // Folia - region threading - TODO
+         //ComputeCommand.register(this.dispatcher, context); // Folia - region threading - TODO
+         DamageCommand.register(this.dispatcher, context);
+-        //DataCommands.register(this.dispatcher, context); // Folia - region threading - TODO
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) DataCommands.register(this.dispatcher, context); // Foliage - serial mode: registered like Paper // Folia - region threading - TODO
+         //DataPackCommand.register(this.dispatcher, context); // Folia - region threading - TODO
+         //DebugCommand.register(this.dispatcher); // Folia - region threading - TODO
+         DefaultGameModeCommands.register(this.dispatcher);
+-        //DialogCommand.register(this.dispatcher, context); // Folia - region threading - TODO
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) DialogCommand.register(this.dispatcher, context); // Foliage - serial mode: registered like Paper // Folia - region threading - TODO
+         DifficultyCommand.register(this.dispatcher);
+         EffectCommands.register(this.dispatcher, context);
+         EmoteCommands.register(this.dispatcher);
+@@ -224,17 +224,17 @@ public class Commands {
+         FillCommand.register(this.dispatcher, context);
+         FillBiomeCommand.register(this.dispatcher, context);
+         ForceLoadCommand.register(this.dispatcher);
+-        //FunctionCommand.register(this.dispatcher); // Folia - region threading - TODO
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) FunctionCommand.register(this.dispatcher); // Foliage - serial mode: registered like Paper // Folia - region threading - TODO
+         GameModeCommand.register(this.dispatcher);
+         GameRuleCommand.register(this.dispatcher, context);
+         GiveCommand.register(this.dispatcher, context);
+         HelpCommand.register(this.dispatcher);
+-        //ItemCommands.register(this.dispatcher, context); // Folia - region threading - TODO later
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) ItemCommands.register(this.dispatcher, context); // Foliage - serial mode: registered like Paper // Folia - region threading - TODO later
+         KickCommand.register(this.dispatcher);
+         KillCommand.register(this.dispatcher);
+         ListPlayersCommand.register(this.dispatcher);
+         LocateCommand.register(this.dispatcher, context);
+-        //LootCommand.register(this.dispatcher, context); // Folia - region threading - TODO later
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) LootCommand.register(this.dispatcher, context); // Foliage - serial mode: registered like Paper // Folia - region threading - TODO later
+         MsgCommand.register(this.dispatcher);
+         SwingCommand.register(this.dispatcher);
+         ParticleCommand.register(this.dispatcher, context);
+@@ -245,32 +245,32 @@ public class Commands {
+         //ReloadCommand.register(this.dispatcher); // Folia - region threading
+         RecipeCommand.register(this.dispatcher);
+         FetchProfileCommand.register(this.dispatcher);
+-        //ReturnCommand.register(this.dispatcher); // Folia - region threading
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) ReturnCommand.register(this.dispatcher); // Foliage - serial mode: registered like Paper // Folia - region threading
+         RideCommand.register(this.dispatcher);
+         RotateCommand.register(this.dispatcher);
+         SayCommand.register(this.dispatcher);
+-        //ScheduleCommand.register(this.dispatcher); // Folia - region threading
+-        //ScoreboardCommand.register(this.dispatcher, context); // Folia - region threading
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) ScheduleCommand.register(this.dispatcher); // Foliage - serial mode: registered like Paper // Folia - region threading
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) ScoreboardCommand.register(this.dispatcher, context); // Foliage - serial mode: registered like Paper // Folia - region threading
+         SeedCommand.register(this.dispatcher, commandSelection != Commands.CommandSelection.INTEGRATED);
+         VersionCommand.register(this.dispatcher, commandSelection != Commands.CommandSelection.INTEGRATED);
+         SetBlockCommand.register(this.dispatcher, context);
+         SetSpawnCommand.register(this.dispatcher);
+         SetWorldSpawnCommand.register(this.dispatcher);
+-        //SpectateCommand.register(this.dispatcher); // Folia - region threading - TODO later
+-        //SpreadPlayersCommand.register(this.dispatcher); // Folia - region threading - TODO later
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) SpectateCommand.register(this.dispatcher); // Foliage - serial mode: registered like Paper // Folia - region threading - TODO later
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) SpreadPlayersCommand.register(this.dispatcher); // Foliage - serial mode: registered like Paper // Folia - region threading - TODO later
+         StopSoundCommand.register(this.dispatcher);
+         StopwatchCommand.register(this.dispatcher);
+         SummonCommand.register(this.dispatcher, context);
+-        //TagCommand.register(this.dispatcher); // Folia - region threading - TODO later
+-        //TeamCommand.register(this.dispatcher, context); // Folia - region threading - TODO later
+-        //TeamMsgCommand.register(this.dispatcher); // Folia - region threading - TODO later
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) TagCommand.register(this.dispatcher); // Foliage - serial mode: registered like Paper // Folia - region threading - TODO later
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) TeamCommand.register(this.dispatcher, context); // Foliage - serial mode: registered like Paper // Folia - region threading - TODO later
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) TeamMsgCommand.register(this.dispatcher); // Foliage - serial mode: registered like Paper // Folia - region threading - TODO later
+         TeleportCommand.register(this.dispatcher);
+         TellRawCommand.register(this.dispatcher, context);
+         //TestCommand.register(this.dispatcher, context); // Folia - region threading
+         //TickCommand.register(this.dispatcher); // Folia - region threading - TODO later
+         TimeCommand.register(this.dispatcher, context);
+         TitleCommand.register(this.dispatcher, context);
+-        //TriggerCommand.register(this.dispatcher); // Folia - region threading - TODO later
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) TriggerCommand.register(this.dispatcher); // Foliage - serial mode: registered like Paper // Folia - region threading - TODO later
+         //WaypointCommand.register(this.dispatcher, context); // Folia - region threading - TODO later
+         WeatherCommand.register(this.dispatcher);
+         WorldBorderCommand.register(this.dispatcher);
+diff --git a/net/minecraft/server/commands/CloneCommands.java b/net/minecraft/server/commands/CloneCommands.java
+index 50d671bc5a8860883239590c030881043c791ca1..db08d36ea1da233918cd3fb8d9183a89abbad382 100644
+--- a/net/minecraft/server/commands/CloneCommands.java
++++ b/net/minecraft/server/commands/CloneCommands.java
+@@ -290,6 +290,23 @@ public class CloneCommands {
+                 }
+             }
+ 
++            // Foliage start - serial mode: block ticks live in the owning region's data
++            if (io.github.clre20.foliage.compat.SerialMode.ENABLED) {
++                final net.minecraft.world.ticks.LevelTicks<net.minecraft.world.level.block.Block> fromTicks;
++                final Object fromToken = io.github.clre20.foliage.compat.RegionContext.enterLevelChunk(fromDimension, from.minX() >> 4, from.minZ() >> 4);
++                try {
++                    fromTicks = fromDimension.getBlockTicks();
++                } finally {
++                    io.github.clre20.foliage.compat.RegionContext.exit(fromToken);
++                }
++                final Object toToken = io.github.clre20.foliage.compat.RegionContext.enterLevelChunk(toDimension, destination.minX() >> 4, destination.minZ() >> 4);
++                try {
++                    toDimension.getBlockTicks().copyAreaFrom(fromTicks, from, offset);
++                } finally {
++                    io.github.clre20.foliage.compat.RegionContext.exit(toToken);
++                }
++            } else
++            // Foliage end - serial mode
+             toDimension.getBlockTicks().copyAreaFrom(fromDimension.getBlockTicks(), from, offset);
+         } catch (Throwable var36) {
+             try {
+diff --git a/net/minecraft/server/commands/FillCommand.java b/net/minecraft/server/commands/FillCommand.java
+index f6188bc9ef4b019ac21bf7c8c0443a7437a56edc..3e9c32aff883d9f5046b30a15fd1d42642fe8eee 100644
+--- a/net/minecraft/server/commands/FillCommand.java
++++ b/net/minecraft/server/commands/FillCommand.java
+@@ -186,14 +186,10 @@ public class FillCommand {
+         // Folia start - region threading
+         int buffer = 32;
+         // physics may spill into neighbour chunks, so use a buffer
+-        level.moonrise$loadChunksAsync(
+-                (region.minX() - buffer) >> 4,
+-                (region.maxX() + buffer) >> 4,
+-                (region.minZ() - buffer) >> 4,
+-                (region.maxZ() + buffer) >> 4,
+-                net.minecraft.world.level.chunk.status.ChunkStatus.FULL,
+-                ca.spottedleaf.concurrentutil.util.Priority.NORMAL,
+-                (chunks) -> {
++        final boolean foliage$sync = io.github.clre20.foliage.compat.SerialMode.ENABLED; // Foliage - serial mode: run now like Paper
++        final CommandSyntaxException[] foliage$error = new CommandSyntaxException[1]; // Foliage - serial mode
++        final int[] foliage$count = new int[1]; // Foliage - serial mode
++        final java.util.function.Consumer<java.util.List<net.minecraft.world.level.chunk.ChunkAccess>> foliage$task = (chunks) -> { // Foliage - serial mode
+                     try { // Folia end - region threading
+ 
+         int count = 0;
+@@ -237,11 +233,39 @@ public class FillCommand {
+ 
+         int finalCount = count;
+         source.sendSuccess(() -> Component.translatable("commands.fill.success", finalCount), true);
++        foliage$count[0] = finalCount; // Foliage - serial mode
+         return; // Folia - region threading
+         // Folia start - region threading
+             } catch (CommandSyntaxException ex) {
++                if (foliage$sync) foliage$error[0] = ex; else // Foliage - serial mode
+                 sendMessage(source, ex);
+-            }}); return 0;
++            }};
++        // Foliage start - serial mode: Paper fills immediately (loaded area only) and returns the block count
++        if (foliage$sync) {
++            if (!level.hasChunksAt(region.minX(), region.minZ(), region.maxX(), region.maxZ())) {
++                throw net.minecraft.commands.arguments.coordinates.BlockPosArgument.ERROR_NOT_LOADED.create();
++            }
++            final Object token = io.github.clre20.foliage.compat.RegionContext.enterIfForeign(level, region.minX() >> 4, region.minZ() >> 4);
++            try {
++                foliage$task.accept(java.util.List.of());
++            } finally {
++                if (token != null) io.github.clre20.foliage.compat.RegionContext.exit(token);
++            }
++            if (foliage$error[0] != null) {
++                throw foliage$error[0];
++            }
++            return foliage$count[0];
++        }
++        level.moonrise$loadChunksAsync(
++                (region.minX() - buffer) >> 4,
++                (region.maxX() + buffer) >> 4,
++                (region.minZ() - buffer) >> 4,
++                (region.maxZ() + buffer) >> 4,
++                net.minecraft.world.level.chunk.status.ChunkStatus.FULL,
++                ca.spottedleaf.concurrentutil.util.Priority.NORMAL,
++                foliage$task);
++        return 0;
++        // Foliage end - serial mode
+         // Folia end - region threading
+     }
+ 
+diff --git a/net/minecraft/server/commands/SetBlockCommand.java b/net/minecraft/server/commands/SetBlockCommand.java
+index b7ee694217a252ab4b50c46e926c0044bbad7651..f35009c6db56844ee6ad374d84e516c048e560a0 100644
+--- a/net/minecraft/server/commands/SetBlockCommand.java
++++ b/net/minecraft/server/commands/SetBlockCommand.java
+@@ -114,8 +114,9 @@ public class SetBlockCommand {
+     ) throws CommandSyntaxException {
+         ServerLevel level = source.getLevel();
+         // Folia start - region threading
+-        io.papermc.paper.threadedregions.RegionizedServer.getInstance().taskQueue.queueOrExecuteTickTask(
+-                level, pos.getX() >> 4, pos.getZ() >> 4, () -> {
++        final boolean foliage$sync = io.github.clre20.foliage.compat.SerialMode.ENABLED; // Foliage - serial mode: run now like Paper
++        final CommandSyntaxException[] foliage$error = new CommandSyntaxException[1]; // Foliage - serial mode
++        final Runnable foliage$task = () -> { // Foliage - serial mode
+                     try {
+                         // Folia end - region threading
+         if (level.isDebug()) {
+@@ -148,9 +149,29 @@ public class SetBlockCommand {
+         return; // Folia - region threading
+         // Folia start - region threading
+                 } catch (CommandSyntaxException ex) {
++                    if (foliage$sync) foliage$error[0] = ex; else // Foliage - serial mode
+                     sendMessage(source, ex);
+                 }
+-            });
++            };
++        // Foliage start - serial mode: Paper runs /setblock immediately and returns its real result
++        if (foliage$sync) {
++            if (!level.isLoaded(pos)) {
++                throw net.minecraft.commands.arguments.coordinates.BlockPosArgument.ERROR_NOT_LOADED.create();
++            }
++            final Object token = io.github.clre20.foliage.compat.RegionContext.enterIfForeign(level, pos.getX() >> 4, pos.getZ() >> 4);
++            try {
++                foliage$task.run();
++            } finally {
++                if (token != null) io.github.clre20.foliage.compat.RegionContext.exit(token);
++            }
++            if (foliage$error[0] != null) {
++                throw foliage$error[0];
++            }
++            return 1;
++        }
++        // Foliage end - serial mode
++        io.papermc.paper.threadedregions.RegionizedServer.getInstance().taskQueue.queueOrExecuteTickTask(
++                level, pos.getX() >> 4, pos.getZ() >> 4, foliage$task);
+         return 1;
+         // Folia end - region threading
+     }
+diff --git a/net/minecraft/server/commands/SummonCommand.java b/net/minecraft/server/commands/SummonCommand.java
+index 0ee600db2ca117d6ac3f2f1cc0dc9b885e46de6e..caa2d49100c0477b7fa35d5b1306623fb7a5480b 100644
+--- a/net/minecraft/server/commands/SummonCommand.java
++++ b/net/minecraft/server/commands/SummonCommand.java
+@@ -98,6 +98,22 @@ public class SummonCommand {
+             throw ERROR_FAILED.create();
+         }
+ 
++        // Foliage start - serial mode: summon immediately inside the target region, like Paper
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) {
++            final Object token = io.github.clre20.foliage.compat.RegionContext.enterLevelChunk(level, entity.chunkPosition().x(), entity.chunkPosition().z());
++            try {
++                if (finalize && entity instanceof Mob mob) {
++                    mob.finalizeSpawn(level, level.getCurrentDifficultyAt(entity.blockPosition()), EntitySpawnReason.COMMAND, null);
++                }
++                if (!level.tryAddFreshEntityWithPassengers(entity, org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.COMMAND)) {
++                    throw ERROR_DUPLICATE_UUID.create();
++                }
++            } finally {
++                io.github.clre20.foliage.compat.RegionContext.exit(token);
++            }
++            return entity;
++        }
++        // Foliage end - serial mode
+         // Folia start - region threading
+         io.papermc.paper.threadedregions.RegionizedServer.getInstance().taskQueue.queueOrExecuteTickTask(
+                 level, entity.chunkPosition().x(), entity.chunkPosition().z(), () -> {
+diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
+index 9ea01d6fe27faa74faa92770e90c3ea55eca0334..644b8620c2e9a68d677eba0196cf434c6ae5ecd0 100644
+--- a/net/minecraft/server/level/ServerLevel.java
++++ b/net/minecraft/server/level/ServerLevel.java
+@@ -1571,6 +1571,17 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+     }
+ 
+     public void updateNeighboursOnBlockSet(final BlockPos pos, final BlockState oldState) {
++        // Foliage start - serial mode: neighbour updates of another region run inside that region (like Paper)
++        final Object foliage$token = io.github.clre20.foliage.compat.RegionContext.enterIfForeign(this, pos.getX() >> 4, pos.getZ() >> 4);
++        if (foliage$token != null) {
++            try {
++                this.updateNeighboursOnBlockSet(pos, oldState);
++            } finally {
++                io.github.clre20.foliage.compat.RegionContext.exit(foliage$token);
++            }
++            return;
++        }
++        // Foliage end - serial mode
+         BlockState blockState = this.getBlockState(pos);
+         Block newBlock = blockState.getBlock();
+         boolean blockChanged = !oldState.is(newBlock);
+@@ -1714,6 +1725,16 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+ 
+     @Override
+     public boolean addFreshEntity(final Entity entity, final org.bukkit.event.entity.CreatureSpawnEvent.@Nullable SpawnReason reason) {
++        // Foliage start - serial mode: commands and functions run on the global tick (no region); add the entity inside its region
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED && this.getCurrentWorldData() == null) {
++            final Object token = io.github.clre20.foliage.compat.RegionContext.enterLevelChunk(this, net.minecraft.util.Mth.floor(entity.getX()) >> 4, net.minecraft.util.Mth.floor(entity.getZ()) >> 4);
++            try {
++                return this.addEntity(entity, reason);
++            } finally {
++                io.github.clre20.foliage.compat.RegionContext.exit(token);
++            }
++        }
++        // Foliage end - serial mode
+         return this.addEntity(entity, reason);
+         // CraftBukkit end
+     }
+@@ -1988,6 +2009,17 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+ 
+     @Override
+     public void sendBlockUpdated(final BlockPos pos, final BlockState old, final BlockState current, final @Block.UpdateFlags int updateFlags) {
++        // Foliage start - serial mode: run inside the owning region when called from another region or the global tick
++        final Object foliage$token = io.github.clre20.foliage.compat.RegionContext.enterIfForeign(this, pos.getX() >> 4, pos.getZ() >> 4);
++        if (foliage$token != null) {
++            try {
++                this.sendBlockUpdated(pos, old, current, updateFlags);
++            } finally {
++                io.github.clre20.foliage.compat.RegionContext.exit(foliage$token);
++            }
++            return;
++        }
++        // Foliage end - serial mode
+         final io.papermc.paper.threadedregions.RegionizedWorldData regionizedWorldData = this.getCurrentWorldData(); // Folia - region threading
+         if (false && this.isUpdatingNavigations) { // Folia - region threading
+             String message = "recursive call to sendBlockUpdated";
+@@ -2180,6 +2212,17 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+ 
+     @Override
+     public void blockEvent(final BlockPos pos, final Block block, final int b0, final int b1) {
++        // Foliage start - serial mode: run inside the owning region when called from another region or the global tick
++        final Object foliage$token = io.github.clre20.foliage.compat.RegionContext.enterIfForeign(this, pos.getX() >> 4, pos.getZ() >> 4);
++        if (foliage$token != null) {
++            try {
++                this.blockEvent(pos, block, b0, b1);
++            } finally {
++                io.github.clre20.foliage.compat.RegionContext.exit(foliage$token);
++            }
++            return;
++        }
++        // Foliage end - serial mode
+         this.getCurrentWorldData().pushBlockEvent(new BlockEventData(pos, block, b0, b1)); // Folia - regionised ticking
+     }
+ 
+diff --git a/net/minecraft/server/players/PlayerList.java b/net/minecraft/server/players/PlayerList.java
+index 8bc6dd5163861d2e10380acf07e6b3ed097f79b3..2deda616c80503acc4ba2d0f542219557e3adb69 100644
+--- a/net/minecraft/server/players/PlayerList.java
++++ b/net/minecraft/server/players/PlayerList.java
+@@ -274,7 +274,7 @@ public abstract class PlayerList {
+         this.sendPlayerPermissionLevel(player);
+         player.getStats().markAllDirty();
+         player.getRecipeBook().sendInitialRecipeBook(player);
+-        //this.updateEntireScoreboard(level.getScoreboard(), player); // Folia - region threading
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) this.updateEntireScoreboard(level.getScoreboard(), player); // Foliage - serial mode: send teams/objectives on join like Paper // Folia - region threading
+         this.server.invalidateStatus();
+         MutableComponent component;
+         if (player.getGameProfile().name().equalsIgnoreCase(oldName)) {
+diff --git a/net/minecraft/world/level/Level.java b/net/minecraft/world/level/Level.java
+index 2ba5e3a61f2bfb240b96f538c0d16956f2ed5dd5..25cb51d0f2da88a43dcf4f377f1cd417d7245332 100644
+--- a/net/minecraft/world/level/Level.java
++++ b/net/minecraft/world/level/Level.java
+@@ -1086,6 +1086,18 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+ 
+     @Override
+     public boolean setBlock(final BlockPos pos, final BlockState blockState, final @Block.UpdateFlags int updateFlags, final int updateLimit) {
++        // Foliage start - serial mode: one tick thread, so write blocks of another region inside that region (like Paper)
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED && this instanceof ServerLevel serverLevel) {
++            final Object foliage$token = io.github.clre20.foliage.compat.RegionContext.enterIfForeign(serverLevel, pos.getX() >> 4, pos.getZ() >> 4);
++            if (foliage$token != null) {
++                try {
++                    return this.setBlock(pos, blockState, updateFlags, updateLimit);
++                } finally {
++                    io.github.clre20.foliage.compat.RegionContext.exit(foliage$token);
++                }
++            }
++        }
++        // Foliage end - serial mode
+         ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread((ServerLevel)this, pos, "Updating block asynchronously"); // Folia - region threading
+         final io.papermc.paper.threadedregions.RegionizedWorldData worldData = this.getCurrentWorldData(); // Folia - region threading
+         // CraftBukkit start - tree generation

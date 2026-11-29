@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clre20 <167730039+clre20@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 20:02:56 +0800
+Subject: [PATCH] Serial mode foreign region block writes
+
+
+diff --git a/src/main/java/io/github/clre20/foliage/compat/RegionContext.java b/src/main/java/io/github/clre20/foliage/compat/RegionContext.java
+index 3e57cea9f5cd2215596d1c8276f6b1253acff9b8..bbdf9586658559832a6b474fb0aa3ee5cae823cc 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/RegionContext.java
++++ b/src/main/java/io/github/clre20/foliage/compat/RegionContext.java
+@@ -132,6 +132,35 @@ public final class RegionContext {
+         return enterWorldLoading(world, blockX >> 4, blockZ >> 4);
+     }
+ 
++    /**
++     * Serial mode: vanilla code on the tick thread that writes a block owned by another region (commands such as
++     * /clone and functions run from the global tick or a player's region). Returns a token to {@link #exit}, or null
++     * when no swap is needed or possible.
++     */
++    public static Object enterIfForeign(final ServerLevel level, final int chunkX, final int chunkZ) {
++        if (!SerialMode.ENABLED || !ca.spottedleaf.moonrise.common.util.TickThread.isTickThread()
++            || ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(level, chunkX, chunkZ)) {
++            return null;
++        }
++        final Object token = enter(level, chunkX, chunkZ, false);
++        if (token == NONE) {
++            return null;
++        }
++        if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(level, chunkX, chunkZ)) {
++            exit(token);
++            return null;
++        }
++        return token;
++    }
++
++    /** Server code running outside any region (global tick, console, functions) that touches one chunk of a level. */
++    public static Object enterLevelChunk(final ServerLevel level, final int chunkX, final int chunkZ) {
++        if (!SerialMode.ENABLED) {
++            return NONE;
++        }
++        return enter(level, chunkX, chunkZ, true);
++    }
++
+     public static Object enterWorldChunk(final Object world, final int chunkX, final int chunkZ) {
+         if (!SerialMode.ENABLED) {
+             return NONE;
