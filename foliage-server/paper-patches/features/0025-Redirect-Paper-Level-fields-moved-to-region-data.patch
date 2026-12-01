@@ -1,0 +1,162 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clre20 <167730039+clre20@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 22:46:30 +0800
+Subject: [PATCH] Redirect Paper Level fields moved to region data
+
+
+diff --git a/src/main/java/io/github/clre20/foliage/compat/LevelFieldCompat.java b/src/main/java/io/github/clre20/foliage/compat/LevelFieldCompat.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..0ae305e2c88aa2c3dd4ebc120baddddfc42030c6
+--- /dev/null
++++ b/src/main/java/io/github/clre20/foliage/compat/LevelFieldCompat.java
+@@ -0,0 +1,115 @@
++package io.github.clre20.foliage.compat;
++
++import io.papermc.paper.threadedregions.RegionizedWorldData;
++import java.lang.invoke.MethodHandles;
++import java.lang.invoke.VarHandle;
++import java.util.Map;
++import java.util.Set;
++import net.minecraft.world.level.Level;
++
++/**
++ * Paper keeps a few per-world flags and capture maps as public fields of {@code Level} / {@code ServerLevel}
++ * ({@code captureTreeGeneration}, {@code capturedBlockStates}, ...). Folia moved them into the region's
++ * {@link RegionizedWorldData}, so plugins compiled against Paper (ModelEngine's occlusion culling, block-capture code)
++ * fail with {@code NoSuchFieldError}. {@link RegionBridgeTransformer} rewrites those field accesses to these methods,
++ * which read and write the field of the region that owns the current thread - the same value Paper's main thread sees.
++ * Outside any region (async threads) reads give Paper's idle value (false / 0 / an empty map / null) and writes are
++ * dropped, exactly what such a thread would observe on Paper between captures.
++ */
++public final class LevelFieldCompat {
++
++    public static final String OWNER = "io/github/clre20/foliage/compat/LevelFieldCompat";
++
++    /** Field name -> JVM descriptor, as declared by Paper. */
++    public static final Map<String, String> FIELDS = Map.ofEntries(
++        Map.entry("populating", "Z"),
++        Map.entry("captureBlockStates", "Z"),
++        Map.entry("captureTreeGeneration", "Z"),
++        Map.entry("capturedBlockStates", "Ljava/util/Map;"),
++        Map.entry("capturedTileEntities", "Ljava/util/Map;"),
++        Map.entry("captureDrops", "Ljava/util/List;"),
++        Map.entry("currentPrimedTnt", "I"),
++        Map.entry("wakeupInactiveRemainingAnimals", "I"),
++        Map.entry("wakeupInactiveRemainingFlying", "I"),
++        Map.entry("wakeupInactiveRemainingMonsters", "I"),
++        Map.entry("wakeupInactiveRemainingVillagers", "I"),
++        Map.entry("hasPhysicsEvent", "Z"),
++        Map.entry("hasEntityMoveEvent", "Z")
++    );
++
++    /** Classes whose instances Paper declares those fields on. */
++    public static final Set<String> LEVEL_OWNERS = Set.of("net/minecraft/world/level/Level", "net/minecraft/server/level/ServerLevel");
++
++    private static final Map<String, VarHandle> HANDLES;
++
++    static {
++        final java.util.HashMap<String, VarHandle> handles = new java.util.HashMap<>();
++        final MethodHandles.Lookup lookup = MethodHandles.lookup();
++        for (final String name : FIELDS.keySet()) {
++            try {
++                final java.lang.reflect.Field f = RegionizedWorldData.class.getField(name);
++                handles.put(name, lookup.unreflectVarHandle(f));
++            } catch (final ReflectiveOperationException e) {
++                throw new ExceptionInInitializerError(e);
++            }
++        }
++        HANDLES = Map.copyOf(handles);
++    }
++
++    private LevelFieldCompat() {
++    }
++
++    /** True for a field access the transformer has to redirect. */
++    public static boolean redirects(final String owner, final String name, final String desc) {
++        return LEVEL_OWNERS.contains(owner) && desc.equals(FIELDS.get(name));
++    }
++
++    private static RegionizedWorldData data(final Object level) {
++        if (level == null) {
++            throw new NullPointerException("level");
++        }
++        return ((Level) level).getCurrentWorldData();
++    }
++
++    public static boolean getZ(final Object level, final String name) {
++        final RegionizedWorldData d = data(level);
++        if (d == null) {
++            return "hasPhysicsEvent".equals(name); // Paper's default is true
++        }
++        return (boolean) HANDLES.get(name).get(d);
++    }
++
++    public static void setZ(final Object level, final boolean value, final String name) {
++        final RegionizedWorldData d = data(level);
++        if (d != null) {
++            HANDLES.get(name).set(d, value);
++        }
++    }
++
++    public static int getI(final Object level, final String name) {
++        final RegionizedWorldData d = data(level);
++        return d == null ? 0 : (int) HANDLES.get(name).get(d);
++    }
++
++    public static void setI(final Object level, final int value, final String name) {
++        final RegionizedWorldData d = data(level);
++        if (d != null) {
++            HANDLES.get(name).set(d, value);
++        }
++    }
++
++    public static Object getL(final Object level, final String name) {
++        final RegionizedWorldData d = data(level);
++        if (d == null) {
++            return name.startsWith("captured") ? new java.util.LinkedHashMap<>() : null;
++        }
++        return HANDLES.get(name).get(d);
++    }
++
++    public static void setL(final Object level, final Object value, final String name) {
++        final RegionizedWorldData d = data(level);
++        if (d != null && !name.startsWith("captured")) { // the capture maps are final in Paper too
++            HANDLES.get(name).set(d, value);
++        }
++    }
++}
+diff --git a/src/main/java/io/github/clre20/foliage/compat/RegionBridgeTransformer.java b/src/main/java/io/github/clre20/foliage/compat/RegionBridgeTransformer.java
+index f913a8800055763538cdf583c7fda8333619afe3..74c43d582d4aa9e087f47c306372b983fc7d0544 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/RegionBridgeTransformer.java
++++ b/src/main/java/io/github/clre20/foliage/compat/RegionBridgeTransformer.java
+@@ -197,6 +197,30 @@ public final class RegionBridgeTransformer {
+                 return mv;
+             }
+             return new MethodVisitor(Opcodes.ASM9, mv) {
++                // Paper's Level / ServerLevel fields that Folia moved into RegionizedWorldData
++                @Override
++                public void visitFieldInsn(final int opcode, final String owner, final String fName, final String fDesc) {
++                    if ((opcode == Opcodes.GETFIELD || opcode == Opcodes.PUTFIELD) && LevelFieldCompat.redirects(owner, fName, fDesc)) {
++                        final char t = fDesc.charAt(0);
++                        final String suffix = t == 'Z' ? "Z" : t == 'I' ? "I" : "L";
++                        final String type = t == 'L' ? "Ljava/lang/Object;" : fDesc;
++                        super.visitLdcInsn(fName);
++                        if (opcode == Opcodes.GETFIELD) {
++                            super.visitMethodInsn(Opcodes.INVOKESTATIC, LevelFieldCompat.OWNER, "get" + suffix,
++                                "(Ljava/lang/Object;Ljava/lang/String;)" + type, false);
++                            if (t == 'L') {
++                                super.visitTypeInsn(Opcodes.CHECKCAST, fDesc.substring(1, fDesc.length() - 1));
++                            }
++                        } else {
++                            super.visitMethodInsn(Opcodes.INVOKESTATIC, LevelFieldCompat.OWNER, "set" + suffix,
++                                "(Ljava/lang/Object;" + type + "Ljava/lang/String;)V", false);
++                        }
++                        BridgeClassVisitor.this.changed = true;
++                        return;
++                    }
++                    super.visitFieldInsn(opcode, owner, fName, fDesc);
++                }
++
+                 @Override
+                 public void visitMethodInsn(final int opcode, final String owner, final String mName, final String mDesc, final boolean itf) {
+                     if (BridgeClassVisitor.this.hideFolia && this.rewriteClassLookup(opcode, owner, mName, mDesc)) {
