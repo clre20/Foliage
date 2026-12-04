@@ -1,0 +1,350 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clre20 <167730039+clre20@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 10:10:39 +0800
+Subject: [PATCH] Plugin locks: whole-jar task plans, PlaceholderAPI expansion
+ owners, global lock stats
+
+
+diff --git a/src/main/java/io/github/clre20/foliage/compat/PapiCompat.java b/src/main/java/io/github/clre20/foliage/compat/PapiCompat.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ec339b93156cd7ea4fea17e27b2ca7a9437455c2
+--- /dev/null
++++ b/src/main/java/io/github/clre20/foliage/compat/PapiCompat.java
+@@ -0,0 +1,72 @@
++package io.github.clre20.foliage.compat;
++
++import java.lang.invoke.MethodHandle;
++import java.lang.invoke.MethodHandles;
++import java.lang.invoke.MethodType;
++import java.util.Set;
++import org.bukkit.OfflinePlayer;
++import org.bukkit.entity.Player;
++
++/**
++ * PlaceholderAPI runs the expansions of other plugins (VaultBank's balance, TownsAndNations' town name, ...) when any
++ * plugin resolves a placeholder. With plugin locks those expansions have to run under their own plugin's lock, not only
++ * PlaceholderAPI's. {@link RegionBridgeTransformer} rewrites PlaceholderAPI's own calls to
++ * {@code PlaceholderHook#onRequest} / {@code #onPlaceholderRequest} into these methods, which take the locks of the
++ * plugin that owns the expansion class (see {@link PluginLocks#enterOwner}) around the original call.
++ */
++public final class PapiCompat {
++
++    public static final String OWNER = "io/github/clre20/foliage/compat/PapiCompat";
++    public static final Set<String> HOOK_OWNERS = Set.of("me/clip/placeholderapi/PlaceholderHook", "me/clip/placeholderapi/expansion/PlaceholderExpansion");
++    public static final String ON_REQUEST_DESC = "(Lorg/bukkit/OfflinePlayer;Ljava/lang/String;)Ljava/lang/String;";
++    public static final String ON_PLACEHOLDER_REQUEST_DESC = "(Lorg/bukkit/entity/Player;Ljava/lang/String;)Ljava/lang/String;";
++
++    private static final ClassValue<MethodHandle> ON_REQUEST = handles("onRequest", OfflinePlayer.class);
++    private static final ClassValue<MethodHandle> ON_PLACEHOLDER_REQUEST = handles("onPlaceholderRequest", Player.class);
++
++    private PapiCompat() {
++    }
++
++    private static ClassValue<MethodHandle> handles(final String name, final Class<?> playerType) {
++        return new ClassValue<>() {
++            @Override
++            protected MethodHandle computeValue(final Class<?> type) {
++                try {
++                    // PlaceholderAPI's public base method: a virtual handle dispatches to the expansion's override exactly
++                    // like invokevirtual, even when the expansion class itself is not public (anonymous classes)
++                    final Class<?> base = Class.forName("me.clip.placeholderapi.PlaceholderHook", false, type.getClassLoader());
++                    final MethodHandle mh = MethodHandles.publicLookup().unreflect(base.getMethod(name, playerType, String.class));
++                    return mh.asType(MethodType.methodType(String.class, Object.class, playerType, String.class));
++                } catch (final ReflectiveOperationException e) {
++                    throw new IllegalStateException("PlaceholderAPI hook " + type.getName() + " has no public " + name, e);
++                }
++            }
++        };
++    }
++
++    /** True for a call the transformer redirects; {@code className} is the class that makes the call. */
++    public static boolean redirects(final String className, final int opcode, final String owner, final String name, final String desc) {
++        return className.startsWith("me/clip/placeholderapi/") && opcode == org.objectweb.asm.Opcodes.INVOKEVIRTUAL && HOOK_OWNERS.contains(owner)
++            && (("onRequest".equals(name) && ON_REQUEST_DESC.equals(desc)) || ("onPlaceholderRequest".equals(name) && ON_PLACEHOLDER_REQUEST_DESC.equals(desc)));
++    }
++
++    public static String onRequest(final Object hook, final OfflinePlayer player, final String params) throws Throwable {
++        final MethodHandle mh = ON_REQUEST.get(hook.getClass());
++        final Object token = PluginLocks.enterOwner(hook.getClass(), "變數");
++        try {
++            return (String) mh.invokeExact(hook, player, params);
++        } finally {
++            PluginLocks.exit(token);
++        }
++    }
++
++    public static String onPlaceholderRequest(final Object hook, final Player player, final String params) throws Throwable {
++        final MethodHandle mh = ON_PLACEHOLDER_REQUEST.get(hook.getClass());
++        final Object token = PluginLocks.enterOwner(hook.getClass(), "變數");
++        try {
++            return (String) mh.invokeExact(hook, player, params);
++        } finally {
++            PluginLocks.exit(token);
++        }
++    }
++}
+diff --git a/src/main/java/io/github/clre20/foliage/compat/PluginAnalyzer.java b/src/main/java/io/github/clre20/foliage/compat/PluginAnalyzer.java
+index c3efcfa1aee708a69188f254863a69eda5426af5..35f6cfc6039adc300bb19b47c84c6b102fd681dd 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/PluginAnalyzer.java
++++ b/src/main/java/io/github/clre20/foliage/compat/PluginAnalyzer.java
+@@ -46,7 +46,7 @@ import org.slf4j.Logger;
+ public final class PluginAnalyzer {
+ 
+     private static final Logger LOGGER = LogUtils.getClassLogger();
+-    private static final int FORMAT = 3;
++    private static final int FORMAT = 4;
+     public static final Path DIR = Path.of("foliage", "analysis");
+ 
+     public enum Kind {
+@@ -105,6 +105,14 @@ public final class PluginAnalyzer {
+         public final TreeSet<String> crossExamples = new TreeSet<>();
+         public final TreeSet<String> internalExamples = new TreeSet<>();
+         public final List<Handler> handlers = new ArrayList<>();
++        /**
++         * Plan for code that is not an analysed event handler (scheduler tasks, listeners registered with an executor):
++         * global when any method of the jar walks the world or uses server internals, otherwise the plugin's own lock
++         * plus every plugin the jar calls into.
++         */
++        public boolean taskGlobal = true;
++        public String taskReason = "";
++        public final TreeSet<String> taskPlugins = new TreeSet<>();
+ 
+         public Kind kind() {
+             if (this.foliaSupported) {
+@@ -214,6 +222,11 @@ public final class PluginAnalyzer {
+     /** listener class -> handlers declared there (filled when the analysis finishes). */
+     private static volatile Map<String, List<Handler>> byListener = Map.of();
+ 
++    /** Report of one plugin, or null while it is not analysed. */
++    public static Report report(final String plugin) {
++        return REPORTS.get(plugin);
++    }
++
+     /** Handlers declared in the given class, or null when the class was not analysed. */
+     public static List<Handler> handlersOf(final String listenerClass) {
+         return byListener.get(listenerClass);
+@@ -605,6 +618,27 @@ public final class PluginAnalyzer {
+         }
+         r.handlers.clear();
+         r.handlers.addAll(byKey.values());
++        // whole-jar plan for scheduler tasks and executor-registered listeners
++        r.taskPlugins.clear();
++        r.taskGlobal = false;
++        r.taskReason = "";
++        if (!r.foliaSupported) {
++            final Set<String> foreignClasses = new java.util.HashSet<>();
++            for (final MethodInfo m : model.methods.values()) {
++                if (!r.taskGlobal && (m.global != null || m.internal != null)) {
++                    r.taskGlobal = true;
++                    r.taskReason = m.global != null ? "走訪整台伺服器（" + m.global + "）" : "使用伺服器內部（" + m.internal + "）";
++                }
++                r.taskPlugins.addAll(m.foreign);
++                foreignClasses.addAll(m.foreignClasses);
++            }
++            for (final String fc : foreignClasses) {
++                if (FOREIGN_TYPES.isInterface(classOwners.get(fc), fc)) {
++                    r.taskPlugins.addAll(serviceProviders(fc));
++                }
++            }
++            r.taskPlugins.remove(self);
++        }
+     }
+ 
+     /** Plugins that registered a provider for the service interface (internal name), by the ServicesManager. */
+@@ -750,6 +784,8 @@ public final class PluginAnalyzer {
+             ev.append(e.getKey()).append(':').append(e.getValue());
+         }
+         sb.append("events=").append(ev).append('\n');
++        sb.append("task=").append(r.taskGlobal ? "GLOBAL" : "PLUGIN").append('|').append(field(String.join(",", r.taskPlugins)))
++            .append('|').append(field(r.taskReason)).append('\n');
+         for (final Handler h : r.handlers) {
+             sb.append("handler=").append(h.plan.name()).append('|').append(field(h.listener)).append('|').append(field(h.method)).append('|')
+                 .append(field(h.event)).append('|').append(field(String.join(",", h.plugins))).append('|').append(field(h.reason)).append('\n');
+@@ -773,10 +809,18 @@ public final class PluginAnalyzer {
+         try {
+             final Map<String, String> m = new LinkedHashMap<>();
+             final List<Handler> handlers = new ArrayList<>();
++            final String[][] taskLine = new String[1][];
+             for (final String line : Files.readAllLines(file, StandardCharsets.UTF_8)) {
+                 if (line.startsWith("#")) {
+                     continue;
+                 }
++                if (line.startsWith("task=")) {
++                    final String[] f = line.substring(5).split("\\|", 3);
++                    if (f.length == 3) {
++                        taskLine[0] = f;
++                    }
++                    continue;
++                }
+                 if (line.startsWith("handler=")) {
+                     final String[] f = line.substring(8).split("\\|", 6);
+                     if (f.length == 6) {
+@@ -821,6 +865,12 @@ public final class PluginAnalyzer {
+             split(m.get("cross-examples"), r.crossExamples);
+             split(m.get("internal-examples"), r.internalExamples);
+             r.handlers.addAll(handlers);
++            if (taskLine[0] == null) {
++                return null; // older cache without the task plan: analyse again
++            }
++            r.taskGlobal = "GLOBAL".equals(taskLine[0][0]);
++            split(taskLine[0][1], r.taskPlugins);
++            r.taskReason = taskLine[0][2];
+             final String ev = m.get("events");
+             if (ev != null && !ev.isEmpty()) {
+                 for (final String part : ev.split(",")) {
+diff --git a/src/main/java/io/github/clre20/foliage/compat/PluginLocks.java b/src/main/java/io/github/clre20/foliage/compat/PluginLocks.java
+index 2457a88ac796770b34e6427f86d61bd0f16f1543..f24b895f3dbda497d4f58add2a3dc8d246d0b51e 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/PluginLocks.java
++++ b/src/main/java/io/github/clre20/foliage/compat/PluginLocks.java
+@@ -44,6 +44,8 @@ public final class PluginLocks {
+     private static final Map<String, Boolean> WARNED = new ConcurrentHashMap<>();
+ 
+     public static final LongAdder CALLS = new LongAdder();
++    /** Global-lock calls per "plugin（事件/排程）", to see what still serialises everything. */
++    public static final Map<String, LongAdder> GLOBAL_BY = new ConcurrentHashMap<>();
+     public static final LongAdder LOCKED = new LongAdder();
+     public static final LongAdder GLOBAL_CALLS = new LongAdder();
+     public static final LongAdder CONTENDED = new LongAdder();
+@@ -89,16 +91,71 @@ public final class PluginLocks {
+                 perEvent.put(eventName, r);
+             }
+         }
+-        return take(plugin.getName(), r);
++        return take(plugin.getName(), r, "事件");
+     }
+ 
+-    /** Takes the locks for one BukkitScheduler task of the plugin: global lock plus its own lock. */
++    /** Takes the locks for one BukkitScheduler task of the plugin (the plugin's whole-jar plan, see {@link PluginAnalyzer.Report#taskGlobal}). */
+     public static Object enterTask(final Plugin plugin) {
+         if (!enabled || plugin == null || plugin.getPluginMeta().isFoliaSupported()) {
+             return null;
+         }
+-        return take(plugin.getName(), TASK_PLANS.computeIfAbsent(plugin.getName(),
+-            n -> new Resolved(true, new ReentrantLock[] {lockOf(n)}, new String[] {n})));
++        final String name = plugin.getName();
++        Resolved r = TASK_PLANS.get(name);
++        if (r == null) {
++            r = taskPlan(name);
++            if (PluginAnalyzer.isFinished()) {
++                TASK_PLANS.put(name, r);
++            }
++        }
++        return take(name, r, "排程");
++    }
++
++    /**
++     * Locks for code of whichever plugin loaded {@code type} (a PlaceholderAPI expansion). Classes of no plugin
++     * (PlaceholderAPI's downloaded expansions) take the global lock; Folia-supported plugins take none.
++     */
++    public static Object enterOwner(final Class<?> type, final String kind) {
++        if (!enabled) {
++            return null;
++        }
++        final Plugin owner = type.getClassLoader() instanceof io.papermc.paper.plugin.provider.classloader.ConfiguredPluginClassLoader loader
++            ? loader.getPlugin() : null;
++        if (owner == null) {
++            return take("PlaceholderAPI 外部擴充", EXTERNAL, kind);
++        }
++        if (owner.getPluginMeta().isFoliaSupported()) {
++            return null;
++        }
++        Resolved r = TASK_PLANS.get(owner.getName());
++        if (r == null) {
++            r = taskPlan(owner.getName());
++            if (PluginAnalyzer.isFinished()) {
++                TASK_PLANS.put(owner.getName(), r);
++            }
++        }
++        return take(owner.getName(), r, kind);
++    }
++
++    private static final Resolved EXTERNAL = new Resolved(true, new ReentrantLock[0], new String[0]);
++
++    private static Resolved taskPlan(final String plugin) {
++        final PluginAnalyzer.Report report = PluginAnalyzer.report(plugin);
++        final TreeSet<String> names = new TreeSet<>();
++        names.add(plugin);
++        boolean global = true;
++        if (report != null) {
++            global = report.taskGlobal;
++            names.addAll(report.taskPlugins);
++        }
++        return build(global, names);
++    }
++
++    private static Resolved build(final boolean global, final TreeSet<String> names) {
++        final List<ReentrantLock> locks = new ArrayList<>(names.size());
++        for (final String n : names) {
++            locks.add(lockOf(n));
++        }
++        return new Resolved(global, locks.toArray(new ReentrantLock[0]), names.toArray(new String[0]));
+     }
+ 
+     private static Resolved resolve(final String plugin, final Class<?> listenerClass, final Class<?> eventClass) {
+@@ -124,13 +181,11 @@ public final class PluginLocks {
+             }
+         }
+         if (!found) {
+-            global = true; // not analysed (generated listener, analysis still running): be safe
+-        }
+-        final List<ReentrantLock> locks = new ArrayList<>(names.size());
+-        for (final String n : names) {
+-            locks.add(lockOf(n));
++            // a listener registered with its own executor (no @EventHandler method): use the plugin's whole-jar plan;
++            // while the analysis is still running, be safe and take the global lock
++            return taskPlan(plugin);
+         }
+-        return new Resolved(global, locks.toArray(new ReentrantLock[0]), names.toArray(new String[0]));
++        return build(global, names);
+     }
+ 
+     private static boolean handles(final String handlerEvent, final Class<?> eventClass) {
+@@ -142,10 +197,11 @@ public final class PluginLocks {
+         return false;
+     }
+ 
+-    private static Object take(final String plugin, final Resolved r) {
++    private static Object take(final String plugin, final Resolved r, final String kind) {
+         CALLS.increment();
+         if (r.global()) {
+             GLOBAL_CALLS.increment();
++            GLOBAL_BY.computeIfAbsent(plugin + "（" + kind + "）", k -> new LongAdder()).increment();
+         }
+         final int[] depth = DEPTH.get();
+         final boolean nested = depth[0] > 0;
+@@ -236,6 +292,17 @@ public final class PluginLocks {
+         DEPTH.get()[0]--;
+     }
+ 
++    /** The plugins that took the global lock most often, e.g. "Shopkeepers（事件） 1234". */
++    public static List<String> topGlobal(final int n) {
++        final List<Map.Entry<String, LongAdder>> list = new ArrayList<>(GLOBAL_BY.entrySet());
++        list.sort((a, b) -> Long.compare(b.getValue().sum(), a.getValue().sum()));
++        final List<String> out = new ArrayList<>();
++        for (int i = 0; i < Math.min(n, list.size()); i++) {
++            out.add(list.get(i).getKey() + " " + list.get(i).getValue().sum());
++        }
++        return out;
++    }
++
+     public static int pluginLockCount() {
+         return PLUGIN_LOCKS.size();
+     }
+diff --git a/src/main/java/io/github/clre20/foliage/compat/RegionBridgeTransformer.java b/src/main/java/io/github/clre20/foliage/compat/RegionBridgeTransformer.java
+index 74c43d582d4aa9e087f47c306372b983fc7d0544..ae6890b093952b2e0ef1ec00fa428cdc62363442 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/RegionBridgeTransformer.java
++++ b/src/main/java/io/github/clre20/foliage/compat/RegionBridgeTransformer.java
+@@ -227,6 +227,13 @@ public final class RegionBridgeTransformer {
+                         BridgeClassVisitor.this.changed = true;
+                         return;
+                     }
++                    if (PapiCompat.redirects(BridgeClassVisitor.this.className, opcode, owner, mName, mDesc)) {
++                        // PlaceholderAPI running another plugin's expansion: take that plugin's locks around it
++                        super.visitMethodInsn(Opcodes.INVOKESTATIC, PapiCompat.OWNER, mName,
++                            "(Ljava/lang/Object;" + mDesc.substring(1), false);
++                        BridgeClassVisitor.this.changed = true;
++                        return;
++                    }
+                     if (opcode == Opcodes.INVOKEINTERFACE || opcode == Opcodes.INVOKEVIRTUAL) {
+                         final Kind kind = classify(owner, mName, mDesc);
+                         if (kind != null) {
