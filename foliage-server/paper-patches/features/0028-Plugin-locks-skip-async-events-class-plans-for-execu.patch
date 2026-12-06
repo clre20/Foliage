@@ -1,0 +1,439 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clre20 <167730039+clre20@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 21:04:54 +0800
+Subject: [PATCH] Plugin locks: skip async events, class plans for executor
+ listeners, module jars
+
+
+diff --git a/src/main/java/io/github/clre20/foliage/compat/PluginAnalyzer.java b/src/main/java/io/github/clre20/foliage/compat/PluginAnalyzer.java
+index 35f6cfc6039adc300bb19b47c84c6b102fd681dd..87930d32fcc21785cb01fa12c84d1a631c0c2c49 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/PluginAnalyzer.java
++++ b/src/main/java/io/github/clre20/foliage/compat/PluginAnalyzer.java
+@@ -46,7 +46,7 @@ import org.slf4j.Logger;
+ public final class PluginAnalyzer {
+ 
+     private static final Logger LOGGER = LogUtils.getClassLogger();
+-    private static final int FORMAT = 4;
++    private static final int FORMAT = 5;
+     public static final Path DIR = Path.of("foliage", "analysis");
+ 
+     public enum Kind {
+@@ -132,7 +132,9 @@ public final class PluginAnalyzer {
+                 out.put(p, 0);
+             }
+             for (final Handler h : this.handlers) {
+-                out.merge(h.plan, 1, Integer::sum);
++                if (!"*".equals(h.method)) { // whole-class plans of executor-registered listeners are not counted
++                    out.merge(h.plan, 1, Integer::sum);
++                }
+             }
+             return out;
+         }
+@@ -193,6 +195,7 @@ public final class PluginAnalyzer {
+             try {
+                 Files.createDirectories(DIR.resolve("plugins"));
+                 final Map<String, String> classOwners = classOwners(plugins);
++                CLASS_OWNERS = classOwners;
+                 for (final Plugin p : plugins) {
+                     try {
+                         analyzePlugin(p, classOwners);
+@@ -222,6 +225,94 @@ public final class PluginAnalyzer {
+     /** listener class -> handlers declared there (filled when the analysis finishes). */
+     private static volatile Map<String, List<Handler>> byListener = Map.of();
+ 
++    /** Class owners of the startup analysis, kept for jars analysed later (plugin modules). */
++    private static volatile Map<String, String> CLASS_OWNERS = Map.of();
++    /** Extra jars (plugin modules loaded from another jar, e.g. SuperiorSkyblock2's modules): jar -> report, null while pending. */
++    private static final Map<Path, java.util.Optional<Report>> EXTRA = new ConcurrentHashMap<>();
++    private static final java.util.concurrent.ExecutorService EXTRA_EXECUTOR = java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
++        final Thread t = new Thread(r, "Foliage Plugin Analyzer (modules)");
++        t.setDaemon(true);
++        t.setPriority(Thread.MIN_PRIORITY);
++        return t;
++    });
++
++    /**
++     * Listener classes that do not come from their plugin's jar (modules loaded by the plugin from its data folder) are
++     * analysed on first use. Returns true while the jar of {@code type} is still being analysed (callers must not cache
++     * a fallback plan then).
++     */
++    public static boolean analyseOwnJar(final Plugin plugin, final Class<?> type) {
++        if (!finished) {
++            return true;
++        }
++        final Path jar;
++        try {
++            final var src = type.getProtectionDomain().getCodeSource();
++            if (src == null) {
++                return false;
++            }
++            jar = Path.of(src.getLocation().toURI());
++        } catch (final Exception e) {
++            return false;
++        }
++        if (!Files.isRegularFile(jar) || jar.equals(jarOf(plugin))) {
++            return false;
++        }
++        final java.util.Optional<Report> done = EXTRA.get(jar);
++        if (done != null) {
++            return done.isEmpty();
++        }
++        if (EXTRA.putIfAbsent(jar, java.util.Optional.empty()) == null) {
++            EXTRA_EXECUTOR.execute(() -> {
++                try {
++                    final Report r = analyseJar(plugin, jar, plugin.getName() + "/" + jar.getFileName());
++                    EXTRA.put(jar, java.util.Optional.of(r));
++                    index();
++                    LOGGER.info("插件分析：{} 的模組 {} 完成（事件處理 {} 個）", plugin.getName(), jar.getFileName(), r.handlers.size());
++                } catch (final Throwable t) {
++                    LOGGER.warn("插件分析：{} 的模組 {} 失敗", plugin.getName(), jar.getFileName(), t);
++                    EXTRA.put(jar, java.util.Optional.of(new Report()));
++                }
++            });
++        }
++        return true;
++    }
++
++    /** Analyses one module jar of {@code plugin}; calls into the plugin itself are not cross-plugin calls. */
++    private static Report analyseJar(final Plugin plugin, final Path jar, final String label) throws Exception {
++        final Map<String, String> classOwners = CLASS_OWNERS;
++        final Report r = new Report();
++        r.plugin = label;
++        r.foliaSupported = plugin.getPluginMeta().isFoliaSupported();
++        final JarModel model = new JarModel();
++        try (JarFile jf = new JarFile(jar.toFile())) {
++            final var entries = jf.entries();
++            while (entries.hasMoreElements()) {
++                final JarEntry e = entries.nextElement();
++                if (e.isDirectory() || !e.getName().endsWith(".class") || e.getName().startsWith("META-INF/")) {
++                    continue;
++                }
++                try (InputStream in = jf.getInputStream(e)) {
++                    analyzeClass(in.readAllBytes(), r, model, plugin.getName(), classOwners);
++                } catch (final RuntimeException ignored) {
++                    // unreadable class: skip it
++                }
++            }
++        }
++        try {
++            for (final Plugin p : org.bukkit.Bukkit.getPluginManager().getPlugins()) {
++                final Path pj = jarOf(p);
++                if (pj != null) {
++                    FOREIGN_TYPES.jars.put(p.getName(), pj);
++                }
++            }
++            classifyHandlers(r, model, classOwners, plugin.getName());
++        } finally {
++            FOREIGN_TYPES.close();
++        }
++        return r;
++    }
++
+     /** Report of one plugin, or null while it is not analysed. */
+     public static Report report(final String plugin) {
+         return REPORTS.get(plugin);
+@@ -234,7 +325,11 @@ public final class PluginAnalyzer {
+ 
+     private static void index() {
+         final Map<String, List<Handler>> m = new java.util.HashMap<>();
+-        for (final Report r : REPORTS.values()) {
++        final List<Report> all = new ArrayList<>(REPORTS.values());
++        for (final java.util.Optional<Report> extra : EXTRA.values()) {
++            extra.ifPresent(all::add);
++        }
++        for (final Report r : all) {
+             for (final Handler h : r.handlers) {
+                 m.computeIfAbsent(h.listener, k -> new ArrayList<>()).add(h);
+             }
+@@ -550,71 +645,37 @@ public final class PluginAnalyzer {
+                 byKey.put(out.listener + "#" + out.method + h[2], out);
+                 continue;
+             }
+-            final java.util.ArrayDeque<String> queue = new java.util.ArrayDeque<>();
+-            final Set<String> seen = new java.util.HashSet<>();
+-            final String root = h[0] + "." + h[1] + h[2];
+-            queue.add(root);
+-            seen.add(root);
+-            String global = null;
+-            String internal = null;
+-            String snapshot = null;
+-            boolean capped = false;
+-            final Set<String> foreignClasses = new java.util.HashSet<>();
+-            while (!queue.isEmpty()) {
+-                final MethodInfo m = model.methods.get(queue.poll());
+-                if (m == null) {
+-                    continue;
+-                }
+-                if (global == null && m.global != null) {
+-                    global = m.global;
+-                }
+-                if (internal == null && m.internal != null) {
+-                    internal = m.internal;
+-                }
+-                if (snapshot == null && m.snapshot != null) {
+-                    snapshot = m.snapshot;
+-                }
+-                out.plugins.addAll(m.foreign);
+-                foreignClasses.addAll(m.foreignClasses);
+-                for (final String[] c : m.calls) {
+-                    if (!model.superOf.containsKey(c[0])) {
+-                        continue; // JDK, Bukkit or a library outside the jar
+-                    }
+-                    for (final String target : resolve(model, c[0], c[1], c[2])) {
+-                        if (seen.add(target)) {
+-                            if (seen.size() > MAX_REACH) {
+-                                capped = true;
+-                                queue.clear();
+-                                break;
+-                            }
+-                            queue.add(target);
+-                        }
+-                    }
+-                }
++            decide(out, model, List.of(h[0] + "." + h[1] + h[2]), classOwners, self);
++            byKey.put(out.listener + "#" + out.method + h[2], out);
++        }
++        // Listener classes without @EventHandler methods (registered with their own EventExecutor, e.g. Multiverse's
++        // @EventMethod): one plan for the whole class, from all of its methods, matching any event ("*")
++        final Set<String> withHandlers = new java.util.HashSet<>();
++        for (final String[] h : model.handlers) {
++            withHandlers.add(h[0]);
++        }
++        for (final String cls : model.superOf.keySet()) {
++            if (withHandlers.contains(cls) || !isListener(model, cls)) {
++                continue;
+             }
+-            out.plugins.remove(self);
+-            // Interfaces of another plugin (Vault's Economy, LuckPerms' API): the code that runs belongs to the plugins
+-            // that registered a provider for it, or to the interface's own plugin when nobody registered one.
+-            for (final String fc : foreignClasses) {
+-                if (FOREIGN_TYPES.isInterface(classOwners.get(fc), fc)) {
+-                    out.plugins.addAll(serviceProviders(fc));
++            final List<String> roots = new ArrayList<>();
++            final String prefix = cls + ".";
++            for (final String key : model.methods.keySet()) {
++                if (key.startsWith(prefix) && key.indexOf('.', prefix.length()) < 0) {
++                    roots.add(key);
+                 }
+             }
+-            out.plugins.remove(self);
+-            if (capped) {
+-                out.plan = Plan.GLOBAL;
+-                out.reason = "呼叫範圍超過 " + MAX_REACH + " 個方法";
+-            } else if (global != null || internal != null) {
+-                out.plan = Plan.GLOBAL;
+-                out.reason = global != null ? "走訪整台伺服器（" + global + "）" : "使用伺服器內部（" + internal + "）";
+-            } else if (!out.plugins.isEmpty()) {
+-                out.plan = Plan.MULTI;
+-                out.reason = "呼叫其他插件（" + String.join("、", out.plugins) + "）" + (snapshot != null ? "；讀取 " + snapshot : "");
++            final Handler out = new Handler();
++            out.listener = cls.replace('/', '.');
++            out.method = "*";
++            out.event = "*";
++            if (r.foliaSupported) {
++                out.plan = Plan.NONE;
++                out.reason = "插件標示 folia-supported";
+             } else {
+-                out.plan = Plan.PLUGIN;
+-                out.reason = snapshot != null ? "只動到自己的狀態；讀取 " + snapshot + "（執行緒安全快照）" : "只動到自己的狀態與事件本身";
++                decide(out, model, roots, classOwners, self);
+             }
+-            byKey.put(out.listener + "#" + out.method + h[2], out);
++            byKey.put(out.listener + "#*", out);
+         }
+         r.handlers.clear();
+         r.handlers.addAll(byKey.values());
+@@ -715,6 +776,102 @@ public final class PluginAnalyzer {
+ 
+     private static final ForeignTypes FOREIGN_TYPES = new ForeignTypes();
+ 
++    /** Walks everything reachable from {@code roots} inside the jar and sets the plan of {@code out}. */
++    private static void decide(final Handler out, final JarModel model, final java.util.Collection<String> roots,
++                               final Map<String, String> classOwners, final String self) {
++        final java.util.ArrayDeque<String> queue = new java.util.ArrayDeque<>();
++        final Set<String> seen = new java.util.HashSet<>();
++        for (final String root : roots) {
++            if (seen.add(root)) {
++                queue.add(root);
++            }
++        }
++        String global = null;
++        String internal = null;
++        String snapshot = null;
++        boolean capped = false;
++        final Set<String> foreignClasses = new java.util.HashSet<>();
++        while (!queue.isEmpty()) {
++            final MethodInfo m = model.methods.get(queue.poll());
++            if (m == null) {
++                continue;
++            }
++            if (global == null && m.global != null) {
++                global = m.global;
++            }
++            if (internal == null && m.internal != null) {
++                internal = m.internal;
++            }
++            if (snapshot == null && m.snapshot != null) {
++                snapshot = m.snapshot;
++            }
++            out.plugins.addAll(m.foreign);
++            foreignClasses.addAll(m.foreignClasses);
++            for (final String[] c : m.calls) {
++                if (!model.superOf.containsKey(c[0])) {
++                    continue; // JDK, Bukkit or a library outside the jar
++                }
++                for (final String target : resolve(model, c[0], c[1], c[2])) {
++                    if (seen.add(target)) {
++                        if (seen.size() > MAX_REACH) {
++                            capped = true;
++                            queue.clear();
++                            break;
++                        }
++                        queue.add(target);
++                    }
++                }
++            }
++        }
++        out.plugins.remove(self);
++        // Interfaces of another plugin (Vault's Economy, LuckPerms' API): the code that runs belongs to the plugins
++        // that registered a provider for it, or to the interface's own plugin when nobody registered one.
++        for (final String fc : foreignClasses) {
++            if (FOREIGN_TYPES.isInterface(classOwners.get(fc), fc)) {
++                out.plugins.addAll(serviceProviders(fc));
++            }
++        }
++        out.plugins.remove(self);
++        if (capped) {
++            out.plan = Plan.GLOBAL;
++            out.reason = "呼叫範圍超過 " + MAX_REACH + " 個方法";
++        } else if (global != null || internal != null) {
++            out.plan = Plan.GLOBAL;
++            out.reason = global != null ? "走訪整台伺服器（" + global + "）" : "使用伺服器內部（" + internal + "）";
++        } else if (!out.plugins.isEmpty()) {
++            out.plan = Plan.MULTI;
++            out.reason = "呼叫其他插件（" + String.join("、", out.plugins) + "）" + (snapshot != null ? "；讀取 " + snapshot : "");
++        } else {
++            out.plan = Plan.PLUGIN;
++            out.reason = snapshot != null ? "只動到自己的狀態；讀取 " + snapshot + "（執行緒安全快照）" : "只動到自己的狀態與事件本身";
++        }
++    }
++
++    /** True when the class (or a supertype inside the jar) implements org.bukkit.event.Listener. */
++    private static boolean isListener(final JarModel model, final String cls) {
++        final java.util.ArrayDeque<String> todo = new java.util.ArrayDeque<>();
++        final Set<String> seen = new java.util.HashSet<>();
++        todo.add(cls);
++        while (!todo.isEmpty()) {
++            final String c = todo.poll();
++            if ("org/bukkit/event/Listener".equals(c)) {
++                return true;
++            }
++            if (!seen.add(c) || !model.superOf.containsKey(c)) {
++                continue;
++            }
++            final String sup = model.superOf.get(c);
++            if (sup != null) {
++                todo.add(sup);
++            }
++            final String[] itf = model.interfacesOf.get(c);
++            if (itf != null) {
++                todo.addAll(java.util.Arrays.asList(itf));
++            }
++        }
++        return false;
++    }
++
+     /** Methods a call can land on inside the jar: the declared one, the inherited one, and overrides in subtypes. */
+     private static List<String> resolve(final JarModel model, final String owner, final String name, final String desc) {
+         final List<String> out = new ArrayList<>(2);
+diff --git a/src/main/java/io/github/clre20/foliage/compat/PluginLocks.java b/src/main/java/io/github/clre20/foliage/compat/PluginLocks.java
+index f24b895f3dbda497d4f58add2a3dc8d246d0b51e..70baf7c4d476fc93fd9c3ef3a5195c58142d0850 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/PluginLocks.java
++++ b/src/main/java/io/github/clre20/foliage/compat/PluginLocks.java
+@@ -53,7 +53,10 @@ public final class PluginLocks {
+     public static final LongAdder WAIT_NANOS = new LongAdder();
+ 
+     /** Resolved lock set for one listener class and one event class. */
+-    private record Resolved(boolean global, ReentrantLock[] locks, String[] names) {
++    private record Resolved(boolean global, ReentrantLock[] locks, String[] names, boolean unanalysed) {
++        Resolved(final boolean global, final ReentrantLock[] locks, final String[] names) {
++            this(global, locks, names, false);
++        }
+     }
+ 
+     /** Per listener class: event class name -> resolved locks. ClassValue does not keep plugin classes alive. */
+@@ -73,7 +76,9 @@ public final class PluginLocks {
+ 
+     /** Takes the locks for one event handler; pass the result to {@link #exit}. Returns null when nothing was taken. */
+     public static Object enter(final RegisteredListener registration, final Event event) {
+-        if (!enabled) {
++        // Paper runs asynchronous events (chat, pre-login, plugin async events) concurrently with the main thread and
++        // without any lock; locking them here would only make the tick thread wait for them
++        if (!enabled || event.isAsynchronous() || !ca.spottedleaf.moonrise.common.util.TickThread.isTickThread()) {
+             return null;
+         }
+         final Plugin plugin = registration.getPlugin();
+@@ -85,13 +90,14 @@ public final class PluginLocks {
+         final String eventName = event.getClass().getName();
+         Resolved r = perEvent.get(eventName);
+         if (r == null) {
+-            r = resolve(plugin.getName(), listenerClass, event.getClass());
+-            // until the analysis is done the conservative plan is used, but not remembered
+-            if (PluginAnalyzer.isFinished()) {
++            final boolean[] pending = new boolean[1];
++            r = resolve(plugin, listenerClass, event.getClass(), pending);
++            // a fallback plan used while an analysis is still running is not remembered
++            if (!pending[0]) {
+                 perEvent.put(eventName, r);
+             }
+         }
+-        return take(plugin.getName(), r, "事件");
++        return take(plugin.getName(), r, r.unanalysed() ? "事件:未分析" : "事件");
+     }
+ 
+     /** Takes the locks for one BukkitScheduler task of the plugin (the plugin's whole-jar plan, see {@link PluginAnalyzer.Report#taskGlobal}). */
+@@ -115,8 +121,8 @@ public final class PluginLocks {
+      * (PlaceholderAPI's downloaded expansions) take the global lock; Folia-supported plugins take none.
+      */
+     public static Object enterOwner(final Class<?> type, final String kind) {
+-        if (!enabled) {
+-            return null;
++        if (!enabled || !ca.spottedleaf.moonrise.common.util.TickThread.isTickThread()) {
++            return null; // placeholders resolved from async threads (chat, TAB) run unlocked, like on Paper
+         }
+         final Plugin owner = type.getClassLoader() instanceof io.papermc.paper.plugin.provider.classloader.ConfiguredPluginClassLoader loader
+             ? loader.getPlugin() : null;
+@@ -158,7 +164,8 @@ public final class PluginLocks {
+         return new Resolved(global, locks.toArray(new ReentrantLock[0]), names.toArray(new String[0]));
+     }
+ 
+-    private static Resolved resolve(final String plugin, final Class<?> listenerClass, final Class<?> eventClass) {
++    private static Resolved resolve(final Plugin pluginObj, final Class<?> listenerClass, final Class<?> eventClass, final boolean[] pending) {
++        final String plugin = pluginObj.getName();
+         boolean global = false;
+         boolean found = false;
+         final TreeSet<String> names = new TreeSet<>();
+@@ -169,7 +176,7 @@ public final class PluginLocks {
+                 continue;
+             }
+             for (final PluginAnalyzer.Handler h : hs) {
+-                if (!handles(h.event, eventClass)) {
++                if (!"*".equals(h.event) && !handles(h.event, eventClass)) {
+                     continue;
+                 }
+                 found = true;
+@@ -181,9 +188,11 @@ public final class PluginLocks {
+             }
+         }
+         if (!found) {
+-            // a listener registered with its own executor (no @EventHandler method): use the plugin's whole-jar plan;
+-            // while the analysis is still running, be safe and take the global lock
+-            return taskPlan(plugin);
++            // not analysed: a module jar of the plugin (analysed now, in the background) or the analysis is still
++            // running; use the plugin's whole-jar plan meanwhile
++            pending[0] = PluginAnalyzer.analyseOwnJar(pluginObj, listenerClass);
++            final Resolved jar = taskPlan(plugin);
++            return new Resolved(jar.global(), jar.locks(), jar.names(), true);
+         }
+         return build(global, names);
+     }
