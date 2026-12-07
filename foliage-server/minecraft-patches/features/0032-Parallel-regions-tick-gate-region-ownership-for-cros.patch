@@ -1,0 +1,235 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clre20 <167730039+clre20@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 21:14:46 +0800
+Subject: [PATCH] Parallel regions: tick gate, region ownership for
+ cross-region calls
+
+
+diff --git a/io/papermc/paper/threadedregions/ThreadedRegionizer.java b/io/papermc/paper/threadedregions/ThreadedRegionizer.java
+index a6783dfa43a5881794d1a2777bef87561afe46bc..848b0244e6c8a56faa761e09b907920c4a6751d5 100644
+--- a/io/papermc/paper/threadedregions/ThreadedRegionizer.java
++++ b/io/papermc/paper/threadedregions/ThreadedRegionizer.java
+@@ -1075,6 +1075,12 @@ public final class ThreadedRegionizer<R extends ThreadedRegionizer.ThreadedRegio
+             return this.state == STATE_TICKING;
+         }
+ 
++        // Foliage start - parallel mode: a bridging thread spins while another thread ticks this region
++        public boolean foliage$isTicking() {
++            return this.state == STATE_TICKING;
++        }
++        // Foliage end - parallel mode
++
+         private void removeDeadSection(final ThreadedRegionSection<R, S> section) {
+             this.deadSections.remove(section);
+         }
+diff --git a/io/papermc/paper/threadedregions/TickRegionScheduler.java b/io/papermc/paper/threadedregions/TickRegionScheduler.java
+index c8c471246754485800bd9e33503d93057f457595..dc246b8843add95d1e95ccbddee8a213b340b896 100644
+--- a/io/papermc/paper/threadedregions/TickRegionScheduler.java
++++ b/io/papermc/paper/threadedregions/TickRegionScheduler.java
+@@ -164,6 +164,12 @@ public final class TickRegionScheduler {
+         return server != null && Thread.currentThread() == server.getRunningThread();
+     }
+ 
++    // Foliage start - parallel mode
++    public static boolean foliage$isTickRunner() {
++        return Thread.currentThread() instanceof TickThreadRunner;
++    }
++    // Foliage end - parallel mode
++
+     /** Threads that may switch the current region: region tick threads, and the server thread in serial mode. */
+     public static boolean canSwapTickingRegion() {
+         return Thread.currentThread() instanceof TickThreadRunner || isSerialServerThread()
+@@ -419,6 +425,55 @@ public final class TickRegionScheduler {
+ 
+         @Override
+         public final boolean runTasks(final BooleanSupplier canContinue) {
++            // Foliage start - parallel mode: region work runs under the shared gate, the global region exclusively
++            if (!io.github.clre20.foliage.compat.ParallelTicks.ENABLED) {
++                return this.foliage$runTasks(canContinue);
++            }
++            io.github.clre20.foliage.compat.ParallelTicks.enterTick(this.region == null);
++            try {
++                return this.foliage$runTasks(canContinue);
++            } finally {
++                io.github.clre20.foliage.compat.ParallelTicks.exitTick(this.region == null);
++            }
++        }
++
++        // Foliage start - parallel mode: another thread may hold this region for a cross-region call, wait for it
++        private boolean foliage$tryMarkTicking() {
++            if (this.tryMarkTicking()) {
++                return true;
++            }
++            if (!io.github.clre20.foliage.compat.ParallelTicks.ENABLED) {
++                return false;
++            }
++            final long start = System.nanoTime();
++            try {
++                while (!this.cancelled.get()) {
++                    java.util.concurrent.locks.LockSupport.parkNanos(20_000L);
++                    if (this.tryMarkTicking()) {
++                        return true;
++                    }
++                }
++                return false;
++            } finally {
++                io.github.clre20.foliage.compat.ParallelTicks.SCHEDULE_WAIT_NANOS.add(System.nanoTime() - start);
++            }
++        }
++
++        private void foliage$own() {
++            if (io.github.clre20.foliage.compat.ParallelTicks.ENABLED && this.region != null) {
++                io.github.clre20.foliage.compat.ParallelTicks.own(this.region.region);
++            }
++        }
++
++        private void foliage$disown() {
++            if (io.github.clre20.foliage.compat.ParallelTicks.ENABLED && this.region != null) {
++                io.github.clre20.foliage.compat.ParallelTicks.disown(this.region.region);
++            }
++        }
++        // Foliage end - parallel mode
++
++        private boolean foliage$runTasks(final BooleanSupplier canContinue) {
++            // Foliage end - parallel mode
+             if (this.cancelled.get()) {
+                 return false;
+             }
+@@ -426,7 +481,7 @@ public final class TickRegionScheduler {
+             final long cpuStart = MEASURE_CPU_TIME ? THREAD_MX_BEAN.getCurrentThreadCpuTime() : 0L;
+             final long tickStart = System.nanoTime();
+ 
+-            if (!this.tryMarkTicking()) {
++            if (!this.foliage$tryMarkTicking()) {
+                 if (!this.cancelled.get()) {
+                     throw new IllegalStateException("Scheduled region should be acquirable");
+                 }
+@@ -434,6 +489,7 @@ public final class TickRegionScheduler {
+                 return false;
+             }
+ 
++            this.foliage$own(); // Foliage - parallel mode
+             TickRegionScheduler.setTickTask(this);
+             if (this.region != null) {
+                 TickRegionScheduler.setTickingRegion(this.region.region);
+@@ -469,11 +525,26 @@ public final class TickRegionScheduler {
+                 }
+             }
+ 
++            this.foliage$disown(); // Foliage - parallel mode
+             return this.markNotTicking() && !this.cancelled.get();
+         }
+ 
+         @Override
+         public final boolean runTick() {
++            // Foliage start - parallel mode
++            if (!io.github.clre20.foliage.compat.ParallelTicks.ENABLED) {
++                return this.foliage$runTick();
++            }
++            io.github.clre20.foliage.compat.ParallelTicks.enterTick(this.region == null);
++            try {
++                return this.foliage$runTick();
++            } finally {
++                io.github.clre20.foliage.compat.ParallelTicks.exitTick(this.region == null);
++            }
++        }
++
++        private boolean foliage$runTick() {
++            // Foliage end - parallel mode
+             // Remember, we are supposed use setScheduledStart if we return true here, otherwise
+             // the scheduler will try to schedule for the same time.
+             if (this.cancelled.get()) {
+@@ -486,7 +557,7 @@ public final class TickRegionScheduler {
+             // use max(), don't assume that tickStart >= scheduledStart
+             final long tickCount = Math.max(1L, this.tickSchedule.getPeriodsAhead(TIME_BETWEEN_TICKS, tickStart));
+ 
+-            if (!this.tryMarkTicking()) {
++            if (!this.foliage$tryMarkTicking()) {
+                 if (!this.cancelled.get()) {
+                     throw new IllegalStateException("Scheduled region should be acquirable");
+                 }
+@@ -498,6 +569,7 @@ public final class TickRegionScheduler {
+                 // region should be killed
+                 return false;
+             }
++            this.foliage$own(); // Foliage - parallel mode
+ 
+             TickRegionScheduler.setTickTask(this);
+             if (this.region != null) {
+@@ -567,6 +639,7 @@ public final class TickRegionScheduler {
+                 }
+             }
+ 
++            this.foliage$disown(); // Foliage - parallel mode
+             // Only AFTER updating the tickStart
+             return this.markNotTicking() && !this.cancelled.get();
+         }
+diff --git a/io/papermc/paper/threadedregions/TickRegions.java b/io/papermc/paper/threadedregions/TickRegions.java
+index cb4bf69e7811b987287b4c232d1704652b5e10ec..65556395772ad708c73ab6ff7197bf684976e222 100644
+--- a/io/papermc/paper/threadedregions/TickRegions.java
++++ b/io/papermc/paper/threadedregions/TickRegions.java
+@@ -44,7 +44,7 @@ public final class TickRegions implements ThreadedRegionizer.RegionCallbacks<Tic
+     private static int getTickThreads(final GlobalConfiguration.ThreadedRegions config) {
+         // Foliage start - serial mode: regions never tick concurrently while plugins run in normal mode
+         if (io.github.clre20.foliage.compat.SerialMode.ENABLED) {
+-            return 1;
++            return io.github.clre20.foliage.compat.ParallelTicks.ENABLED ? io.github.clre20.foliage.compat.ParallelTicks.THREADS : 1; // Foliage - parallel mode
+         }
+         // Foliage end - serial mode
+         int tickThreads;
+@@ -90,7 +90,7 @@ public final class TickRegions implements ThreadedRegionizer.RegionCallbacks<Tic
+         gridExponent = Math.min(31, gridExponent);
+         regionShift = gridExponent;
+         scheduler = new TickRegionScheduler(config.scheduler, tickThreads);
+-        LOGGER.info("Initialised " + config.scheduler + " region scheduler with initial " + tickThreads + " target thread(s)" + (io.github.clre20.foliage.compat.SerialMode.ENABLED ? " (serial mode)" : "")); // Foliage
++        LOGGER.info("Initialised " + config.scheduler + " region scheduler with initial " + tickThreads + " target thread(s)" + (io.github.clre20.foliage.compat.SerialMode.ENABLED ? (io.github.clre20.foliage.compat.ParallelTicks.ENABLED ? " (parallel mode)" : " (serial mode)") : "")); // Foliage
+     }
+ 
+     public static void start() {
+diff --git a/io/papermc/paper/threadedregions/commands/CommandFoliage.java b/io/papermc/paper/threadedregions/commands/CommandFoliage.java
+index b9385378f0a4b5f0b8243106719ad18dd6cba2d3..4bfcf41311402fbb9e02176901c05bc0be1fa722 100644
+--- a/io/papermc/paper/threadedregions/commands/CommandFoliage.java
++++ b/io/papermc/paper/threadedregions/commands/CommandFoliage.java
+@@ -318,6 +318,23 @@ public final class CommandFoliage extends Command {
+             if (!top.isEmpty()) {
+                 out.append(line("全域鎖最多：", info(String.join("｜", top))));
+             }
++            // Foliage start - parallel mode
++            if (!io.github.clre20.foliage.compat.PluginLocks.UNANALYSED.isEmpty()) {
++                final java.util.List<String> classes = new java.util.ArrayList<>();
++                io.github.clre20.foliage.compat.PluginLocks.UNANALYSED.forEach((cls, pl) -> classes.add(pl + ":" + cls.substring(cls.lastIndexOf('.') + 1)));
++                java.util.Collections.sort(classes);
++                out.append(line("未分析監聽器：", info(String.join("｜", classes.subList(0, Math.min(8, classes.size())))
++                    + (classes.size() > 8 ? "｜…共 " + classes.size() + " 個" : ""))));
++            }
++            if (io.github.clre20.foliage.compat.ParallelTicks.ENABLED) {
++                out.append(line("平行模式：", info(io.github.clre20.foliage.compat.ParallelTicks.THREADS + " 執行緒｜跨區 "
++                    + io.github.clre20.foliage.compat.ParallelTicks.BRIDGES.sum() + " 次（等待 " + io.github.clre20.foliage.compat.ParallelTicks.BRIDGE_WAITS.sum()
++                    + " 次 " + String.format(Locale.ROOT, "%.1f", io.github.clre20.foliage.compat.ParallelTicks.BRIDGE_WAIT_NANOS.sum() / 1.0e6) + " ms）｜借用 "
++                    + io.github.clre20.foliage.compat.ParallelTicks.BORROWS.sum() + "｜逾時 " + io.github.clre20.foliage.compat.ParallelTicks.TIMEOUTS.sum()
++                    + "｜停世界 " + io.github.clre20.foliage.compat.ParallelTicks.STOPS.sum() + " 次 " + String.format(Locale.ROOT, "%.1f", io.github.clre20.foliage.compat.ParallelTicks.STOP_NANOS.sum() / 1.0e6)
++                    + " ms｜閘門等待 " + String.format(Locale.ROOT, "%.1f", io.github.clre20.foliage.compat.ParallelTicks.GATE_WAIT_NANOS.sum() / 1.0e6) + " ms")));
++            }
++            // Foliage end - parallel mode
+         } else {
+             out.append(line("插件鎖：", info("未啟用（paper-global.yml threaded-regions.plugin-locks.enabled）")));
+         }
+diff --git a/net/minecraft/server/level/ServerChunkCache.java b/net/minecraft/server/level/ServerChunkCache.java
+index c23ec7b81377ed8f491a1d6a13c6086014b63dbb..dafdc44c055198c8425a115361b1f36f6aceac93 100644
+--- a/net/minecraft/server/level/ServerChunkCache.java
++++ b/net/minecraft/server/level/ServerChunkCache.java
+@@ -134,12 +134,11 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+                         this.level.regioniser.getRegionAtUnsynchronised(chunkX, chunkZ);
+                     boolean ran;
+                     if (target != null) {
+-                        final io.papermc.paper.threadedregions.ThreadedRegionizer.ThreadedRegion<io.papermc.paper.threadedregions.TickRegions.TickRegionData, io.papermc.paper.threadedregions.TickRegions.TickRegionSectionData> previous =
+-                            io.papermc.paper.threadedregions.TickRegionScheduler.swapTickingRegion(target);
++                        final Object foliage$token = io.github.clre20.foliage.compat.RegionContext.enterRegion(target); // Foliage - parallel mode: takes the region from its tick thread
+                         try {
+                             ran = this.mainThreadProcessor.pollTask();
+                         } finally {
+-                            io.papermc.paper.threadedregions.TickRegionScheduler.swapTickingRegion(previous);
++                            io.github.clre20.foliage.compat.RegionContext.exit(foliage$token);
+                         }
+                     } else {
+                         ran = this.level.taskQueueRegionData.executeGlobalChunkTask();

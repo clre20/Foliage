@@ -1,0 +1,603 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clre20 <167730039+clre20@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 21:14:47 +0800
+Subject: [PATCH] Parallel regions: ownership, stop the world for global plans,
+ plugin lock waits
+
+
+diff --git a/src/main/java/io/github/clre20/foliage/compat/ParallelTicks.java b/src/main/java/io/github/clre20/foliage/compat/ParallelTicks.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..65eb82012d1752db655265ef68e3b4a467777779
+--- /dev/null
++++ b/src/main/java/io/github/clre20/foliage/compat/ParallelTicks.java
+@@ -0,0 +1,253 @@
++package io.github.clre20.foliage.compat;
++
++import com.mojang.logging.LogUtils;
++import io.papermc.paper.threadedregions.ThreadedRegionizer;
++import io.papermc.paper.threadedregions.TickRegionScheduler;
++import io.papermc.paper.threadedregions.TickRegions;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Map;
++import java.util.concurrent.ConcurrentHashMap;
++import java.util.concurrent.atomic.AtomicBoolean;
++import java.util.concurrent.atomic.LongAdder;
++import java.util.concurrent.locks.LockSupport;
++import java.util.concurrent.locks.ReentrantReadWriteLock;
++import net.minecraft.server.MinecraftServer;
++import net.minecraft.server.level.ServerLevel;
++import org.slf4j.Logger;
++
++/**
++ * Phase C, step 4: parallel regions on top of serial mode.
++ * <ul>
++ *   <li><b>Gate</b> - region ticks share a read lock, the global tick (BukkitScheduler sync tasks, console, functions)
++ *   takes the write lock, so the global tick still sees a stopped world like Paper's main thread.</li>
++ *   <li><b>Ownership</b> - a cross-region call ({@link RegionContext}) marks the target region as ticking with Folia's
++ *   own {@code tryMarkTicking}, so its owner thread cannot tick it meanwhile; the call waits while another thread holds it.</li>
++ *   <li><b>Cycles</b> - when the holder of the wanted region is itself waiting (for a region or a plugin lock) on this
++ *   thread, it is parked and cannot touch its region until this thread finishes, so the call goes ahead without the
++ *   mark ("borrowed"). A wait longer than {@code bridge-wait-millis} also goes ahead and is counted.</li>
++ *   <li><b>Stop the world</b> - plugin code whose plan is GLOBAL (walks every entity, global data) running inside a
++ *   region tick first takes every other region.</li>
++ * </ul>
++ */
++public final class ParallelTicks {
++
++    private static final Logger LOGGER = LogUtils.getClassLogger();
++
++    public static volatile boolean ENABLED;
++    public static volatile int THREADS = 4;
++    public static volatile long bridgeWaitNanos = 1_000_000_000L;
++    private static boolean configured;
++
++    public static final LongAdder BRIDGES = new LongAdder();
++    public static final LongAdder BRIDGE_WAITS = new LongAdder();
++    public static final LongAdder BRIDGE_WAIT_NANOS = new LongAdder();
++    public static final LongAdder BORROWS = new LongAdder();
++    public static final LongAdder TIMEOUTS = new LongAdder();
++    public static final LongAdder STOPS = new LongAdder();
++    public static final LongAdder STOP_NANOS = new LongAdder();
++    public static final LongAdder GATE_WAIT_NANOS = new LongAdder();
++    public static final LongAdder SCHEDULE_WAIT_NANOS = new LongAdder();
++    private static final AtomicBoolean TIMEOUT_WARNED = new AtomicBoolean();
++
++    private static final ReentrantReadWriteLock GATE = new ReentrantReadWriteLock(true);
++    private static final Map<Object, Thread> OWNER = new ConcurrentHashMap<>();
++    private static final Map<Thread, State> STATES = new ConcurrentHashMap<>();
++
++    /** What a thread waits for: a region or a thread (the holder of a plugin lock). */
++    private static final class State {
++        volatile Object waitingFor;
++        int stopDepth;
++    }
++
++    public enum Acquire { MARKED, OWNED, BORROWED, GONE }
++
++    private ParallelTicks() {
++    }
++
++    /** From the configuration; only the first call (startup) can turn parallel mode on or off. */
++    public static synchronized void configure(final boolean enabled, final int threads, final int bridgeWaitMillis) {
++        bridgeWaitNanos = Math.max(1, Math.min(60_000, bridgeWaitMillis)) * 1_000_000L;
++        if (configured) {
++            return;
++        }
++        configured = true;
++        if (enabled && !SerialMode.ENABLED) {
++            LOGGER.warn("平行模式需要序列模式（-Dfoliage.serial=true），已忽略");
++            return;
++        }
++        ENABLED = enabled;
++        THREADS = Math.max(1, Math.min(64, threads));
++        if (enabled) {
++            PluginLocks.enabled = true;
++            LOGGER.info("平行模式：{} 條區域執行緒，插件鎖已一併開啟", THREADS);
++        }
++    }
++
++    private static State state() {
++        return STATES.computeIfAbsent(Thread.currentThread(), t -> new State());
++    }
++
++    // ---------------------------------------------------------------- gate
++
++    public static void enterTick(final boolean global) {
++        final long start = System.nanoTime();
++        if (global) {
++            GATE.writeLock().lock();
++        } else {
++            GATE.readLock().lock();
++        }
++        GATE_WAIT_NANOS.add(System.nanoTime() - start);
++    }
++
++    public static void exitTick(final boolean global) {
++        if (global) {
++            GATE.writeLock().unlock();
++        } else {
++            GATE.readLock().unlock();
++        }
++    }
++
++    /** True on the global tick, which already runs with every region stopped. */
++    public static boolean isWorldStopped() {
++        return GATE.isWriteLockedByCurrentThread();
++    }
++
++    // ---------------------------------------------------------------- ownership
++
++    public static void own(final Object region) {
++        OWNER.put(region, Thread.currentThread());
++    }
++
++    public static void disown(final Object region) {
++        OWNER.remove(region, Thread.currentThread());
++    }
++
++    /** Called while waiting for a plugin lock: the lock's holder, or null when the wait ends. */
++    public static void waitingFor(final Thread holder) {
++        state().waitingFor = holder;
++    }
++
++    /** Whether {@code holder} waits (directly or through a chain) for something {@code me} holds. */
++    private static boolean waitsOn(Thread holder, final Thread me) {
++        for (int hop = 0; hop < 16 && holder != null; hop++) {
++            final State s = STATES.get(holder);
++            final Object w = s == null ? null : s.waitingFor;
++            if (w == null) {
++                return false;
++            }
++            holder = w instanceof Thread t ? t : OWNER.get(w);
++            if (holder == me) {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    /** Takes a region for a cross-region call. MARKED must be released with {@link #release}. */
++    public static Acquire acquire(final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> region) {
++        final Thread me = Thread.currentThread();
++        if (OWNER.get(region) == me) {
++            return Acquire.OWNED;
++        }
++        if (region.tryMarkTicking(() -> false)) {
++            OWNER.put(region, me);
++            BRIDGES.increment();
++            return Acquire.MARKED;
++        }
++        if (!region.foliage$isTicking()) {
++            return Acquire.GONE;
++        }
++        final State st = state();
++        final long start = System.nanoTime();
++        BRIDGE_WAITS.increment();
++        try {
++            for (int spin = 0; ; spin++) {
++                final Thread holder = OWNER.get(region);
++                if (holder == me) {
++                    return Acquire.OWNED;
++                }
++                if (holder != null && waitsOn(holder, me)) {
++                    BORROWS.increment();
++                    return Acquire.BORROWED;
++                }
++                st.waitingFor = region;
++                LockSupport.parkNanos(spin < 50 ? 2_000L : 50_000L);
++                if (region.tryMarkTicking(() -> false)) {
++                    OWNER.put(region, me);
++                    BRIDGES.increment();
++                    return Acquire.MARKED;
++                }
++                if (!region.foliage$isTicking()) {
++                    return Acquire.GONE;
++                }
++                if (System.nanoTime() - start > bridgeWaitNanos) {
++                    TIMEOUTS.increment();
++                    if (TIMEOUT_WARNED.compareAndSet(false, true)) {
++                        LOGGER.warn("平行模式：跨區域呼叫等待超過 {} 毫秒，這次直接執行（之後不再提示，次數見 /foliage plugins）",
++                            bridgeWaitNanos / 1_000_000L, new Throwable("跨區域呼叫位置"));
++                    }
++                    return Acquire.BORROWED;
++                }
++            }
++        } finally {
++            st.waitingFor = null;
++            BRIDGE_WAIT_NANOS.add(System.nanoTime() - start);
++        }
++    }
++
++    public static void release(final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> region) {
++        OWNER.remove(region);
++        region.markNotTicking();
++    }
++
++    // ---------------------------------------------------------------- stop the world
++
++    /**
++     * Takes every region for plugin code with a GLOBAL plan running inside a region tick. Returns the regions to give
++     * back with {@link #resume}, or null when nothing was taken.
++     */
++    public static Object stopWorld() {
++        if (!ENABLED || !TickRegionScheduler.foliage$isTickRunner() || isWorldStopped()) {
++            return null;
++        }
++        final State st = state();
++        if (st.stopDepth > 0) {
++            st.stopDepth++;
++            return st; // nested: already stopped
++        }
++        final long start = System.nanoTime();
++        STOPS.increment();
++        final List<ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData>> all = new ArrayList<>();
++        for (final ServerLevel level : MinecraftServer.getServer().getAllLevels()) {
++            level.regioniser.computeForAllRegionsUnsynchronised(all::add);
++        }
++        all.sort((a, b) -> Long.compare(a.id, b.id));
++        final List<ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData>> held = new ArrayList<>(all.size());
++        for (final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> region : all) {
++            if (acquire(region) == Acquire.MARKED) {
++                held.add(region);
++            }
++        }
++        st.stopDepth = 1;
++        STOP_NANOS.add(System.nanoTime() - start);
++        return held;
++    }
++
++    @SuppressWarnings("unchecked")
++    public static void resume(final Object token) {
++        if (token == null) {
++            return;
++        }
++        final State st = state();
++        if (--st.stopDepth > 0 || token instanceof State) {
++            return;
++        }
++        st.stopDepth = 0;
++        final List<ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData>> held =
++            (List<ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData>>) token;
++        for (int i = held.size() - 1; i >= 0; i--) {
++            release(held.get(i));
++        }
++    }
++}
+diff --git a/src/main/java/io/github/clre20/foliage/compat/PluginAnalyzer.java b/src/main/java/io/github/clre20/foliage/compat/PluginAnalyzer.java
+index 87930d32fcc21785cb01fa12c84d1a631c0c2c49..5cefe36f56a03052515ff31745b71c522ca2543a 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/PluginAnalyzer.java
++++ b/src/main/java/io/github/clre20/foliage/compat/PluginAnalyzer.java
+@@ -46,7 +46,7 @@ import org.slf4j.Logger;
+ public final class PluginAnalyzer {
+ 
+     private static final Logger LOGGER = LogUtils.getClassLogger();
+-    private static final int FORMAT = 5;
++    private static final int FORMAT = 6;
+     public static final Path DIR = Path.of("foliage", "analysis");
+ 
+     public enum Kind {
+@@ -459,6 +459,20 @@ public final class PluginAnalyzer {
+     private static final Set<String> GLOBAL_METHODS = Set.of(
+         "getEntities", "getLivingEntities", "getEntitiesByClass", "getEntitiesByClasses", "getLoadedChunks"
+     );
++    /**
++     * Server-wide data that is not owned by any region: scoreboards, boss bars, world time/weather/game rules and
++     * commands (a dispatched command may touch any of it). Two regions must not change it at the same time.
++     */
++    private static final Set<String> GLOBAL_DATA_METHODS = Set.of(
++        "dispatchCommand", "getScoreboardManager", "createBossBar", "setTime", "setFullTime", "setStorm", "setThundering",
++        "setWeatherDuration", "setThunderDuration", "setClearWeatherDuration", "setGameRule", "setGameRuleValue", "setDifficulty"
++    );
++
++    private static boolean globalData(final String owner, final String name) {
++        return owner.startsWith("org/bukkit/scoreboard/") || owner.startsWith("org/bukkit/boss/")
++            || (GLOBAL_OWNERS.contains(owner) && GLOBAL_DATA_METHODS.contains(name));
++    }
++
+     private static final Set<String> SNAPSHOT_METHODS = Set.of("getOnlinePlayers", "getWorlds", "getOfflinePlayers", "getPlayers");
+     private static final Set<String> GLOBAL_OWNERS = Set.of(
+         "org/bukkit/Bukkit", "org/bukkit/Server", "org/bukkit/World", "org/bukkit/RegionAccessor"
+@@ -570,7 +584,7 @@ public final class PluginAnalyzer {
+ 
+                     @Override
+                     public void visitMethodInsn(final int opcode, final String mOwner, final String mName, final String mDesc, final boolean itf) {
+-                        if (GLOBAL_OWNERS.contains(mOwner) && GLOBAL_METHODS.contains(mName)) {
++                        if ((GLOBAL_OWNERS.contains(mOwner) && GLOBAL_METHODS.contains(mName)) || globalData(mOwner, mName)) {
+                             r.globalWorldCalls++;
+                             add(r.globalExamples, simple(mOwner) + "." + mName);
+                             if (info.global == null) {
+diff --git a/src/main/java/io/github/clre20/foliage/compat/PluginLocks.java b/src/main/java/io/github/clre20/foliage/compat/PluginLocks.java
+index 70baf7c4d476fc93fd9c3ef3a5195c58142d0850..77fe41f30427b32587bf69c072819354b530e458 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/PluginLocks.java
++++ b/src/main/java/io/github/clre20/foliage/compat/PluginLocks.java
+@@ -37,11 +37,13 @@ public final class PluginLocks {
+     public static volatile boolean enabled;
+     public static volatile long nestedWaitMillis = 50L;
+ 
+-    private static final ReentrantLock GLOBAL = new ReentrantLock();
++    private static final OwnedLock GLOBAL = new OwnedLock();
+     private static final Map<String, ReentrantLock> PLUGIN_LOCKS = new ConcurrentHashMap<>();
+     private static final ThreadLocal<int[]> DEPTH = ThreadLocal.withInitial(() -> new int[1]);
+     private static final Map<String, Resolved> TASK_PLANS = new ConcurrentHashMap<>();
+     private static final Map<String, Boolean> WARNED = new ConcurrentHashMap<>();
++    /** Listener class -> plugin, for listeners not found in the analysis (shown by /foliage plugins). */
++    public static final Map<String, String> UNANALYSED = new ConcurrentHashMap<>();
+ 
+     public static final LongAdder CALLS = new LongAdder();
+     /** Global-lock calls per "plugin（事件/排程）", to see what still serialises everything. */
+@@ -70,8 +72,15 @@ public final class PluginLocks {
+     private PluginLocks() {
+     }
+ 
++    /** ReentrantLock that tells who holds it (parallel mode: cycle detection, see {@link ParallelTicks}). */
++    private static final class OwnedLock extends ReentrantLock {
++        Thread holder() {
++            return this.getOwner();
++        }
++    }
++
+     private static ReentrantLock lockOf(final String plugin) {
+-        return PLUGIN_LOCKS.computeIfAbsent(plugin, k -> new ReentrantLock());
++        return PLUGIN_LOCKS.computeIfAbsent(plugin, k -> new OwnedLock());
+     }
+ 
+     /** Takes the locks for one event handler; pass the result to {@link #exit}. Returns null when nothing was taken. */
+@@ -191,6 +200,10 @@ public final class PluginLocks {
+             // not analysed: a module jar of the plugin (analysed now, in the background) or the analysis is still
+             // running; use the plugin's whole-jar plan meanwhile
+             pending[0] = PluginAnalyzer.analyseOwnJar(pluginObj, listenerClass);
++            if (!pending[0] && UNANALYSED.putIfAbsent(listenerClass.getName(), plugin) == null) {
++                LOGGER.info("插件鎖：{} 的監聽器 {}（{}）不在分析結果中，改用整個 jar 的計畫", plugin, listenerClass.getName(),
++                    listenerClass.getClassLoader() == null ? "bootstrap" : listenerClass.getClassLoader().getClass().getSimpleName());
++            }
+             final Resolved jar = taskPlan(plugin);
+             return new Resolved(jar.global(), jar.locks(), jar.names(), true);
+         }
+@@ -231,10 +244,22 @@ public final class PluginLocks {
+         }
+         depth[0]++;
+         LOCKED.increment();
++        // Foliage start - parallel mode: global plans inside a region tick stop every other region first
++        if (r.global() && ParallelTicks.ENABLED) {
++            final Object stopped = ParallelTicks.stopWorld();
++            if (stopped != null) {
++                return new Stopped(all ? r : new Partial(r, globalTaken, mask), stopped);
++            }
++        }
++        // Foliage end - parallel mode
+         // the common case returns the shared plan itself: no allocation per call
+         return all ? r : new Partial(r, globalTaken, mask);
+     }
+ 
++    /** Locks of a call that also stopped the other regions (parallel mode). */
++    private record Stopped(Object locks, Object regions) {
++    }
++
+     /** Locks of a call where a nested lock was skipped. */
+     private record Partial(Resolved r, boolean global, long mask) {
+     }
+@@ -253,6 +278,28 @@ public final class PluginLocks {
+         }
+         CONTENDED.increment();
+         final long start = System.nanoTime();
++        // Foliage start - parallel mode: wait in short steps and publish whom we wait for (cycle detection)
++        if (ParallelTicks.ENABLED && lock instanceof OwnedLock owned) {
++            final long limit = nested ? nestedWaitMillis * 1_000_000L : Long.MAX_VALUE;
++            try {
++                while (true) {
++                    ParallelTicks.waitingFor(owned.holder());
++                    if (lock.tryLock(1L, TimeUnit.MILLISECONDS)) {
++                        return true;
++                    }
++                    if (System.nanoTime() - start > limit) {
++                        break;
++                    }
++                }
++            } catch (final InterruptedException e) {
++                Thread.currentThread().interrupt();
++            } finally {
++                ParallelTicks.waitingFor(null);
++                WAIT_NANOS.add(System.nanoTime() - start);
++            }
++            return skipped(plugin);
++        }
++        // Foliage end - parallel mode
+         try {
+             if (!nested) {
+                 lock.lock();
+@@ -266,6 +313,10 @@ public final class PluginLocks {
+         } finally {
+             WAIT_NANOS.add(System.nanoTime() - start);
+         }
++        return skipped(plugin);
++    }
++
++    private static boolean skipped(final String plugin) {
+         SKIPPED.increment();
+         if (WARNED.putIfAbsent(plugin, Boolean.TRUE) == null) {
+             LOGGER.warn("插件鎖：{} 的巢狀呼叫等不到鎖，這次不加鎖執行（之後同插件不再提示）", plugin);
+@@ -273,10 +324,16 @@ public final class PluginLocks {
+         return false;
+     }
+ 
+-    public static void exit(final Object token) {
++    public static void exit(Object token) {
+         if (token == null) {
+             return;
+         }
++        // Foliage start - parallel mode
++        if (token instanceof Stopped stopped) {
++            ParallelTicks.resume(stopped.regions());
++            token = stopped.locks();
++        }
++        // Foliage end - parallel mode
+         final Resolved r;
+         final boolean global;
+         final long mask;
+diff --git a/src/main/java/io/github/clre20/foliage/compat/RegionContext.java b/src/main/java/io/github/clre20/foliage/compat/RegionContext.java
+index bbdf9586658559832a6b474fb0aa3ee5cae823cc..042fa929392927d0acefe6e7d37c6e3851abff4c 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/RegionContext.java
++++ b/src/main/java/io/github/clre20/foliage/compat/RegionContext.java
+@@ -15,7 +15,8 @@ import org.bukkit.craftbukkit.entity.CraftEntity;
+ /**
+  * Temporarily switches the current region to the region owning the object a plugin is about to access.
+  * Every plugin call into a region-bound Bukkit object is wrapped as {@code token = enterX(target); try { call } finally { exit(token); }}
+- * by {@link RegionBridgeTransformer}. Only active in {@link SerialMode}, where no two regions tick at the same time.
++ * by {@link RegionBridgeTransformer}. Only active in {@link SerialMode}; in parallel mode the target region is taken from its
++ * tick thread first ({@link ParallelTicks}).
+  */
+ public final class RegionContext {
+ 
+@@ -205,16 +206,66 @@ public final class RegionContext {
+         if (target == current) {
+             return NONE;
+         }
++        // Foliage start - parallel mode: take the region from its tick thread first
++        if (ParallelTicks.ENABLED && TickRegionScheduler.foliage$isTickRunner()) {
++            for (int attempt = 0; ; attempt++) {
++                final ParallelTicks.Acquire got = ParallelTicks.acquire(target);
++                if (got != ParallelTicks.Acquire.GONE) {
++                    final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> previous =
++                        TickRegionScheduler.swapTickingRegion(target);
++                    return got == ParallelTicks.Acquire.MARKED ? new Held(previous, target) : (previous == null ? NO_REGION : previous);
++                }
++                // merged or split meanwhile: look the chunk up again
++                target = level.regioniser.getRegionAtUnsynchronised(chunkX, chunkZ);
++                if (target == null || target == TickRegionScheduler.getCurrentRegion() || attempt > 100) {
++                    return NONE;
++                }
++            }
++        }
++        // Foliage end - parallel mode
+         final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> previous =
+             TickRegionScheduler.swapTickingRegion(target);
+         return previous == null ? NO_REGION : previous;
+     }
+ 
++    // Foliage start - parallel mode
++    /** A region marked for the call; given back on exit. */
++    private record Held(ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> previous,
++                        ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> region) {
++    }
++
++    /** Enters a known region (chunk loads waiting on the region's task queue). */
++    public static Object enterRegion(final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> target) {
++        if (target == null || target == TickRegionScheduler.getCurrentRegion()) {
++            return NONE;
++        }
++        if (ParallelTicks.ENABLED && TickRegionScheduler.foliage$isTickRunner()) {
++            final ParallelTicks.Acquire got = ParallelTicks.acquire(target);
++            if (got == ParallelTicks.Acquire.GONE) {
++                return NONE;
++            }
++            final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> previous =
++                TickRegionScheduler.swapTickingRegion(target);
++            return got == ParallelTicks.Acquire.MARKED ? new Held(previous, target) : (previous == null ? NO_REGION : previous);
++        }
++        final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> previous =
++            TickRegionScheduler.swapTickingRegion(target);
++        return previous == null ? NO_REGION : previous;
++    }
++    // Foliage end - parallel mode
++
+     @SuppressWarnings("unchecked")
+     public static void exit(final Object token) {
+         if (token == NONE) {
+             return;
+         }
++        // Foliage start - parallel mode
++        if (token instanceof Held held) {
++            TickRegionScheduler.swapTickingRegion(held.previous());
++            ParallelTicks.release(held.region());
++            return;
++        }
++        // Foliage end - parallel mode
+         TickRegionScheduler.swapTickingRegion(token == NO_REGION ? null
+             : (ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData>) token);
+     }
+diff --git a/src/main/java/io/github/clre20/foliage/compat/SerialTickFrame.java b/src/main/java/io/github/clre20/foliage/compat/SerialTickFrame.java
+index 36ca34d5d162a977d50d94cf2db79d8517ae847d..f0ecc9995dcef3e1bfc16af9ee6cabf4f23469c6 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/SerialTickFrame.java
++++ b/src/main/java/io/github/clre20/foliage/compat/SerialTickFrame.java
+@@ -36,18 +36,30 @@ public final class SerialTickFrame {
+         if (global) {
+             close();
+             open((int) (globalTickCount + 1L)); // Paper numbers the tick after the increment
+-        } else if (!open) {
++        } else if (!open && !ParallelTicks.ENABLED) {
+             open(number + 1); // regions ticked before the first global tick
+         }
+     }
+ 
+     /** Called on the tick thread after a global or region tick, with its start and end times. */
+     public static void afterTick(final long startNs, final long endNs) {
+-        if (open && endNs > startNs) {
+-            busyNs += endNs - startNs;
++        if (!open || endNs <= startNs) {
++            return;
++        }
++        // Foliage start - parallel mode: a server tick is busy for the global tick (world stopped) plus its busiest region thread
++        if (ParallelTicks.ENABLED && !ParallelTicks.isWorldStopped()) {
++            synchronized (PER_THREAD) {
++                final long[] busy = PER_THREAD.computeIfAbsent(Thread.currentThread(), t -> new long[1]);
++                busy[0] += endNs - startNs;
++            }
++            return;
+         }
++        // Foliage end - parallel mode
++        busyNs += endNs - startNs;
+     }
+ 
++    private static final java.util.Map<Thread, long[]> PER_THREAD = new java.util.HashMap<>();
++
+     private static void open(final int tick) {
+         open = true;
+         busyNs = 0L;
+@@ -61,6 +73,18 @@ public final class SerialTickFrame {
+             return;
+         }
+         open = false;
++        // Foliage start - parallel mode
++        if (ParallelTicks.ENABLED) {
++            long max = 0L;
++            synchronized (PER_THREAD) {
++                for (final long[] b : PER_THREAD.values()) {
++                    max = Math.max(max, b[0]);
++                    b[0] = 0L;
++                }
++            }
++            busyNs += max;
++        }
++        // Foliage end - parallel mode
+         final long busy = busyNs;
+         final int w = written;
+         history[w % HISTORY] = busy;
+diff --git a/src/main/java/io/papermc/paper/configuration/GlobalConfiguration.java b/src/main/java/io/papermc/paper/configuration/GlobalConfiguration.java
+index 6fd5d2e28fdcff11a9b997067c75a3032d4a8513..c1c6a9731a8ec6c6fc928cc145b14e7dbda6844a 100644
+--- a/src/main/java/io/papermc/paper/configuration/GlobalConfiguration.java
++++ b/src/main/java/io/papermc/paper/configuration/GlobalConfiguration.java
+@@ -437,6 +437,23 @@ public class GlobalConfiguration extends ConfigurationPart {
+             }
+         }
+         // Foliage end - phase C: plugin locks
++        // Foliage start - phase C: parallel regions
++        public Parallel parallel;
++
++        public class Parallel extends ConfigurationPart {
++            @Comment("Experimental: tick regions on several threads while keeping Paper plugin behaviour (plugin locks are turned on with it). Restart required.")
++            public boolean enabled = false;
++            @Comment("Region tick threads in parallel mode. Restart required.")
++            public int threads = 4;
++            @Comment("Longest wait (ms) for another region held by a different thread before the call goes ahead anyway")
++            public int bridgeWaitMillis = 1000;
++
++            @PostProcess
++            public void postProcess() {
++                io.github.clre20.foliage.compat.ParallelTicks.configure(this.enabled, this.threads, this.bridgeWaitMillis);
++            }
++        }
++        // Foliage end - phase C: parallel regions
+ 
+         @PostProcess
+         public void postProcess() {
