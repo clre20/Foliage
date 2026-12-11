@@ -1,0 +1,219 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clre20 <167730039+clre20@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 19:29:46 +0800
+Subject: [PATCH] Plugin locks per handler method, skip events the executor
+ ignores; parallel efficiency stats
+
+
+diff --git a/src/main/java/io/github/clre20/foliage/compat/ParallelTicks.java b/src/main/java/io/github/clre20/foliage/compat/ParallelTicks.java
+index 65eb82012d1752db655265ef68e3b4a467777779..ae817e7b4ec59f3da9e6580c7d4e1601e679e601 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/ParallelTicks.java
++++ b/src/main/java/io/github/clre20/foliage/compat/ParallelTicks.java
+@@ -58,6 +58,7 @@ public final class ParallelTicks {
+     private static final class State {
+         volatile Object waitingFor;
+         int stopDepth;
++        long tickStart;
+     }
+ 
+     public enum Acquire { MARKED, OWNED, BORROWED, GONE }
+@@ -94,20 +95,105 @@ public final class ParallelTicks {
+         final long start = System.nanoTime();
+         if (global) {
+             GATE.writeLock().lock();
++            globalStart = System.nanoTime();
++            GATE_WAIT_NANOS.add(globalStart - start);
+         } else {
+             GATE.readLock().lock();
++            GATE_WAIT_NANOS.add(System.nanoTime() - start);
+         }
+-        GATE_WAIT_NANOS.add(System.nanoTime() - start);
+     }
+ 
+     public static void exitTick(final boolean global) {
+         if (global) {
++            final long now = System.nanoTime();
++            GLOBAL_NANOS.add(now - globalStart);
++            if (now - lastReport > REPORT_NANOS) {
++                lastReport = now;
++                LOGGER.info("平行模式（近 {} 分鐘）：{}", REPORT_NANOS / 60_000_000_000L, report(true));
++            }
+             GATE.writeLock().unlock();
+         } else {
+             GATE.readLock().unlock();
+         }
+     }
+ 
++    // ---------------------------------------------------------------- efficiency (shown by /foliage plugins, logged every 30 min)
++
++    private static final long REPORT_NANOS = 30L * 60L * 1_000_000_000L;
++    private static volatile long globalStart;
++    private static volatile long lastReport = System.nanoTime();
++    private static final LongAdder GLOBAL_NANOS = new LongAdder();
++    private static final LongAdder REGION_NANOS = new LongAdder();
++    private static final LongAdder REGION_TICKS = new LongAdder();
++    private static final Object ACTIVE_LOCK = new Object();
++    private static int active;
++    private static long activeSince;
++    private static long anyActiveNanos;
++    private static final Map<Long, RegionStat> REGION_STATS = new ConcurrentHashMap<>();
++    private static long windowStart = System.nanoTime();
++    private static long[] windowBase = new long[3];
++
++    private static final class RegionStat {
++        final LongAdder nanos = new LongAdder();
++        volatile String where;
++    }
++
++    private static void regionStarted(final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> region) {
++        state().tickStart = System.nanoTime();
++        synchronized (ACTIVE_LOCK) {
++            if (active++ == 0) {
++                activeSince = state().tickStart;
++            }
++        }
++    }
++
++    private static void regionEnded(final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> region) {
++        final long now = System.nanoTime();
++        final long took = now - state().tickStart;
++        synchronized (ACTIVE_LOCK) {
++            if (--active == 0) {
++                anyActiveNanos += now - activeSince;
++            }
++        }
++        REGION_NANOS.add(took);
++        REGION_TICKS.increment();
++        final RegionStat stat = REGION_STATS.computeIfAbsent(region.id, k -> new RegionStat());
++        stat.nanos.add(took);
++        if (stat.where == null) {
++            final net.minecraft.world.level.ChunkPos c = region.getCenterChunk();
++            stat.where = region.regioniser.world.getWorld().getName() + (c == null ? "" : "(" + c.getMinBlockX() + "," + c.getMinBlockZ() + ")");
++        }
++    }
++
++    /** Efficiency since the last reset: region/global tick time per second, how many regions ran at once, busiest regions. */
++    public static synchronized String report(final boolean reset) {
++        final long now = System.nanoTime();
++        final double secs = Math.max(1e-9, (now - windowStart) / 1e9);
++        final long region = REGION_NANOS.sum() - windowBase[0];
++        final long global = GLOBAL_NANOS.sum() - windowBase[1];
++        long any;
++        synchronized (ACTIVE_LOCK) {
++            any = anyActiveNanos + (active > 0 ? now - activeSince : 0L);
++        }
++        any -= windowBase[2];
++        final List<Map.Entry<Long, RegionStat>> top = new ArrayList<>(REGION_STATS.entrySet());
++        top.sort((a, b) -> Long.compare(b.getValue().nanos.sum(), a.getValue().nanos.sum()));
++        final StringBuilder sb = new StringBuilder();
++        sb.append(String.format(java.util.Locale.ROOT, "區域 tick %.1f ms/s（%d 個區域）｜全域 tick %.1f ms/s｜平均同時 %.2f 條",
++            region / 1e6 / secs, REGION_STATS.size(), global / 1e6 / secs, any > 0 ? (double) region / any : 0.0));
++        sb.append("｜最忙：");
++        for (int i = 0; i < Math.min(3, top.size()); i++) {
++            final RegionStat st = top.get(i).getValue();
++            sb.append(i == 0 ? "" : "、").append(st.where).append(String.format(java.util.Locale.ROOT, " %.1f ms/s", st.nanos.sum() / 1e6 / secs));
++        }
++        if (reset) {
++            windowStart = now;
++            windowBase = new long[] {REGION_NANOS.sum(), GLOBAL_NANOS.sum(), any + windowBase[2]};
++            REGION_STATS.clear();
++        }
++        return sb.toString();
++    }
++
+     /** True on the global tick, which already runs with every region stopped. */
+     public static boolean isWorldStopped() {
+         return GATE.isWriteLockedByCurrentThread();
+@@ -115,11 +201,13 @@ public final class ParallelTicks {
+ 
+     // ---------------------------------------------------------------- ownership
+ 
+-    public static void own(final Object region) {
++    public static void own(final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> region) {
+         OWNER.put(region, Thread.currentThread());
++        regionStarted(region);
+     }
+ 
+-    public static void disown(final Object region) {
++    public static void disown(final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> region) {
++        regionEnded(region);
+         OWNER.remove(region, Thread.currentThread());
+     }
+ 
+diff --git a/src/main/java/io/github/clre20/foliage/compat/PluginLocks.java b/src/main/java/io/github/clre20/foliage/compat/PluginLocks.java
+index 77fe41f30427b32587bf69c072819354b530e458..f6796c4eb0a8d03dfde542d3d20078e82e48a212 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/PluginLocks.java
++++ b/src/main/java/io/github/clre20/foliage/compat/PluginLocks.java
+@@ -61,6 +61,34 @@ public final class PluginLocks {
+         }
+     }
+ 
++    /**
++     * Event type accepted by an {@code @EventHandler} executor (Paper's hidden-class template), or null for other
++     * executors. Subclasses without their own HandlerList (CreatureSpawnEvent, ItemSpawnEvent, EntityBlockFormEvent...)
++     * share the parent's list, so the handler is called with every sibling event and its executor returns at once:
++     * no plugin code runs, so nothing is locked.
++     */
++    /** An @EventHandler executor: its event type, method name and per-event plans (per method, not per class). */
++    private record Exec(Class<?> event, String method, Map<String, Resolved> plans) {
++    }
++
++    private static final ClassValue<Exec> ACCEPTS = new ClassValue<>() {
++        @Override
++        protected Exec computeValue(final Class<?> type) {
++            if (!type.isHidden() || !type.getName().startsWith("io.papermc.paper.event.executor.MethodHandleEventExecutorTemplate")) {
++                return null;
++            }
++            try {
++                final java.lang.reflect.Field f = type.getDeclaredField("EVENT_CLASS");
++                f.setAccessible(true);
++                final java.lang.reflect.Field m = type.getDeclaredField("METHOD");
++                m.setAccessible(true);
++                return new Exec((Class<?>) f.get(null), ((java.lang.reflect.Method) m.get(null)).getName(), new ConcurrentHashMap<>());
++            } catch (final ReflectiveOperationException | RuntimeException e) {
++                return null;
++            }
++        }
++    };
++
+     /** Per listener class: event class name -> resolved locks. ClassValue does not keep plugin classes alive. */
+     private static final ClassValue<Map<String, Resolved>> CACHE = new ClassValue<>() {
+         @Override
+@@ -94,13 +122,17 @@ public final class PluginLocks {
+         if (plugin.getPluginMeta().isFoliaSupported()) {
+             return null;
+         }
++        final Exec exec = ACCEPTS.get(registration.getExecutor().getClass());
++        if (exec != null && !exec.event().isInstance(event)) {
++            return null; // the executor skips this event
++        }
+         final Class<?> listenerClass = registration.getListener().getClass();
+-        final Map<String, Resolved> perEvent = CACHE.get(listenerClass);
++        final Map<String, Resolved> perEvent = exec != null ? exec.plans() : CACHE.get(listenerClass);
+         final String eventName = event.getClass().getName();
+         Resolved r = perEvent.get(eventName);
+         if (r == null) {
+             final boolean[] pending = new boolean[1];
+-            r = resolve(plugin, listenerClass, event.getClass(), pending);
++            r = resolve(plugin, listenerClass, event.getClass(), exec == null ? null : exec.method(), pending);
+             // a fallback plan used while an analysis is still running is not remembered
+             if (!pending[0]) {
+                 perEvent.put(eventName, r);
+@@ -173,7 +205,7 @@ public final class PluginLocks {
+         return new Resolved(global, locks.toArray(new ReentrantLock[0]), names.toArray(new String[0]));
+     }
+ 
+-    private static Resolved resolve(final Plugin pluginObj, final Class<?> listenerClass, final Class<?> eventClass, final boolean[] pending) {
++    private static Resolved resolve(final Plugin pluginObj, final Class<?> listenerClass, final Class<?> eventClass, final String method, final boolean[] pending) {
+         final String plugin = pluginObj.getName();
+         boolean global = false;
+         boolean found = false;
+@@ -185,7 +217,7 @@ public final class PluginLocks {
+                 continue;
+             }
+             for (final PluginAnalyzer.Handler h : hs) {
+-                if (!"*".equals(h.event) && !handles(h.event, eventClass)) {
++                if (!"*".equals(h.event) && (!handles(h.event, eventClass) || (method != null && !method.equals(h.method)))) {
+                     continue;
+                 }
+                 found = true;
