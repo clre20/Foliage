@@ -1,0 +1,3277 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clre20 <167730039+clre20@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 02:43:52 +0800
+Subject: [PATCH] Foliage r30
+
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
+index 3c29be8be0ae20100a946238bb71aab23240e4ff..1247abc2e6b0ec4f39fc0912d248e571dc86971b 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
+@@ -347,6 +347,17 @@ public final class ChunkHolderManager {
+         // Folia start - region threading
+         this.saveAllChunksRegionised(flush, shutdown, logProgress, emergency, true, true, true);
+     }
++    // Foliage start - split out of saveAllChunksRegionised
++    public void foliage$flushStorage() {
++        MoonriseRegionFileIO.flush(this.world);
++        try {
++            MoonriseRegionFileIO.flushRegionStorages(this.world);
++        } catch (final IOException ex) {
++            LOGGER.error("Exception when flushing regions in world '" + WorldUtil.getWorldName(this.world) + "'", ex);
++        }
++    }
++    // Foliage end
++
+     public void saveAllChunksRegionised(final boolean flush, final boolean shutdown, final boolean logProgress,
+                                         final boolean emergency, final boolean first, final boolean last, final boolean checkRegion) {
+         final List<NewChunkHolder> holders = new java.util.ArrayList<>(this.chunkHolders.size() / 10);
+@@ -448,12 +459,7 @@ public final class ChunkHolderManager {
+             }
+         }
+         if (last && flush) { // Folia - region threading
+-            MoonriseRegionFileIO.flush(this.world);
+-            try {
+-                MoonriseRegionFileIO.flushRegionStorages(this.world);
+-            } catch (final IOException ex) {
+-                LOGGER.error("Exception when flushing regions in world '" + WorldUtil.getWorldName(this.world) + "'", ex);
+-            }
++            this.foliage$flushStorage(); // Foliage - split out
+         }
+         if (logProgress) {
+             LOGGER.info(
+diff --git a/io/papermc/paper/threadedregions/RegionizedServer.java b/io/papermc/paper/threadedregions/RegionizedServer.java
+index ac5ed07c1d64f75c78dc707b180ce0e56a3cdc89..3ed82113447a3fd4a6e8638ee0d80387b1c61762 100644
+--- a/io/papermc/paper/threadedregions/RegionizedServer.java
++++ b/io/papermc/paper/threadedregions/RegionizedServer.java
+@@ -87,6 +87,17 @@ public final class RegionizedServer {
+         this.notifyTasks();
+     }
+ 
++    // Foliage start - serial mode: MinecraftServer#managedBlock waits for tasks of this queue
++    public boolean foliage$runQueuedTask() {
++        final Runnable run = this.globalTickQueue.poll();
++        if (run == null) {
++            return false;
++        }
++        run.run();
++        return true;
++    }
++    // Foliage end - serial mode
++
+     public void notifyTasks() {
+         TickRegions.getScheduler().setHasTasks(this.tickHandle);
+     }
+@@ -252,6 +263,15 @@ public final class RegionizedServer {
+ 
+     private void globalTick(final long tickCount) {
+         ++this.tickCount;
++        // Foliage start - serial mode: /tick
++        final MinecraftServer foliage$server = MinecraftServer.getServer();
++        final boolean foliage$sprinting = io.github.clre20.foliage.compat.SerialMode.ENABLED && foliage$server.tickRateManager().isSprinting() && foliage$server.tickRateManager().checkShouldSprintThisTick();
++        TickRegionScheduler.foliage$setSprinting(foliage$sprinting);
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) {
++            foliage$server.tickRateManager().tick();
++        }
++        final boolean foliage$runs = !io.github.clre20.foliage.compat.SerialMode.ENABLED || foliage$server.tickRateManager().runsNormally();
++        // Foliage end - serial mode
+         // expire invalid click command callbacks
+         io.papermc.paper.adventure.providers.ClickCallbackProviderImpl.ADVENTURE_CLICK_MANAGER.handleQueue((int)this.tickCount); // Paper // Folia - region threading - moved to global tick
+         io.papermc.paper.adventure.providers.ClickCallbackProviderImpl.DIALOG_CLICK_MANAGER.handleQueue((int)this.tickCount); // Paper // Folia - region threading - moved to global tick
+@@ -261,10 +281,16 @@ public final class RegionizedServer {
+         // Foliage start - serial mode: run BukkitScheduler sync tasks on the global region
+         if (io.github.clre20.foliage.compat.SerialMode.ENABLED) {
+             ((org.bukkit.craftbukkit.scheduler.CraftScheduler)Bukkit.getScheduler()).mainThreadHeartbeat();
++            // chat threads (legacy chat events, conversations), logins and MCUtil.ensureMain hand work to "the main thread" here
++            Runnable queued;
++            while ((queued = foliage$server.processQueue.poll()) != null) {
++                queued.run();
++            }
+         }
+         // Foliage end - serial mode
+ 
+         // clock tick
++        if (foliage$runs) // Foliage - serial mode
+         this.tickClocks();
+ 
+         // commands
+@@ -295,6 +321,23 @@ public final class RegionizedServer {
+ 
+         // player list
+         MinecraftServer.getServer().getPlayerList().tick();
++        // Foliage start - serial mode
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) {
++            net.minecraft.server.waypoints.ServerWaypointManager.foliage$tick(this.worlds); // locator bar
++            // Folia only saves scoreboards, level.dat (time, weather, game rules) and other world data at shutdown
++            if (foliage$server.autosavePeriod > 0 && this.tickCount % foliage$server.autosavePeriod == 0L) {
++                foliage$server.saveGlobalData(false);
++                for (final ServerLevel world : this.worlds) {
++                    if (!world.noSave) {
++                        world.saveIncrementally(true); // WorldSaveEvent + level data, like Paper
++                    }
++                }
++            }
++            if (foliage$sprinting) {
++                foliage$server.tickRateManager().endTickWork();
++            }
++        }
++        // Foliage end - serial mode
+     }
+ 
+     private void tickPlayerSample() {
+@@ -383,22 +426,27 @@ public final class RegionizedServer {
+         // this may not be the case - and thus, only the global tick thread can do anything.
+         world.taskQueueRegionData.drainGlobalChunkTasks();
+ 
++        final boolean foliage$runs = !io.github.clre20.foliage.compat.SerialMode.ENABLED || world.tickRateManager().runsNormally(); // Foliage - serial mode: /tick freeze
+         // worldborder tick
++        if (foliage$runs) // Foliage - serial mode
+         this.tickWorldBorder(world);
+ 
+         // weather cycle
++        if (foliage$runs) // Foliage - serial mode
+         this.advanceWeatherCycle(world);
+ 
+         // sleep status
+         this.checkNightSkip(world);
+ 
+         // update raids
++        if (foliage$runs) // Foliage - serial mode
+         this.updateRaids(world);
+ 
+         // sky brightness
+         this.updateSkyBrightness(world);
+ 
+         // time ticking (TODO API synchronisation?)
++        if (foliage$runs) // Foliage - serial mode
+         this.tickTime(world, tickCount);
+ 
+         world.updateTickData();
+diff --git a/io/papermc/paper/threadedregions/RegionizedWorldData.java b/io/papermc/paper/threadedregions/RegionizedWorldData.java
+index 70ce24e958962825b66ac2a7633ddefb264053de..933fe276ec3e4d1b37280459bb7de4f1f71cefb4 100644
+--- a/io/papermc/paper/threadedregions/RegionizedWorldData.java
++++ b/io/papermc/paper/threadedregions/RegionizedWorldData.java
+@@ -356,6 +356,17 @@ public final class RegionizedWorldData {
+             world.regioniser.getRegionAtUnsynchronised(chunkX, chunkZ);
+         return region == null ? null : region.getData().getRegionizedData(world.worldRegionData);
+     }
++
++    public static int foliage$tickableBlockEntities(final ServerLevel world) {
++        final int[] count = {0};
++        world.regioniser.computeForAllRegionsUnsynchronised(region -> {
++            final RegionizedWorldData data = region.getData().getRegionizedData(world.worldRegionData);
++            if (data != null) {
++                count[0] += data.blockEntityTickers.size();
++            }
++        });
++        return count[0];
++    }
+     // Foliage end - serial mode
+ 
+     public static void forEachTrackerEntity(final ServerLevel world, final java.util.function.Consumer<Entity> consumer) {
+diff --git a/io/papermc/paper/threadedregions/TickRegionScheduler.java b/io/papermc/paper/threadedregions/TickRegionScheduler.java
+index 0a1a87e17d32caa7900a8c720af55fc5130b2239..16cb2f5eaeebcc7b2bd67f4abada96ea688855de 100644
+--- a/io/papermc/paper/threadedregions/TickRegionScheduler.java
++++ b/io/papermc/paper/threadedregions/TickRegionScheduler.java
+@@ -42,6 +42,18 @@ public final class TickRegionScheduler {
+ 
+     public static final int TICK_RATE = 20;
+     public static final long TIME_BETWEEN_TICKS = 1_000_000_000L / TICK_RATE; // ns
++    // Foliage start - serial mode: /tick rate and /tick sprint
++    private static volatile long foliage$period = TIME_BETWEEN_TICKS;
++    private static volatile boolean foliage$sprinting;
++
++    public static void foliage$setTickPeriod(final long nanos) {
++        foliage$period = Math.max(1L, nanos);
++    }
++
++    static void foliage$setSprinting(final boolean sprinting) {
++        foliage$sprinting = sprinting;
++    }
++    // Foliage end - serial mode
+     // Folia start - watchdog
+     public static final FoliaWatchdogThread WATCHDOG_THREAD = new FoliaWatchdogThread();
+     static {
+@@ -556,7 +568,12 @@ public final class TickRegionScheduler {
+             final long tickStart = System.nanoTime();
+ 
+             // use max(), don't assume that tickStart >= scheduledStart
+-            final long tickCount = Math.max(1L, this.tickSchedule.getPeriodsAhead(TIME_BETWEEN_TICKS, tickStart));
++            // Foliage start - serial mode: with another tick rate a late tick is just late (like Paper), nothing is skipped to catch up
++            final long period = foliage$period;
++            final boolean sprinting = foliage$sprinting;
++            final boolean customRate = sprinting || period != TIME_BETWEEN_TICKS;
++            final long tickCount = customRate ? 1L : Math.max(1L, this.tickSchedule.getPeriodsAhead(TIME_BETWEEN_TICKS, tickStart));
++            // Foliage end - serial mode
+ 
+             if (!this.foliage$tryMarkTicking()) {
+                 if (!this.cancelled.get() && !io.github.clre20.foliage.compat.ParallelTicks.isStopping()) { // Foliage - parallel mode
+@@ -581,7 +598,7 @@ public final class TickRegionScheduler {
+             this.lastTickStart = tickStart;
+ 
+             final long scheduledStart = this.getScheduledStart();
+-            final long scheduledEnd = scheduledStart + TIME_BETWEEN_TICKS;
++            final long scheduledEnd = scheduledStart + period; // Foliage - serial mode: tick rate
+ 
+             final long intermediateTaskTime;
+             final long intermediateTaskTimeCPU;
+@@ -624,8 +641,15 @@ public final class TickRegionScheduler {
+                 // in order to ensure all regions get their chance at scheduling, we have to ensure that regions
+                 // that exceed the max tick time are not always prioritised over everything else. Thus, we use the greatest
+                 // of the current time and "ideal" next tick start.
++                // Foliage start - serial mode: tick rate
++                if (customRate) {
++                    this.tickSchedule.setLastPeriod(sprinting ? tickEnd - period : TimeUtil.getGreatestTime(tickEnd - period, this.tickSchedule.getLastPeriod() + period));
++                    this.setScheduledStart(sprinting ? tickEnd : this.tickSchedule.getDeadline(period));
++                } else {
++                // Foliage end - serial mode
+                 this.tickSchedule.advanceBy(tickCount, TIME_BETWEEN_TICKS);
+                 this.setScheduledStart(TimeUtil.getGreatestTime(tickEnd, this.tickSchedule.getDeadline(TIME_BETWEEN_TICKS)));
++                } // Foliage - serial mode
+ 
+                 final TickTime time = new TickTime(
+                     lastTickStart, scheduledStart, tickStart, cpuStart, tickEnd, cpuEnd,
+diff --git a/net/minecraft/commands/Commands.java b/net/minecraft/commands/Commands.java
+index 4a5200e09f174fd9eded35a3e2169caf37af3aeb..d2022fef27d251534e74c19492fe360466f477d1 100644
+--- a/net/minecraft/commands/Commands.java
++++ b/net/minecraft/commands/Commands.java
+@@ -209,10 +209,10 @@ public class Commands {
+         if (io.github.clre20.foliage.compat.SerialMode.ENABLED) BossBarCommands.register(this.dispatcher, context); // Foliage - serial mode: registered like Paper // Folia - region threading - TODO
+         ClearInventoryCommands.register(this.dispatcher, context);
+         if (io.github.clre20.foliage.compat.SerialMode.ENABLED) CloneCommands.register(this.dispatcher, context); // Foliage - serial mode: registered like Paper // Folia - region threading - TODO
+-        //ComputeCommand.register(this.dispatcher, context); // Folia - region threading - TODO
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) ComputeCommand.register(this.dispatcher, context); // Foliage - serial mode: registered like Paper // Folia - region threading - TODO
+         DamageCommand.register(this.dispatcher, context);
+         if (io.github.clre20.foliage.compat.SerialMode.ENABLED) DataCommands.register(this.dispatcher, context); // Foliage - serial mode: registered like Paper // Folia - region threading - TODO
+-        //DataPackCommand.register(this.dispatcher, context); // Folia - region threading - TODO
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) DataPackCommand.register(this.dispatcher, context); // Foliage - serial mode: registered like Paper // Folia - region threading - TODO
+         //DebugCommand.register(this.dispatcher); // Folia - region threading - TODO
+         DefaultGameModeCommands.register(this.dispatcher);
+         if (io.github.clre20.foliage.compat.SerialMode.ENABLED) DialogCommand.register(this.dispatcher, context); // Foliage - serial mode: registered like Paper // Folia - region threading - TODO
+@@ -242,7 +242,7 @@ public class Commands {
+         PlaySoundCommand.register(this.dispatcher);
+         PostEffectCommand.register(this.dispatcher);
+         RandomCommand.register(this.dispatcher);
+-        //ReloadCommand.register(this.dispatcher); // Folia - region threading
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) ReloadCommand.register(this.dispatcher); // Foliage - serial mode: registered like Paper // Folia - region threading
+         RecipeCommand.register(this.dispatcher);
+         FetchProfileCommand.register(this.dispatcher);
+         if (io.github.clre20.foliage.compat.SerialMode.ENABLED) ReturnCommand.register(this.dispatcher); // Foliage - serial mode: registered like Paper // Folia - region threading
+@@ -267,11 +267,11 @@ public class Commands {
+         TeleportCommand.register(this.dispatcher);
+         TellRawCommand.register(this.dispatcher, context);
+         //TestCommand.register(this.dispatcher, context); // Folia - region threading
+-        //TickCommand.register(this.dispatcher); // Folia - region threading - TODO later
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) TickCommand.register(this.dispatcher); // Foliage - serial mode: registered like Paper // Folia - region threading - TODO later
+         TimeCommand.register(this.dispatcher, context);
+         TitleCommand.register(this.dispatcher, context);
+         if (io.github.clre20.foliage.compat.SerialMode.ENABLED) TriggerCommand.register(this.dispatcher); // Foliage - serial mode: registered like Paper // Folia - region threading - TODO later
+-        //WaypointCommand.register(this.dispatcher, context); // Folia - region threading - TODO later
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) WaypointCommand.register(this.dispatcher, context); // Foliage - serial mode: registered like Paper // Folia - region threading - TODO later
+         WeatherCommand.register(this.dispatcher);
+         WorldBorderCommand.register(this.dispatcher);
+         if (JvmProfiler.INSTANCE.isAvailable()) {
+@@ -303,7 +303,7 @@ public class Commands {
+             PardonCommand.register(this.dispatcher);
+             PardonIpCommand.register(this.dispatcher);
+             //PerfCommand.register(this.dispatcher); // Folia - region threading - TODO later
+-            //SaveAllCommand.register(this.dispatcher); // Folia - region threading - TODO later
++            if (io.github.clre20.foliage.compat.SerialMode.ENABLED) SaveAllCommand.register(this.dispatcher); // Foliage - serial mode: registered like Paper // Folia - region threading - TODO later
+             SaveOffCommand.register(this.dispatcher);
+             SaveOnCommand.register(this.dispatcher);
+             SetPlayerIdleTimeoutCommand.register(this.dispatcher);
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index faad09227c134819db2f7796d2cdafeb533326b3..165a144ef6f6fa93c810ad779816e7ebe720b216 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -496,7 +496,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+ 
+     @Override
+     public <V> CompletableFuture<V> submit(java.util.function.Supplier<V> task) {
+-        if (true) {
++        if (!io.github.clre20.foliage.compat.SerialMode.ENABLED) { // Foliage - serial mode
+             throw new UnsupportedOperationException();
+         }
+         return super.submit(task);
+@@ -504,7 +504,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+ 
+     @Override
+     public CompletableFuture<Void> submit(Runnable task) {
+-        if (true) {
++        if (!io.github.clre20.foliage.compat.SerialMode.ENABLED) { // Foliage - serial mode
+             throw new UnsupportedOperationException();
+         }
+         return super.submit(task);
+@@ -512,15 +512,17 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+ 
+     @Override
+     public void schedule(TickTask task) {
+-        if (true) {
++        if (!io.github.clre20.foliage.compat.SerialMode.ENABLED) { // Foliage - serial mode
+             throw new UnsupportedOperationException();
+         }
+-        super.schedule(task);
++        // Foliage start - serial mode: the queue of the global tick
++        io.papermc.paper.threadedregions.RegionizedServer.getInstance().addTask(() -> this.doRunTask(task));
++        // Foliage end - serial mode
+     }
+ 
+     @Override
+     public void executeBlocking(Runnable runnable) {
+-        if (true) {
++        if (!io.github.clre20.foliage.compat.SerialMode.ENABLED) { // Foliage - serial mode
+             throw new UnsupportedOperationException();
+         }
+         super.executeBlocking(runnable);
+@@ -528,7 +530,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+ 
+     @Override
+     public void execute(Runnable runnable) {
+-        if (true) {
++        if (!io.github.clre20.foliage.compat.SerialMode.ENABLED) { // Foliage - serial mode
+             throw new UnsupportedOperationException();
+         }
+         super.execute(runnable);
+@@ -1549,16 +1551,27 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+     @Override
+     // Paper start - anything that does try to post to main during watchdog crash, run on watchdog
+     public TickTask wrapRunnable(Runnable runnable) {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return new TickTask(this.getTickCount(), runnable); // Foliage - serial mode
+         throw new UnsupportedOperationException(); // Folia - region threading
+     }
+ 
+     @Override
+     protected boolean shouldRun(final TickTask task) {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return true; // Foliage - serial mode
+         throw new UnsupportedOperationException(); // Folia - region threading
+     }
+ 
+     @Override
+     protected boolean pollTask() {
++        // Foliage start - serial mode: "the main thread" is the global tick, its queue holds what execute() was given
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) {
++            io.github.clre20.foliage.compat.ParallelTicks.needWorld();
++            if (!io.github.clre20.foliage.compat.ParallelTicks.holdsWorld()) {
++                return false; // a region tick: other regions are running, leave the queue to the global tick
++            }
++            return io.papermc.paper.threadedregions.RegionizedServer.getInstance().foliage$runQueuedTask();
++        }
++        // Foliage end - serial mode
+         throw new UnsupportedOperationException(); // Folia - region threading
+     }
+ 
+@@ -1582,8 +1595,10 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+     }
+ 
+     @Override
++    // Foliage start - serial mode
++    // Foliage end - serial mode
+     protected void doRunTask(final TickTask task) {
+-        if (true) throw new UnsupportedOperationException(); // Folia - region threading
++        if (!io.github.clre20.foliage.compat.SerialMode.ENABLED) throw new UnsupportedOperationException(); // Folia - region threading
+         Profiler.get().incrementCounter("runTask");
+         super.doRunTask(task);
+     }
+@@ -1812,6 +1827,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+     // Folia - region threading - use absolute time instead of this
+ 
+     public void onTickRateChanged() {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) io.papermc.paper.threadedregions.TickRegionScheduler.foliage$setTickPeriod(this.tickRateManager.nanosecondsPerTick()); // Foliage - serial mode
+         // Folia - region threading - use absolute time instead of this
+     }
+ 
+@@ -2317,6 +2333,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+     }
+ 
+     public int getTickCount() {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return (int) io.papermc.paper.threadedregions.RegionizedServer.getCurrentTick(); // Foliage - serial mode
+         throw new UnsupportedOperationException(); // Folia - region threading
+     }
+ 
+@@ -2376,7 +2393,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+ 
+     @Override
+     public void executeIfPossible(final Runnable command) {
+-        if (true) throw new UnsupportedOperationException(); // Folia - region threading
++        if (!io.github.clre20.foliage.compat.SerialMode.ENABLED) throw new UnsupportedOperationException(); // Folia - region threading
+         if (this.isStopped()) {
+             throw new io.papermc.paper.util.ServerStopRejectedExecutionException("Server already shutting down"); // Paper - do not prematurely disconnect players on stop
+         }
+@@ -2463,7 +2480,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+                 this.worldData.setDataConfiguration(newConfig);
+                 this.resources.managers.updateComponentsAndStaticRegistryTags();
+                 this.resources.managers.getRecipeManager().finalizeRecipeLoading(this.worldData.enabledFeatures());
+-                if (Thread.currentThread() != this.serverThread) return; // Paper
++                if (io.github.clre20.foliage.compat.SerialMode.ENABLED ? !this.isSameThread() : Thread.currentThread() != this.serverThread) return; // Paper // Foliage - serial mode
+                 // Paper start - we don't need to save everything, just advancements
+                 // this.getPlayerList().saveAll();
+                 for (final ServerPlayer player : this.getPlayerList().getPlayers()) {
+diff --git a/net/minecraft/server/commands/AdvancementCommands.java b/net/minecraft/server/commands/AdvancementCommands.java
+index 078adce62ba6b2e447eed1c72b7897d1045df154..d2f3317202b0b1a4c60975de8102d594655ee6d5 100644
+--- a/net/minecraft/server/commands/AdvancementCommands.java
++++ b/net/minecraft/server/commands/AdvancementCommands.java
+@@ -230,6 +230,33 @@ public class AdvancementCommands {
+         return perform(source, players, action, advancements, true);
+     }
+ 
++    // Foliage start - serial mode: Paper's code; Folia runs this later and returns another result
++    private static int foliage$perform(final CommandSourceStack source, final Collection<ServerPlayer> players, final AdvancementCommands.Action action, final Collection<AdvancementHolder> advancements, final boolean showAdvancements) throws CommandSyntaxException {
++        try (io.github.clre20.foliage.compat.RegionContext.Walk foliage$regions = new io.github.clre20.foliage.compat.RegionContext.Walk()) {
++        CommandResponseTracker<ServerPlayer> tracker = CommandResponseTracker.create();
++
++        for (ServerPlayer player : foliage$regions.over(players)) {
++            tracker.track(player, action.perform(player, advancements, showAdvancements));
++        }
++
++        int advancementCount = advancements.size();
++        if (advancementCount == 1) {
++            AdvancementHolder advancementName = Iterables.getOnlyElement(advancements);
++            if (tracker.totalValue() == 0) {
++                throw (CommandSyntaxException)tracker.dispatch(CommandResponseTracker.ElementType.ANY, action.singleAdvancementsError, advancementName);
++            } else {
++                return tracker.sendFeedback(source, true, CommandResponseTracker.ElementType.NON_ZERO, action.singleAdvancementSuccessResponse, advancementName);
++            }
++        } else if (tracker.totalValue() == 0) {
++            throw (CommandSyntaxException)tracker.dispatch(CommandResponseTracker.ElementType.ANY, action.multipleAdvancementsError, advancementCount);
++        } else {
++            return tracker.sendFeedback(source, true, CommandResponseTracker.ElementType.NON_ZERO, action.multipleAdvancementsSuccessResponse, advancementCount);
++        }
++    
++        }
++    }
++    // Foliage end - serial mode
++
+     private static int perform(
+         final CommandSourceStack source,
+         final Collection<ServerPlayer> players,
+@@ -237,6 +264,7 @@ public class AdvancementCommands {
+         final Collection<AdvancementHolder> advancements,
+         final boolean showAdvancements
+     ) throws CommandSyntaxException {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return foliage$perform(source, players, action, advancements, showAdvancements); // Foliage - serial mode
+         CommandResponseTracker<ServerPlayer> tracker = CommandResponseTracker.create();
+ 
+         for (ServerPlayer player : players) {
+@@ -264,6 +292,30 @@ public class AdvancementCommands {
+         }
+     }
+ 
++    // Foliage start - serial mode: Paper's code; Folia runs this later and returns another result
++    private static int foliage$performCriterion(final CommandSourceStack source, final Collection<ServerPlayer> players, final AdvancementCommands.Action action, final AdvancementHolder holder, final String criterion) throws CommandSyntaxException {
++        try (io.github.clre20.foliage.compat.RegionContext.Walk foliage$regions = new io.github.clre20.foliage.compat.RegionContext.Walk()) {
++        Advancement advancement = holder.value();
++        if (!advancement.criteria().containsKey(criterion)) {
++            throw ERROR_CRITERION_NOT_FOUND.create(Advancement.name(holder), criterion);
++        }
++
++        CommandResponseTracker<ServerPlayer> tracker = CommandResponseTracker.create();
++
++        for (ServerPlayer player : foliage$regions.over(players)) {
++            tracker.track(player, action.performCriterion(player, holder, criterion));
++        }
++
++        if (tracker.totalValue() == 0) {
++            throw (CommandSyntaxException)tracker.dispatch(CommandResponseTracker.ElementType.ANY, action.criterionError, holder, criterion);
++        } else {
++            return tracker.sendFeedback(source, true, CommandResponseTracker.ElementType.NON_ZERO, action.criterionSuccessResponse, holder, criterion);
++        }
++    
++        }
++    }
++    // Foliage end - serial mode
++
+     private static int performCriterion(
+         final CommandSourceStack source,
+         final Collection<ServerPlayer> players,
+@@ -271,6 +323,7 @@ public class AdvancementCommands {
+         final AdvancementHolder holder,
+         final String criterion
+     ) throws CommandSyntaxException {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return foliage$performCriterion(source, players, action, holder, criterion); // Foliage - serial mode
+         Advancement advancement = holder.value();
+         if (!advancement.criteria().containsKey(criterion)) {
+             throw ERROR_CRITERION_NOT_FOUND.create(Advancement.name(holder), criterion);
+diff --git a/net/minecraft/server/commands/AttributeCommand.java b/net/minecraft/server/commands/AttributeCommand.java
+index 55ca9994b01366dac21903dc8251691c03f1a899..91af6757edfa335b728e5090c8f00210e10a7cfa 100644
+--- a/net/minecraft/server/commands/AttributeCommand.java
++++ b/net/minecraft/server/commands/AttributeCommand.java
+@@ -263,7 +263,23 @@ public class AttributeCommand {
+     }
+     // Folia end - region threading
+ 
++    // Foliage start - serial mode: Paper's code; Folia runs this later and returns another result
++    private static int foliage$getAttributeValue(final CommandSourceStack source, final Entity target, final Holder<Attribute> attribute, final double scale) throws CommandSyntaxException {
++        try (io.github.clre20.foliage.compat.RegionContext.Walk foliage$regions = new io.github.clre20.foliage.compat.RegionContext.Walk()) {
++            foliage$regions.enter(target);
++        LivingEntity livingEntity = getEntityWithAttribute(target, attribute);
++        double result = livingEntity.getAttributeValue(attribute);
++        source.sendSuccess(
++            () -> Component.translatable("commands.attribute.value.get.success", getAttributeDescription(attribute), target.getDisplayName(), result), false
++        );
++        return (int)(result * scale);
++    
++        }
++    }
++    // Foliage end - serial mode
++
+     private static int getAttributeValue(final CommandSourceStack source, final Entity target, final Holder<Attribute> attribute, final double scale) throws CommandSyntaxException {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return foliage$getAttributeValue(source, target, attribute, scale); // Foliage - serial mode
+         // Folia start - region threading
+         target.getBukkitEntity().taskScheduler.scheduleOrExecute((Entity newTarget) -> {
+             try {
+@@ -283,7 +299,24 @@ public class AttributeCommand {
+         // Folia end - region threading
+     }
+ 
++    // Foliage start - serial mode: Paper's code; Folia runs this later and returns another result
++    private static int foliage$getAttributeBase(final CommandSourceStack source, final Entity target, final Holder<Attribute> attribute, final double scale) throws CommandSyntaxException {
++        try (io.github.clre20.foliage.compat.RegionContext.Walk foliage$regions = new io.github.clre20.foliage.compat.RegionContext.Walk()) {
++            foliage$regions.enter(target);
++        LivingEntity livingEntity = getEntityWithAttribute(target, attribute);
++        double result = livingEntity.getAttributeBaseValue(attribute);
++        source.sendSuccess(
++            () -> Component.translatable("commands.attribute.base_value.get.success", getAttributeDescription(attribute), target.getDisplayName(), result),
++            false
++        );
++        return (int)(result * scale);
++    
++        }
++    }
++    // Foliage end - serial mode
++
+     private static int getAttributeBase(final CommandSourceStack source, final Entity target, final Holder<Attribute> attribute, final double scale) throws CommandSyntaxException {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return foliage$getAttributeBase(source, target, attribute, scale); // Foliage - serial mode
+         // Folia start - region threading
+         target.getBukkitEntity().taskScheduler.scheduleOrExecute((Entity newTarget) -> {
+             try {
+@@ -304,9 +337,37 @@ public class AttributeCommand {
+         // Folia end - region threading
+     }
+ 
++    // Foliage start - serial mode: Paper's code; Folia runs this later and returns another result
++    private static int foliage$getAttributeModifier(final CommandSourceStack source, final Entity target, final Holder<Attribute> attribute, final Identifier id, final double scale) throws CommandSyntaxException {
++        try (io.github.clre20.foliage.compat.RegionContext.Walk foliage$regions = new io.github.clre20.foliage.compat.RegionContext.Walk()) {
++            foliage$regions.enter(target);
++        LivingEntity livingEntity = getEntityWithAttribute(target, attribute);
++        AttributeMap attributes = livingEntity.getAttributes();
++        if (!attributes.hasModifier(attribute, id)) {
++            throw ERROR_NO_SUCH_MODIFIER.create(target.getDisplayName(), getAttributeDescription(attribute), id);
++        }
++
++        double result = attributes.getModifierValue(attribute, id);
++        source.sendSuccess(
++            () -> Component.translatable(
++                "commands.attribute.modifier.value.get.success",
++                Component.translationArg(id),
++                getAttributeDescription(attribute),
++                target.getDisplayName(),
++                result
++            ),
++            false
++        );
++        return (int)(result * scale);
++    
++        }
++    }
++    // Foliage end - serial mode
++
+     private static int getAttributeModifier(
+         final CommandSourceStack source, final Entity target, final Holder<Attribute> attribute, final Identifier id, final double scale
+     ) throws CommandSyntaxException {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return foliage$getAttributeModifier(source, target, attribute, id, scale); // Foliage - serial mode
+         // Folia start - region threading
+         target.getBukkitEntity().taskScheduler.scheduleOrExecute((Entity newTarget) -> {
+             try {
+@@ -343,7 +404,23 @@ public class AttributeCommand {
+         return attributeInstance.getModifiers().stream().map(AttributeModifier::id);
+     }
+ 
++    // Foliage start - serial mode: Paper's code; Folia runs this later and returns another result
++    private static int foliage$setAttributeBase(final CommandSourceStack source, final Entity target, final Holder<Attribute> attribute, final double value) throws CommandSyntaxException {
++        try (io.github.clre20.foliage.compat.RegionContext.Walk foliage$regions = new io.github.clre20.foliage.compat.RegionContext.Walk()) {
++            foliage$regions.enter(target);
++        getAttributeInstance(target, attribute).setBaseValue(value);
++        source.sendSuccess(
++            () -> Component.translatable("commands.attribute.base_value.set.success", getAttributeDescription(attribute), target.getDisplayName(), value),
++            false
++        );
++        return Command.SINGLE_SUCCESS;
++    
++        }
++    }
++    // Foliage end - serial mode
++
+     private static int setAttributeBase(final CommandSourceStack source, final Entity target, final Holder<Attribute> attribute, final double value) throws CommandSyntaxException {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return foliage$setAttributeBase(source, target, attribute, value); // Foliage - serial mode
+         // Folia start - region threading
+         target.getBukkitEntity().taskScheduler.scheduleOrExecute((Entity newTarget) -> {
+             try {
+@@ -363,7 +440,28 @@ public class AttributeCommand {
+         // Folia end - region threading
+     }
+ 
++    // Foliage start - serial mode: Paper's code; Folia runs this later and returns another result
++    private static int foliage$resetAttributeBase(final CommandSourceStack source, final Entity target, final Holder<Attribute> attribute) throws CommandSyntaxException {
++        try (io.github.clre20.foliage.compat.RegionContext.Walk foliage$regions = new io.github.clre20.foliage.compat.RegionContext.Walk()) {
++            foliage$regions.enter(target);
++        LivingEntity livingTarget = getLivingEntity(target);
++        if (!livingTarget.getAttributes().resetBaseValue(attribute)) {
++            throw ERROR_NO_SUCH_ATTRIBUTE.create(target.getDisplayName(), getAttributeDescription(attribute));
++        }
++
++        double value = livingTarget.getAttributeBaseValue(attribute);
++        source.sendSuccess(
++            () -> Component.translatable("commands.attribute.base_value.reset.success", getAttributeDescription(attribute), target.getDisplayName(), value),
++            false
++        );
++        return Command.SINGLE_SUCCESS;
++    
++        }
++    }
++    // Foliage end - serial mode
++
+     private static int resetAttributeBase(final CommandSourceStack source, final Entity target, final Holder<Attribute> attribute) throws CommandSyntaxException {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return foliage$resetAttributeBase(source, target, attribute); // Foliage - serial mode
+         // Folia start - region threading
+         target.getBukkitEntity().taskScheduler.scheduleOrExecute((Entity newTarget) -> {
+             try {
+@@ -388,6 +486,29 @@ public class AttributeCommand {
+         // Folia end - region threading
+     }
+ 
++    // Foliage start - serial mode: Paper's code; Folia runs this later and returns another result
++    private static int foliage$addModifier(final CommandSourceStack source, final Entity target, final Holder<Attribute> attribute, final Identifier id, final double value, final AttributeModifier.Operation operation) throws CommandSyntaxException {
++        try (io.github.clre20.foliage.compat.RegionContext.Walk foliage$regions = new io.github.clre20.foliage.compat.RegionContext.Walk()) {
++            foliage$regions.enter(target);
++        AttributeInstance attributeInstance = getAttributeInstance(target, attribute);
++        AttributeModifier modifier = new AttributeModifier(id, value, operation);
++        if (attributeInstance.hasModifier(id)) {
++            throw ERROR_MODIFIER_ALREADY_PRESENT.create(target.getDisplayName(), getAttributeDescription(attribute), id);
++        }
++
++        attributeInstance.addPermanentModifier(modifier);
++        source.sendSuccess(
++            () -> Component.translatable(
++                "commands.attribute.modifier.add.success", Component.translationArg(id), getAttributeDescription(attribute), target.getDisplayName()
++            ),
++            false
++        );
++        return Command.SINGLE_SUCCESS;
++    
++        }
++    }
++    // Foliage end - serial mode
++
+     private static int addModifier(
+         final CommandSourceStack source,
+         final Entity target,
+@@ -396,6 +517,7 @@ public class AttributeCommand {
+         final double value,
+         final AttributeModifier.Operation operation
+     ) throws CommandSyntaxException {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return foliage$addModifier(source, target, attribute, id, value, operation); // Foliage - serial mode
+         // Folia start - region threading
+         target.getBukkitEntity().taskScheduler.scheduleOrExecute((Entity newTarget) -> {
+             try {
+@@ -423,7 +545,29 @@ public class AttributeCommand {
+         // Folia end - region threading
+     }
+ 
++    // Foliage start - serial mode: Paper's code; Folia runs this later and returns another result
++    private static int foliage$removeModifier(final CommandSourceStack source, final Entity target, final Holder<Attribute> attribute, final Identifier id) throws CommandSyntaxException {
++        try (io.github.clre20.foliage.compat.RegionContext.Walk foliage$regions = new io.github.clre20.foliage.compat.RegionContext.Walk()) {
++            foliage$regions.enter(target);
++        AttributeInstance attributeInstance = getAttributeInstance(target, attribute);
++        if (attributeInstance.removeModifier(id)) {
++            source.sendSuccess(
++                () -> Component.translatable(
++                    "commands.attribute.modifier.remove.success", Component.translationArg(id), getAttributeDescription(attribute), target.getDisplayName()
++                ),
++                false
++            );
++            return Command.SINGLE_SUCCESS;
++        } else {
++            throw ERROR_NO_SUCH_MODIFIER.create(target.getDisplayName(), getAttributeDescription(attribute), id);
++        }
++    
++        }
++    }
++    // Foliage end - serial mode
++
+     private static int removeModifier(final CommandSourceStack source, final Entity target, final Holder<Attribute> attribute, final Identifier id) throws CommandSyntaxException {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return foliage$removeModifier(source, target, attribute, id); // Foliage - serial mode
+         // Folia start - region threading
+         target.getBukkitEntity().taskScheduler.scheduleOrExecute((Entity newTarget) -> {
+             try {
+diff --git a/net/minecraft/server/commands/ClearInventoryCommands.java b/net/minecraft/server/commands/ClearInventoryCommands.java
+index 6797266947515ae1b7cecfa86dd28ccc720dba8b..3a2f4369ade7968456781af94a016a2bbb5f3d3a 100644
+--- a/net/minecraft/server/commands/ClearInventoryCommands.java
++++ b/net/minecraft/server/commands/ClearInventoryCommands.java
+@@ -70,9 +70,34 @@ public class ClearInventoryCommands {
+         return clearInventory(source, players, predicate, -1);
+     }
+ 
++    // Foliage start - serial mode: Paper's code; Folia runs this later and returns another result
++    private static int foliage$clearInventory(final CommandSourceStack source, final Collection<ServerPlayer> players, final Predicate<ItemStack> predicate, final int maxCount) throws CommandSyntaxException {
++        try (io.github.clre20.foliage.compat.RegionContext.Walk foliage$regions = new io.github.clre20.foliage.compat.RegionContext.Walk()) {
++        CommandResponseTracker<ServerPlayer> tracker = CommandResponseTracker.create();
++        boolean countingOnly = maxCount == 0;
++
++        for (ServerPlayer player : foliage$regions.over(players)) {
++            tracker.track(player, player.getInventory().clearOrCountMatchingItems(predicate, countingOnly, maxCount, player.inventoryMenu.getCraftSlots()));
++            if (!countingOnly) {
++                player.containerMenu.broadcastChanges();
++                player.inventoryMenu.slotsChanged(player.getInventory());
++            }
++        }
++
++        if (tracker.totalValue() == 0) {
++            throw (CommandSyntaxException)tracker.dispatch(CommandResponseTracker.ElementType.ANY, ERROR_DISPATCH);
++        } else {
++            return tracker.sendFeedback(source, true, CommandResponseTracker.ElementType.NON_ZERO, maxCount == 0 ? RESPONSE_TEST : RESPONSE_CLEAR);
++        }
++    
++        }
++    }
++    // Foliage end - serial mode
++
+     private static int clearInventory(
+         final CommandSourceStack source, final Collection<ServerPlayer> players, final Predicate<ItemStack> predicate, final int maxCount
+     ) throws CommandSyntaxException {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return foliage$clearInventory(source, players, predicate, maxCount); // Foliage - serial mode
+         CommandResponseTracker<ServerPlayer> tracker = CommandResponseTracker.create();
+         boolean countingOnly = maxCount == 0;
+ 
+diff --git a/net/minecraft/server/commands/DamageCommand.java b/net/minecraft/server/commands/DamageCommand.java
+index 6f837759d77f2461898be62974b72dd5bb4c79d9..ac3a3f1ec74a44ef475c9276887213066e5d9247 100644
+--- a/net/minecraft/server/commands/DamageCommand.java
++++ b/net/minecraft/server/commands/DamageCommand.java
+@@ -109,7 +109,23 @@ public class DamageCommand {
+     }
+     // Folia end - region threading
+ 
++    // Foliage start - serial mode: Paper's code; Folia runs this later and returns another result
++    private static int foliage$damage(final CommandSourceStack stack, final Entity target, final float amount, final DamageSource source) throws CommandSyntaxException {
++        try (io.github.clre20.foliage.compat.RegionContext.Walk foliage$regions = new io.github.clre20.foliage.compat.RegionContext.Walk()) {
++            foliage$regions.enter(target);
++        if (target.hurtServer(stack.getLevel(), source, amount)) {
++            stack.sendSuccess(() -> Component.translatable("commands.damage.success", amount, target.getDisplayName()), true);
++            return Command.SINGLE_SUCCESS;
++        } else {
++            throw ERROR_INVULNERABLE.create();
++        }
++    
++        }
++    }
++    // Foliage end - serial mode
++
+     private static int damage(final CommandSourceStack stack, final Entity target, final float amount, final DamageSource source) throws CommandSyntaxException {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return foliage$damage(stack, target, amount, source); // Foliage - serial mode
+         // Folia start - region threading
+         target.getBukkitEntity().taskScheduler.scheduleOrExecute((Entity newTarget) -> {
+             try {
+diff --git a/net/minecraft/server/commands/EffectCommands.java b/net/minecraft/server/commands/EffectCommands.java
+index c345f0641b8abba4d7e8de4e9212e500599a0cac..8cf948f00ba67903d07875c0c60074d774fe37ca 100644
+--- a/net/minecraft/server/commands/EffectCommands.java
++++ b/net/minecraft/server/commands/EffectCommands.java
+@@ -169,6 +169,26 @@ public class EffectCommands {
+         );
+     }
+ 
++    // Foliage start - serial mode: Paper's code; Folia runs this later and returns another result
++    private static int foliage$giveEffect(final CommandSourceStack source, final Collection<? extends Entity> entities, final Holder<MobEffect> effectHolder, final @Nullable Integer seconds, final int amplifier, final boolean particles) throws CommandSyntaxException {
++        try (io.github.clre20.foliage.compat.RegionContext.Walk foliage$regions = new io.github.clre20.foliage.compat.RegionContext.Walk()) {
++        MobEffect effect = effectHolder.value();
++        int duration = computeDurationInTicks(seconds, effect);
++        CommandResponseTracker<LivingEntity> tracker = CommandResponseTracker.create();
++
++        for (Entity entity : foliage$regions.over(entities)) {
++            if (entity instanceof LivingEntity livingEntity) {
++                MobEffectInstance instance = new MobEffectInstance(effectHolder, duration, amplifier, false, particles);
++                tracker.track(livingEntity, livingEntity.addEffect(instance, source.getEntity(), org.bukkit.event.entity.EntityPotionEffectEvent.Cause.COMMAND)); // CraftBukkit
++            }
++        }
++
++        return tracker.sendFeedback(source, true, RESPONSE_GIVE, effect, duration);
++    
++        }
++    }
++    // Foliage end - serial mode
++
+     private static int giveEffect(
+         final CommandSourceStack source,
+         final Collection<? extends Entity> entities,
+@@ -177,6 +197,7 @@ public class EffectCommands {
+         final int amplifier,
+         final boolean particles
+     ) throws CommandSyntaxException {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return foliage$giveEffect(source, entities, effectHolder, seconds, amplifier, particles); // Foliage - serial mode
+         MobEffect effect = effectHolder.value();
+         int duration = computeDurationInTicks(seconds, effect);
+         CommandResponseTracker<LivingEntity> tracker = CommandResponseTracker.create();
+@@ -208,7 +229,25 @@ public class EffectCommands {
+         }
+     }
+ 
++    // Foliage start - serial mode: Paper's code; Folia runs this later and returns another result
++    private static int foliage$clearEffects(final CommandSourceStack source, final Collection<? extends Entity> entities) throws CommandSyntaxException {
++        try (io.github.clre20.foliage.compat.RegionContext.Walk foliage$regions = new io.github.clre20.foliage.compat.RegionContext.Walk()) {
++        CommandResponseTracker<LivingEntity> tracker = CommandResponseTracker.create();
++
++        for (Entity entity : foliage$regions.over(entities)) {
++            if (entity instanceof LivingEntity livingEntity) {
++                tracker.track(livingEntity, livingEntity.removeAllEffects(org.bukkit.event.entity.EntityPotionEffectEvent.Cause.COMMAND)); // CraftBukkit
++            }
++        }
++
++        return tracker.sendFeedback(source, true, RESPONSE_CLEAR_ALL);
++    
++        }
++    }
++    // Foliage end - serial mode
++
+     private static int clearEffects(final CommandSourceStack source, final Collection<? extends Entity> entities) throws CommandSyntaxException {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return foliage$clearEffects(source, entities); // Foliage - serial mode
+         CommandResponseTracker<LivingEntity> tracker = CommandResponseTracker.create();
+ 
+         for (Entity entity : entities) {
+@@ -225,7 +264,26 @@ public class EffectCommands {
+         return tracker.sendFeedback(source, true, RESPONSE_CLEAR_ALL);
+     }
+ 
++    // Foliage start - serial mode: Paper's code; Folia runs this later and returns another result
++    private static int foliage$clearEffect(final CommandSourceStack source, final Collection<? extends Entity> entities, final Holder<MobEffect> effectHolder) throws CommandSyntaxException {
++        try (io.github.clre20.foliage.compat.RegionContext.Walk foliage$regions = new io.github.clre20.foliage.compat.RegionContext.Walk()) {
++        MobEffect effect = effectHolder.value();
++        CommandResponseTracker<LivingEntity> tracker = CommandResponseTracker.create();
++
++        for (Entity entity : foliage$regions.over(entities)) {
++            if (entity instanceof LivingEntity livingEntity) {
++                tracker.track(livingEntity, livingEntity.removeEffect(effectHolder, org.bukkit.event.entity.EntityPotionEffectEvent.Cause.COMMAND)); // CraftBukkit
++            }
++        }
++
++        return tracker.sendFeedback(source, true, RESPONSE_CLEAR_SINGLE, effect);
++    
++        }
++    }
++    // Foliage end - serial mode
++
+     private static int clearEffect(final CommandSourceStack source, final Collection<? extends Entity> entities, final Holder<MobEffect> effectHolder) throws CommandSyntaxException {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return foliage$clearEffect(source, entities, effectHolder); // Foliage - serial mode
+         MobEffect effect = effectHolder.value();
+         CommandResponseTracker<LivingEntity> tracker = CommandResponseTracker.create();
+ 
+diff --git a/net/minecraft/server/commands/EnchantCommand.java b/net/minecraft/server/commands/EnchantCommand.java
+index c9a9d4db247878e0ee6e0ae9be0ba4ccafc5843c..4c7dc780335c9e97eefd06c27f55c48eff0bbe62 100644
+--- a/net/minecraft/server/commands/EnchantCommand.java
++++ b/net/minecraft/server/commands/EnchantCommand.java
+@@ -35,6 +35,17 @@ public class EnchantCommand {
+         (level, max) -> Component.translatableEscape("commands.enchant.failed.level", level, max)
+     );
+     private static final SimpleCommandExceptionType ERROR_NOTHING_HAPPENED = new SimpleCommandExceptionType(Component.translatable("commands.enchant.failed"));
++    // Foliage start - serial mode
++    private static final CommandResponseTracker.MessagesWithArgs<Entity, Holder<Enchantment>, Integer> FOLIAGE_RESPONSE_ENCHANT = CommandResponseTracker.messages(
++        ERROR_NOTHING_HAPPENED,
++        (entity, var1, enchantment, level) -> Component.translatable(
++            "commands.enchant.success.single", Enchantment.getFullname(enchantment, level), entity.getDisplayName()
++        ),
++        (entityCount, var1, enchantment, level) -> Component.translatable(
++            "commands.enchant.success.multiple", Enchantment.getFullname(enchantment, level), entityCount
++        )
++    );
++    // Foliage end - serial mode
+     // Folia start - region threading
+     private static final CommandResponseTracker.MessagesWithArgs<Component, Holder<Enchantment>, Integer> RESPONSE_ENCHANT = CommandResponseTracker.messages(
+         ERROR_NOTHING_HAPPENED,
+@@ -80,9 +91,45 @@ public class EnchantCommand {
+     }
+     // Folia end - region threading
+ 
++    // Foliage start - serial mode: Paper's code; Folia runs this later and returns another result
++    private static int foliage$enchant(final CommandSourceStack source, final Collection<? extends Entity> targets, final Holder<Enchantment> enchantmentHolder, final int level) throws CommandSyntaxException {
++        try (io.github.clre20.foliage.compat.RegionContext.Walk foliage$regions = new io.github.clre20.foliage.compat.RegionContext.Walk()) {
++        Enchantment enchantment = enchantmentHolder.value();
++        if (level > enchantment.getMaxLevel()) {
++            throw ERROR_LEVEL_TOO_HIGH.create(level, enchantment.getMaxLevel());
++        }
++
++        CommandResponseTracker<Entity> tracker = CommandResponseTracker.create();
++
++        for (Entity entity : foliage$regions.over(targets)) {
++            if (entity instanceof LivingEntity target) {
++                ItemStack item = target.getMainHandItem();
++                if (!item.isEmpty()) {
++                    if (enchantment.canEnchant(item)
++                        && EnchantmentHelper.isEnchantmentCompatible(EnchantmentHelper.getEnchantmentsForCrafting(item).keySet(), enchantmentHolder)) {
++                        item.enchant(enchantmentHolder, level);
++                        tracker.track(entity);
++                    } else if (targets.size() == 1) {
++                        throw ERROR_INCOMPATIBLE.create(item.getHoverName().getString());
++                    }
++                } else if (targets.size() == 1) {
++                    throw ERROR_NO_ITEM.create(target.getDisplayName().getString());
++                }
++            } else if (targets.size() == 1) {
++                throw ERROR_NOT_LIVING_ENTITY.create(entity.getDisplayName().getString());
++            }
++        }
++
++        return tracker.sendFeedback(source, true, FOLIAGE_RESPONSE_ENCHANT, enchantmentHolder, level);
++    
++        }
++    }
++    // Foliage end - serial mode
++
+     private static int enchant(
+         final CommandSourceStack source, final Collection<? extends Entity> targets, final Holder<Enchantment> enchantmentHolder, final int level
+     ) throws CommandSyntaxException {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return foliage$enchant(source, targets, enchantmentHolder, level); // Foliage - serial mode
+         Enchantment enchantment = enchantmentHolder.value();
+         if (level > enchantment.getMaxLevel()) {
+             throw ERROR_LEVEL_TOO_HIGH.create(level, enchantment.getMaxLevel());
+diff --git a/net/minecraft/server/commands/ExperienceCommand.java b/net/minecraft/server/commands/ExperienceCommand.java
+index 436542bb3b28ee8665ff79ea16ae7a45d29f107b..ddf822f6dcffa92e11aed7631b7d0182c419c0c1 100644
+--- a/net/minecraft/server/commands/ExperienceCommand.java
++++ b/net/minecraft/server/commands/ExperienceCommand.java
+@@ -122,7 +122,20 @@ public class ExperienceCommand {
+         dispatcher.register(Commands.literal("xp").requires(Commands.hasPermission(Commands.LEVEL_GAMEMASTERS)).redirect(command));
+     }
+ 
++    // Foliage start - serial mode: Paper's code; Folia runs this later and returns another result
++    private static int foliage$queryExperience(final CommandSourceStack source, final ServerPlayer target, final ExperienceCommand.Type type) {
++        try (io.github.clre20.foliage.compat.RegionContext.Walk foliage$regions = new io.github.clre20.foliage.compat.RegionContext.Walk()) {
++            foliage$regions.enter(target);
++        int result = type.query.applyAsInt(target);
++        source.sendSuccess(() -> type.queryResponse(target, result), false);
++        return result;
++    
++        }
++    }
++    // Foliage end - serial mode
++
+     private static int queryExperience(final CommandSourceStack source, final ServerPlayer target, final ExperienceCommand.Type type) {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return foliage$queryExperience(source, target, type); // Foliage - serial mode
+         // Folia start - region threading
+         target.getBukkitEntity().taskScheduler.scheduleOrExecute((ServerPlayer newTarget) -> {
+             int result = type.query.applyAsInt(newTarget);
+@@ -133,9 +146,26 @@ public class ExperienceCommand {
+         // Folia end - region threading
+     }
+ 
++    // Foliage start - serial mode: Paper's code; Folia runs this later and returns another result
++    private static int foliage$addExperience(final CommandSourceStack source, final Collection<? extends ServerPlayer> players, final int amount, final ExperienceCommand.Type type) throws CommandSyntaxException {
++        try (io.github.clre20.foliage.compat.RegionContext.Walk foliage$regions = new io.github.clre20.foliage.compat.RegionContext.Walk()) {
++        CommandResponseTracker<ServerPlayer> tracker = CommandResponseTracker.create();
++
++        for (ServerPlayer player : foliage$regions.over(players)) {
++            type.add.accept(player, amount);
++            tracker.track(player);
++        }
++
++        return tracker.sendFeedback(source, true, type.addResponse, amount);
++    
++        }
++    }
++    // Foliage end - serial mode
++
+     private static int addExperience(
+         final CommandSourceStack source, final Collection<? extends ServerPlayer> players, final int amount, final ExperienceCommand.Type type
+     ) throws CommandSyntaxException {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return foliage$addExperience(source, players, amount, type); // Foliage - serial mode
+         CommandResponseTracker<ServerPlayer> tracker = CommandResponseTracker.create();
+ 
+         for (ServerPlayer player : players) {
+@@ -148,9 +178,25 @@ public class ExperienceCommand {
+         return tracker.sendFeedback(source, true, type.addResponse, amount);
+     }
+ 
++    // Foliage start - serial mode: Paper's code; Folia runs this later and returns another result
++    private static int foliage$setExperience(final CommandSourceStack source, final Collection<? extends ServerPlayer> players, final int amount, final ExperienceCommand.Type type) throws CommandSyntaxException {
++        try (io.github.clre20.foliage.compat.RegionContext.Walk foliage$regions = new io.github.clre20.foliage.compat.RegionContext.Walk()) {
++        CommandResponseTracker<ServerPlayer> tracker = CommandResponseTracker.create();
++
++        for (ServerPlayer player : foliage$regions.over(players)) {
++            tracker.track(player, type.set.test(player, amount));
++        }
++
++        return tracker.sendFeedback(source, true, type.setResponse, amount);
++    
++        }
++    }
++    // Foliage end - serial mode
++
+     private static int setExperience(
+         final CommandSourceStack source, final Collection<? extends ServerPlayer> players, final int amount, final ExperienceCommand.Type type
+     ) throws CommandSyntaxException {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return foliage$setExperience(source, players, amount, type); // Foliage - serial mode
+         CommandResponseTracker<ServerPlayer> tracker = CommandResponseTracker.create();
+ 
+         for (ServerPlayer player : players) {
+diff --git a/net/minecraft/server/commands/ForceLoadCommand.java b/net/minecraft/server/commands/ForceLoadCommand.java
+index 2e9a3f63afa75c1100d057190613279a8dcee31d..54a8e06d0124e29add16b14fd7295f062400eb6f 100644
+--- a/net/minecraft/server/commands/ForceLoadCommand.java
++++ b/net/minecraft/server/commands/ForceLoadCommand.java
+@@ -118,7 +118,28 @@ public class ForceLoadCommand {
+     }
+     // Folia end - region threading
+ 
++    // Foliage start - serial mode: Paper's code; Folia runs this later and returns another result
++    private static int foliage$queryForceLoad(final CommandSourceStack source, final ColumnPos pos) throws CommandSyntaxException {
++        ChunkPos chunkPos = pos.toChunkPos();
++        ServerLevel level = source.getLevel();
++        ResourceKey<Level> dimension = level.dimension();
++        boolean result = level.getForceLoadedChunks().contains(chunkPos.pack());
++        if (result) {
++            source.sendSuccess(
++                () -> Component.translatable(
++                    "commands.forceload.query.success", Component.translationArg(chunkPos), Component.translationArg(dimension.identifier())
++                ),
++                false
++            );
++            return Command.SINGLE_SUCCESS;
++        } else {
++            throw ERROR_NOT_TICKING.create(chunkPos, dimension.identifier());
++        }
++    }
++    // Foliage end - serial mode
++
+     private static int queryForceLoad(final CommandSourceStack source, final ColumnPos pos) throws CommandSyntaxException {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return foliage$queryForceLoad(source, pos); // Foliage - serial mode
+         // Folia start - region threading
+         io.papermc.paper.threadedregions.RegionizedServer.getInstance().addTask(() -> {
+             try {
+@@ -147,7 +168,34 @@ public class ForceLoadCommand {
+         // Folia end - region threading
+     }
+ 
++    // Foliage start - serial mode: Paper's code; Folia runs this later and returns another result
++    private static int foliage$listForceLoad(final CommandSourceStack source) {
++        ServerLevel level = source.getLevel();
++        ResourceKey<Level> dimension = level.dimension();
++        LongSet forcedChunks = level.getForceLoadedChunks();
++        int chunkCount = forcedChunks.size();
++        if (chunkCount > 0) {
++            String chunkList = Joiner.on(", ").join(forcedChunks.longStream().sorted().mapToObj(ChunkPos::unpack).map(ChunkPos::toString).iterator());
++            if (chunkCount == 1) {
++                source.sendSuccess(
++                    () -> Component.translatable("commands.forceload.list.single", Component.translationArg(dimension.identifier()), chunkList), false
++                );
++            } else {
++                source.sendSuccess(
++                    () -> Component.translatable("commands.forceload.list.multiple", chunkCount, Component.translationArg(dimension.identifier()), chunkList),
++                    false
++                );
++            }
++        } else {
++            source.sendFailure(Component.translatable("commands.forceload.added.none", Component.translationArg(dimension.identifier())));
++        }
++
++        return chunkCount;
++    }
++    // Foliage end - serial mode
++
+     private static int listForceLoad(final CommandSourceStack source) {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return foliage$listForceLoad(source); // Foliage - serial mode
+         ServerLevel level = source.getLevel();
+         io.papermc.paper.threadedregions.RegionizedServer.getInstance().addTask(() -> { // Folia - region threading
+         ResourceKey<Level> dimension = level.dimension();
+@@ -173,7 +221,19 @@ public class ForceLoadCommand {
+         return 1; // Folia - region threading
+     }
+ 
++    // Foliage start - serial mode: Paper's code; Folia runs this later and returns another result
++    private static int foliage$removeAll(final CommandSourceStack source) {
++        ServerLevel level = source.getLevel();
++        ResourceKey<Level> dimension = level.dimension();
++        LongSet forcedChunks = level.getForceLoadedChunks();
++        forcedChunks.forEach(chunk -> level.setChunkForced(ChunkPos.getX(chunk), ChunkPos.getZ(chunk), false));
++        source.sendSuccess(() -> Component.translatable("commands.forceload.removed.all", Component.translationArg(dimension.identifier())), true);
++        return 0;
++    }
++    // Foliage end - serial mode
++
+     private static int removeAll(final CommandSourceStack source) {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return foliage$removeAll(source); // Foliage - serial mode
+         ServerLevel level = source.getLevel();
+         ResourceKey<Level> dimension = level.dimension();
+         io.papermc.paper.threadedregions.RegionizedServer.getInstance().addTask(() -> { // Folia - region threading
+@@ -184,7 +244,43 @@ public class ForceLoadCommand {
+         return 0;
+     }
+ 
++    // Foliage start - serial mode: Paper's code; Folia runs this later and returns another result
++    private static int foliage$changeForceLoad(final CommandSourceStack source, final ColumnPos from, final ColumnPos to, final boolean add) throws CommandSyntaxException {
++        int minX = Math.min(from.x(), to.x());
++        int minZ = Math.min(from.z(), to.z());
++        int maxX = Math.max(from.x(), to.x());
++        int maxZ = Math.max(from.z(), to.z());
++        if (minX >= -30000000 && minZ >= -30000000 && maxX < 30000000 && maxZ < 30000000) {
++            int minChunkX = SectionPos.blockToSectionCoord(minX);
++            int minChunkZ = SectionPos.blockToSectionCoord(minZ);
++            int maxChunkX = SectionPos.blockToSectionCoord(maxX);
++            int maxChunkZ = SectionPos.blockToSectionCoord(maxZ);
++            long chunkCount = (maxChunkX - minChunkX + 1L) * (maxChunkZ - minChunkZ + 1L);
++            if (chunkCount > 256L) {
++                throw ERROR_TOO_MANY_CHUNKS.create(256, chunkCount);
++            }
++
++            CommandResponseTracker<ChunkPos> tracker = CommandResponseTracker.create();
++            ServerLevel level = source.getLevel();
++            ResourceKey<Level> dimension = level.dimension();
++
++            for (int x = minChunkX; x <= maxChunkX; x++) {
++                for (int z = minChunkZ; z <= maxChunkZ; z++) {
++                    tracker.track(new ChunkPos(x, z), level.setChunkForced(x, z, add));
++                }
++            }
++
++            return tracker.sendFeedback(
++                source, true, add ? RESPONSE_ADD : RESPONSE_REMOVE, new ForceLoadCommand.ForceLoadParams(dimension, minChunkX, minChunkZ, maxChunkX, maxChunkZ)
++            );
++        } else {
++            throw BlockPosArgument.ERROR_OUT_OF_WORLD.create();
++        }
++    }
++    // Foliage end - serial mode
++
+     private static int changeForceLoad(final CommandSourceStack source, final ColumnPos from, final ColumnPos to, final boolean add) throws CommandSyntaxException {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return foliage$changeForceLoad(source, from, to, add); // Foliage - serial mode
+         // Folia start - region threading
+         io.papermc.paper.threadedregions.RegionizedServer.getInstance().addTask(() -> {
+             try {
+diff --git a/net/minecraft/server/commands/GameModeCommand.java b/net/minecraft/server/commands/GameModeCommand.java
+index 8816b0a7a1a5a4be875aa06cd843660807b164a0..75bdaf06470bface3b0d56c6530ac47c5346707f 100644
+--- a/net/minecraft/server/commands/GameModeCommand.java
++++ b/net/minecraft/server/commands/GameModeCommand.java
+@@ -46,7 +46,25 @@ public class GameModeCommand {
+         }
+     }
+ 
++    // Foliage start - serial mode: Paper's code; Folia runs this later and returns another result
++    private static int foliage$setMode(final CommandContext<CommandSourceStack> context, final Collection<ServerPlayer> players, final GameType type) {
++        try (io.github.clre20.foliage.compat.RegionContext.Walk foliage$regions = new io.github.clre20.foliage.compat.RegionContext.Walk()) {
++        int count = 0;
++
++        for (ServerPlayer player : foliage$regions.over(players)) {
++            if (setGameMode(context.getSource(), player, type)) {
++                count++;
++            }
++        }
++
++        return count;
++    
++        }
++    }
++    // Foliage end - serial mode
++
+     private static int setMode(final CommandContext<CommandSourceStack> context, final Collection<ServerPlayer> players, final GameType type) {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return foliage$setMode(context, players, type); // Foliage - serial mode
+         int count = 0;
+ 
+         for (ServerPlayer player : players) {
+diff --git a/net/minecraft/server/commands/GiveCommand.java b/net/minecraft/server/commands/GiveCommand.java
+index 465268835e2fb91204b16e2d859628050022b403..126ce989531eec8348dd5ad2b018935df877a9d8 100644
+--- a/net/minecraft/server/commands/GiveCommand.java
++++ b/net/minecraft/server/commands/GiveCommand.java
+@@ -57,7 +57,65 @@ public class GiveCommand {
+         );
+     }
+ 
++    // Foliage start - serial mode: Paper's code; Folia runs this later and returns another result
++    private static int foliage$giveItem(final CommandSourceStack source, final ItemInput input, final Collection<ServerPlayer> players, final int count) throws CommandSyntaxException {
++        try (io.github.clre20.foliage.compat.RegionContext.Walk foliage$regions = new io.github.clre20.foliage.compat.RegionContext.Walk()) {
++        CommandResponseTracker<ServerPlayer> tracker = CommandResponseTracker.create();
++        ItemStack prototypeItemStack = input.createItemStack(1);
++        int maxStackSize = prototypeItemStack.getMaxStackSize();
++        int maxAllowedCount = maxStackSize * 100;
++        if (count > maxAllowedCount) {
++            throw TOO_MANY_ITEMS.create(maxAllowedCount, prototypeItemStack.getDisplayName());
++        }
++
++        for (ServerPlayer player : foliage$regions.over(players)) {
++            int remaining = count;
++
++            while (remaining > 0) {
++                int size = Math.min(maxStackSize, remaining);
++                remaining -= size;
++                ItemStack copyToDrop = prototypeItemStack.copyWithCount(size);
++                boolean added = player.getInventory().add(copyToDrop);
++                if (added && copyToDrop.isEmpty()) {
++                    ItemEntity drop = player.createItemStackToDrop(prototypeItemStack.copy(), false, false);
++                    if (drop != null) {
++                        drop.makeFakeItem();
++                        drop.level().addFreshEntity(drop);
++                    }
++
++                    player.level()
++                        .playSound(
++                            null,
++                            player.getX(),
++                            player.getY(),
++                            player.getZ(),
++                            SoundEvents.ITEM_PICKUP,
++                            SoundSource.PLAYERS,
++                            0.2F,
++                            ((player.getRandom().nextFloat() - player.getRandom().nextFloat()) * 0.7F + 1.0F) * 2.0F
++                        );
++                    player.containerMenu.broadcastChanges();
++                } else {
++                    ItemEntity drop = player.createItemStackToDrop(copyToDrop, false, false);
++                    if (drop != null) {
++                        drop.setNoPickUpDelay();
++                        drop.setTarget(player.getUUID());
++                        drop.level().addFreshEntity(drop);
++                    }
++                }
++            }
++
++            tracker.track(player);
++        }
++
++        return tracker.sendFeedback(source, true, RESPONSE_GIVE, count, prototypeItemStack);
++    
++        }
++    }
++    // Foliage end - serial mode
++
+     private static int giveItem(final CommandSourceStack source, final ItemInput input, final Collection<ServerPlayer> players, final int count) throws CommandSyntaxException {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return foliage$giveItem(source, input, players, count); // Foliage - serial mode
+         CommandResponseTracker<ServerPlayer> tracker = CommandResponseTracker.create();
+         ItemStack prototypeItemStack = input.createItemStack(1);
+         int maxStackSize = prototypeItemStack.getMaxStackSize();
+diff --git a/net/minecraft/server/commands/KillCommand.java b/net/minecraft/server/commands/KillCommand.java
+index ddb8be09893e5ecb04c0a03eba8a974083bb469e..d5040d438ed44493dfe19f058632883ab5b50a32 100644
+--- a/net/minecraft/server/commands/KillCommand.java
++++ b/net/minecraft/server/commands/KillCommand.java
+@@ -25,7 +25,24 @@ public class KillCommand {
+         );
+     }
+ 
++    // Foliage start - serial mode: Paper's code; Folia runs this later and returns another result
++    private static int foliage$kill(final CommandSourceStack source, final Collection<? extends Entity> victims) throws CommandSyntaxException {
++        try (io.github.clre20.foliage.compat.RegionContext.Walk foliage$regions = new io.github.clre20.foliage.compat.RegionContext.Walk()) {
++        CommandResponseTracker<Entity> tracker = CommandResponseTracker.create();
++
++        for (Entity entity : foliage$regions.over(victims)) {
++            entity.kill(source.getLevel());
++            tracker.track(entity);
++        }
++
++        return tracker.sendFeedback(source, true, RESPONSE_KILL);
++    
++        }
++    }
++    // Foliage end - serial mode
++
+     private static int kill(final CommandSourceStack source, final Collection<? extends Entity> victims) throws CommandSyntaxException {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return foliage$kill(source, victims); // Foliage - serial mode
+         CommandResponseTracker<Entity> tracker = CommandResponseTracker.create();
+ 
+         for (Entity entity : victims) {
+diff --git a/net/minecraft/server/commands/PostEffectCommand.java b/net/minecraft/server/commands/PostEffectCommand.java
+index 50ff0ee2e0f9a0e513f97ffa6ee615825cabb588..3ee5e3e21e05c36a548dc4d6232b35e5501562f8 100644
+--- a/net/minecraft/server/commands/PostEffectCommand.java
++++ b/net/minecraft/server/commands/PostEffectCommand.java
+@@ -96,7 +96,23 @@ public class PostEffectCommand {
+         );
+     }
+ 
++    // Foliage start - serial mode: Paper's code; Folia runs this later and returns another result
++    private static int foliage$addPostEffect(final CommandSourceStack source, final Collection<ServerPlayer> players, final Identifier posteffect) throws CommandSyntaxException {
++        try (io.github.clre20.foliage.compat.RegionContext.Walk foliage$regions = new io.github.clre20.foliage.compat.RegionContext.Walk()) {
++        CommandResponseTracker<ServerPlayer> tracker = CommandResponseTracker.create();
++
++        for (ServerPlayer player : foliage$regions.over(players)) {
++            tracker.track(player, player.addPostEffect(posteffect));
++        }
++
++        return tracker.sendFeedback(source, true, RESPONSE_ADD, posteffect);
++    
++        }
++    }
++    // Foliage end - serial mode
++
+     private static int addPostEffect(final CommandSourceStack source, final Collection<ServerPlayer> players, final Identifier posteffect) throws CommandSyntaxException {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return foliage$addPostEffect(source, players, posteffect); // Foliage - serial mode
+         CommandResponseTracker<ServerPlayer> tracker = CommandResponseTracker.create();
+ 
+         for (ServerPlayer player : players) {
+@@ -109,7 +125,23 @@ public class PostEffectCommand {
+         return tracker.sendFeedback(source, true, RESPONSE_ADD, posteffect);
+     }
+ 
++    // Foliage start - serial mode: Paper's code; Folia runs this later and returns another result
++    private static int foliage$clearPostEffect(final CommandSourceStack source, final Collection<ServerPlayer> players) throws CommandSyntaxException {
++        try (io.github.clre20.foliage.compat.RegionContext.Walk foliage$regions = new io.github.clre20.foliage.compat.RegionContext.Walk()) {
++        CommandResponseTracker<ServerPlayer> tracker = CommandResponseTracker.create();
++
++        for (ServerPlayer player : foliage$regions.over(players)) {
++            tracker.track(player, player.clearPostEffects());
++        }
++
++        return tracker.sendFeedback(source, true, RESPONSE_CLEAR);
++    
++        }
++    }
++    // Foliage end - serial mode
++
+     private static int clearPostEffect(final CommandSourceStack source, final Collection<ServerPlayer> players) throws CommandSyntaxException {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return foliage$clearPostEffect(source, players); // Foliage - serial mode
+         CommandResponseTracker<ServerPlayer> tracker = CommandResponseTracker.create();
+ 
+         for (ServerPlayer player : players) {
+@@ -122,7 +154,26 @@ public class PostEffectCommand {
+         return tracker.sendFeedback(source, true, RESPONSE_CLEAR);
+     }
+ 
++    // Foliage start - serial mode: Paper's code; Folia runs this later and returns another result
++    private static int foliage$listPostEffects(final CommandSourceStack source, final ServerPlayer player) {
++        try (io.github.clre20.foliage.compat.RegionContext.Walk foliage$regions = new io.github.clre20.foliage.compat.RegionContext.Walk()) {
++            foliage$regions.enter(player);
++        List<Identifier> postEffects = player.getPostEffects();
++        if (postEffects.isEmpty()) {
++            source.sendSuccess(() -> Component.translatable("commands.posteffect.list.empty", player.getDisplayName()), false);
++        } else {
++            String names = postEffects.stream().map(Identifier::toString).collect(Collectors.joining(", "));
++            source.sendSuccess(() -> Component.translatable("commands.posteffect.list.success", player.getDisplayName(), postEffects.size(), names), false);
++        }
++
++        return postEffects.size();
++    
++        }
++    }
++    // Foliage end - serial mode
++
+     private static int listPostEffects(final CommandSourceStack source, final ServerPlayer player) {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return foliage$listPostEffects(source, player); // Foliage - serial mode
+         // Folia start - region threading
+         player.getBukkitEntity().taskScheduler.scheduleOrExecute((ServerPlayer target) -> {
+         List<Identifier> postEffects = target.getPostEffects();
+@@ -138,7 +189,23 @@ public class PostEffectCommand {
+         // Folia end - region threading
+     }
+ 
++    // Foliage start - serial mode: Paper's code; Folia runs this later and returns another result
++    private static int foliage$removePostEffect(final CommandSourceStack source, final Collection<ServerPlayer> players, final Identifier posteffect) throws CommandSyntaxException {
++        try (io.github.clre20.foliage.compat.RegionContext.Walk foliage$regions = new io.github.clre20.foliage.compat.RegionContext.Walk()) {
++        CommandResponseTracker<ServerPlayer> tracker = CommandResponseTracker.create();
++
++        for (ServerPlayer player : foliage$regions.over(players)) {
++            tracker.track(player, player.removePostEffect(posteffect));
++        }
++
++        return tracker.sendFeedback(source, true, RESPONSE_REMOVE, posteffect);
++    
++        }
++    }
++    // Foliage end - serial mode
++
+     private static int removePostEffect(final CommandSourceStack source, final Collection<ServerPlayer> players, final Identifier posteffect) throws CommandSyntaxException {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return foliage$removePostEffect(source, players, posteffect); // Foliage - serial mode
+         CommandResponseTracker<ServerPlayer> tracker = CommandResponseTracker.create();
+ 
+         for (ServerPlayer player : players) {
+diff --git a/net/minecraft/server/commands/RecipeCommand.java b/net/minecraft/server/commands/RecipeCommand.java
+index bd103f4ac125ff9ba1956525771e881683c662d8..c31b479a1b8ab4e0c6380770730d9c48978f7d3d 100644
+--- a/net/minecraft/server/commands/RecipeCommand.java
++++ b/net/minecraft/server/commands/RecipeCommand.java
+@@ -90,7 +90,23 @@ public class RecipeCommand {
+         );
+     }
+ 
++    // Foliage start - serial mode: Paper's code; Folia runs this later and returns another result
++    private static int foliage$giveRecipes(final CommandSourceStack source, final Collection<ServerPlayer> players, final Collection<RecipeHolder<?>> recipes) throws CommandSyntaxException {
++        try (io.github.clre20.foliage.compat.RegionContext.Walk foliage$regions = new io.github.clre20.foliage.compat.RegionContext.Walk()) {
++        CommandResponseTracker<ServerPlayer> response = CommandResponseTracker.create();
++
++        for (ServerPlayer player : foliage$regions.over(players)) {
++            response.track(player, player.awardRecipes(recipes));
++        }
++
++        return response.sendFeedback(source, true, RESPONSE_GIVE);
++    
++        }
++    }
++    // Foliage end - serial mode
++
+     private static int giveRecipes(final CommandSourceStack source, final Collection<ServerPlayer> players, final Collection<RecipeHolder<?>> recipes) throws CommandSyntaxException {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return foliage$giveRecipes(source, players, recipes); // Foliage - serial mode
+         CommandResponseTracker<ServerPlayer> response = CommandResponseTracker.create();
+ 
+         for (ServerPlayer player : players) {
+@@ -105,7 +121,23 @@ public class RecipeCommand {
+         return response.sendFeedback(source, true, RESPONSE_GIVE);
+     }
+ 
++    // Foliage start - serial mode: Paper's code; Folia runs this later and returns another result
++    private static int foliage$takeRecipes(final CommandSourceStack source, final Collection<ServerPlayer> players, final Collection<RecipeHolder<?>> recipes) throws CommandSyntaxException {
++        try (io.github.clre20.foliage.compat.RegionContext.Walk foliage$regions = new io.github.clre20.foliage.compat.RegionContext.Walk()) {
++        CommandResponseTracker<ServerPlayer> response = CommandResponseTracker.create();
++
++        for (ServerPlayer player : foliage$regions.over(players)) {
++            response.track(player, player.resetRecipes(recipes));
++        }
++
++        return response.sendFeedback(source, true, RESPONSE_TAKE);
++    
++        }
++    }
++    // Foliage end - serial mode
++
+     private static int takeRecipes(final CommandSourceStack source, final Collection<ServerPlayer> players, final Collection<RecipeHolder<?>> recipes) throws CommandSyntaxException {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return foliage$takeRecipes(source, players, recipes); // Foliage - serial mode
+         CommandResponseTracker<ServerPlayer> response = CommandResponseTracker.create();
+ 
+         for (ServerPlayer player : players) {
+diff --git a/net/minecraft/server/commands/RideCommand.java b/net/minecraft/server/commands/RideCommand.java
+index 2f6c0784126e1ab22ca7e138452325ebc425001c..1ae4cfe5e48c684e9817438e473077fe9e222a42 100644
+--- a/net/minecraft/server/commands/RideCommand.java
++++ b/net/minecraft/server/commands/RideCommand.java
+@@ -57,7 +57,41 @@ public class RideCommand {
+     }
+     // Folia end - region threading
+ 
+-    private static int mount(final CommandSourceStack source, final Entity targetOld, final Entity vehicleOld) throws CommandSyntaxException { // Folia - region threading
++    // Foliage start - serial mode: Paper's code; Folia runs this later and returns another result
++    private static int foliage$mount(final CommandSourceStack source, final Entity target, final Entity vehicle) throws CommandSyntaxException {
++        try (io.github.clre20.foliage.compat.RegionContext.Walk foliage$regions = new io.github.clre20.foliage.compat.RegionContext.Walk()) {
++            foliage$regions.enter(target);
++            foliage$regions.enter(vehicle);
++        Entity currentVehicle = target.getVehicle();
++        if (currentVehicle != null) {
++            throw ERROR_ALREADY_RIDING.create(target.getDisplayName(), currentVehicle.getDisplayName());
++        }
++
++        if (vehicle.is(EntityTypes.PLAYER) && !io.papermc.paper.configuration.GlobalConfiguration.get().commands.rideCommandAllowPlayerAsVehicle) { // Paper - allow player as vehicle
++            throw ERROR_MOUNTING_PLAYER.create();
++        }
++
++        if (target.getSelfAndPassengers().anyMatch(e -> e == vehicle)) {
++            throw ERROR_MOUNTING_LOOP.create();
++        }
++
++        if (target.level() != vehicle.level()) {
++            throw ERROR_WRONG_DIMENSION.create();
++        }
++
++        if (!target.startRiding(vehicle, true, true)) {
++            throw ERROR_MOUNT_FAILED.create(target.getDisplayName(), vehicle.getDisplayName());
++        }
++
++        source.sendSuccess(() -> Component.translatable("commands.ride.mount.success", target.getDisplayName(), vehicle.getDisplayName()), true);
++        return Command.SINGLE_SUCCESS;
++    
++        }
++    }
++    // Foliage end - serial mode
++
++    private static int mount(final CommandSourceStack source, final Entity targetOld, final Entity vehicleOld) throws CommandSyntaxException {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return foliage$mount(source, targetOld, vehicleOld); // Foliage - serial mode // Folia - region threading
+         // Folia start - region threading
+         targetOld.getBukkitEntity().taskScheduler.scheduleOrExecute((Entity target) -> {
+             try {
+@@ -100,7 +134,25 @@ public class RideCommand {
+     }
+ 
+     // Folia start - region threading
++    // Foliage start - serial mode: Paper's code; Folia runs this later and returns another result
++    private static int foliage$dismount(final CommandSourceStack source, final Entity target) throws CommandSyntaxException {
++        try (io.github.clre20.foliage.compat.RegionContext.Walk foliage$regions = new io.github.clre20.foliage.compat.RegionContext.Walk()) {
++            foliage$regions.enter(target);
++        Entity vehicle = target.getVehicle();
++        if (vehicle == null) {
++            throw ERROR_NOT_RIDING.create(target.getDisplayName());
++        }
++
++        target.stopRiding();
++        source.sendSuccess(() -> Component.translatable("commands.ride.dismount.success", target.getDisplayName(), vehicle.getDisplayName()), true);
++        return Command.SINGLE_SUCCESS;
++    
++        }
++    }
++    // Foliage end - serial mode
++
+     private static int dismount(final CommandSourceStack source, final Entity targetOld) throws CommandSyntaxException {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return foliage$dismount(source, targetOld); // Foliage - serial mode
+         targetOld.getBukkitEntity().taskScheduler.schedule((Entity target) -> {
+             try {
+                 // Folia end - region threading
+diff --git a/net/minecraft/server/commands/RotateCommand.java b/net/minecraft/server/commands/RotateCommand.java
+index d320fb963a3dee8dc01f3a3b6a367499e46407fb..897eef689ed13758d96af2aea8203cbc4b11854e 100644
+--- a/net/minecraft/server/commands/RotateCommand.java
++++ b/net/minecraft/server/commands/RotateCommand.java
+@@ -67,7 +67,23 @@ public class RotateCommand {
+         );
+     }
+ 
+-    private static int rotate(final CommandSourceStack source, final Entity entityOld, final Coordinates rotation) { // Folia - region threading
++    // Foliage start - serial mode: Paper's code; Folia runs this later and returns another result
++    private static int foliage$rotate(final CommandSourceStack source, final Entity entity, final Coordinates rotation) {
++        try (io.github.clre20.foliage.compat.RegionContext.Walk foliage$regions = new io.github.clre20.foliage.compat.RegionContext.Walk()) {
++            foliage$regions.enter(entity);
++        Vec2 rot = rotation.getRotation(source);
++        float relativeOrAbsoluteYRot = rotation.isYRelative() ? rot.y - entity.getYRot() : rot.y;
++        float relativeOrAbsoluteXRot = rotation.isXRelative() ? rot.x - entity.getXRot() : rot.x;
++        entity.forceSetRotation(relativeOrAbsoluteYRot, rotation.isYRelative(), relativeOrAbsoluteXRot, rotation.isXRelative());
++        source.sendSuccess(() -> Component.translatable("commands.rotate.success", entity.getDisplayName()), true);
++        return Command.SINGLE_SUCCESS;
++    
++        }
++    }
++    // Foliage end - serial mode
++
++    private static int rotate(final CommandSourceStack source, final Entity entityOld, final Coordinates rotation) {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return foliage$rotate(source, entityOld, rotation); // Foliage - serial mode // Folia - region threading
+         Vec2 rot = rotation.getRotation(source);
+         entityOld.getBukkitEntity().taskScheduler.scheduleOrExecute((Entity entity) -> { // Folia - region threading
+         float relativeOrAbsoluteYRot = rotation.isYRelative() ? rot.y - entity.getYRot() : rot.y;
+@@ -78,7 +94,20 @@ public class RotateCommand {
+         return Command.SINGLE_SUCCESS;
+     }
+ 
++    // Foliage start - serial mode: Paper's code; Folia runs this later and returns another result
++    private static int foliage$rotate(final CommandSourceStack source, final Entity entity, final LookAt facing) {
++        try (io.github.clre20.foliage.compat.RegionContext.Walk foliage$regions = new io.github.clre20.foliage.compat.RegionContext.Walk()) {
++            foliage$regions.enter(entity);
++        facing.perform(source, entity);
++        source.sendSuccess(() -> Component.translatable("commands.rotate.success", entity.getDisplayName()), true);
++        return Command.SINGLE_SUCCESS;
++    
++        }
++    }
++    // Foliage end - serial mode
++
+     private static int rotate(final CommandSourceStack source, final Entity entityOld, final LookAt facing) {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return foliage$rotate(source, entityOld, facing); // Foliage - serial mode
+         entityOld.getBukkitEntity().taskScheduler.scheduleOrExecute((Entity entity) -> { // Folia - region threading
+         facing.perform(source, entity);
+         source.sendSuccess(() -> Component.translatable("commands.rotate.success", entity.getDisplayName()), true);
+diff --git a/net/minecraft/server/commands/SetSpawnCommand.java b/net/minecraft/server/commands/SetSpawnCommand.java
+index b14aa96fa3fc6e958f31138618c1a9c6721a4caa..5852ed826ef6c71e8b8105480cd226c5eee0c820 100644
+--- a/net/minecraft/server/commands/SetSpawnCommand.java
++++ b/net/minecraft/server/commands/SetSpawnCommand.java
+@@ -92,7 +92,33 @@ public class SetSpawnCommand {
+         );
+     }
+ 
++    // Foliage start - serial mode: Paper's code; Folia runs this later and returns another result
++    private static int foliage$setSpawn(final CommandSourceStack source, final Collection<ServerPlayer> targets, final BlockPos pos, final Coordinates rotation) throws CommandSyntaxException {
++        try (io.github.clre20.foliage.compat.RegionContext.Walk foliage$regions = new io.github.clre20.foliage.compat.RegionContext.Walk()) {
++        CommandResponseTracker<ServerPlayer> tracker = CommandResponseTracker.create();
++        ResourceKey<Level> dimension = source.getLevel().dimension();
++        Vec2 rotationVector = rotation.getRotation(source);
++        float yaw = Mth.wrapDegrees(rotationVector.y);
++        float pitch = Mth.clamp(rotationVector.x, -90.0F, 90.0F);
++        LevelData.RespawnData respawnData = LevelData.RespawnData.of(dimension, pos, yaw, pitch);
++        ServerPlayer.RespawnConfig respawnConfig = new ServerPlayer.RespawnConfig(respawnData, true);
++
++        for (ServerPlayer target : foliage$regions.over(targets)) {
++            // Paper start - Add PlayerSetSpawnEvent
++            if (target.setRespawnPosition(respawnConfig, false, com.destroystokyo.paper.event.player.PlayerSetSpawnEvent.Cause.COMMAND)) {
++                tracker.track(target);
++            }
++            // Paper end - Add PlayerSetSpawnEvent
++        }
++
++        return tracker.sendFeedback(source, true, RESPONSE_SET, respawnData);
++    
++        }
++    }
++    // Foliage end - serial mode
++
+     private static int setSpawn(final CommandSourceStack source, final Collection<ServerPlayer> targets, final BlockPos pos, final Coordinates rotation) throws CommandSyntaxException {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return foliage$setSpawn(source, targets, pos, rotation); // Foliage - serial mode
+         CommandResponseTracker<ServerPlayer> tracker = CommandResponseTracker.create();
+         ResourceKey<Level> dimension = source.getLevel().dimension();
+         Vec2 rotationVector = rotation.getRotation(source);
+diff --git a/net/minecraft/server/commands/SwingCommand.java b/net/minecraft/server/commands/SwingCommand.java
+index 10cf3158cc6991b070bd288f4f0656a7b66fda31..a8e0069c77cd598a3b6bdc7958bce37ea5c1e421 100644
+--- a/net/minecraft/server/commands/SwingCommand.java
++++ b/net/minecraft/server/commands/SwingCommand.java
+@@ -76,6 +76,25 @@ public class SwingCommand {
+         return swing(source, targets, hand, SwingAnimation.DEFAULT.type(), SwingAnimation.DEFAULT.duration());
+     }
+ 
++    // Foliage start - serial mode: Paper's code; Folia runs this later and returns another result
++    private static int foliage$swing(final CommandSourceStack source, final Collection<? extends Entity> targets, final InteractionHand hand, final SwingAnimationType animationType, final int duration) throws CommandSyntaxException {
++        try (io.github.clre20.foliage.compat.RegionContext.Walk foliage$regions = new io.github.clre20.foliage.compat.RegionContext.Walk()) {
++        CommandResponseTracker<LivingEntity> tracker = CommandResponseTracker.create();
++        SwingAnimation animation = new SwingAnimation(animationType, duration);
++
++        for (Entity entity : foliage$regions.over(targets)) {
++            if (entity instanceof LivingEntity livingEntity) {
++                livingEntity.swing(hand, animation, true);
++                tracker.track(livingEntity);
++            }
++        }
++
++        return tracker.sendFeedback(source, true, RESPONSE_SWING);
++    
++        }
++    }
++    // Foliage end - serial mode
++
+     private static int swing(
+         final CommandSourceStack source,
+         final Collection<? extends Entity> targets,
+@@ -83,6 +102,7 @@ public class SwingCommand {
+         final SwingAnimationType animationType,
+         final int duration
+     ) throws CommandSyntaxException {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return foliage$swing(source, targets, hand, animationType, duration); // Foliage - serial mode
+         CommandResponseTracker<LivingEntity> tracker = CommandResponseTracker.create();
+         SwingAnimation animation = new SwingAnimation(animationType, duration);
+ 
+diff --git a/net/minecraft/server/commands/TeleportCommand.java b/net/minecraft/server/commands/TeleportCommand.java
+index a3257b552c7e76269a00cc7416f630e41cf2b3c5..16b4fb308a6ded8e3372e239a7eb2c4b08fa9848 100644
+--- a/net/minecraft/server/commands/TeleportCommand.java
++++ b/net/minecraft/server/commands/TeleportCommand.java
+@@ -164,6 +164,13 @@ public class TeleportCommand {
+         CommandResponseTracker<Entity> tracker = CommandResponseTracker.create();
+ 
+         for (Entity entity : entities) {
++            // Foliage start - serial mode
++            if (io.github.clre20.foliage.compat.SerialMode.ENABLED) {
++                performTeleport(source, entity, (ServerLevel)destination.level(), destination.getX(), destination.getY(), destination.getZ(), EnumSet.noneOf(Relative.class), destination.getYRot(), destination.getXRot(), null);
++                tracker.track(entity);
++                continue;
++            }
++            // Foliage end - serial mode
+             io.papermc.paper.threadedregions.TeleportUtils.teleport(entity, false, destination, Float.valueOf(destination.getYRot()), Float.valueOf(destination.getXRot()), Entity.TELEPORT_FLAG_LOAD_CHUNK, org.bukkit.event.player.PlayerTeleportEvent.TeleportCause.COMMAND, null); // Folia - region threading
+             tracker.track(entity);
+         }
+@@ -208,6 +215,23 @@ public class TeleportCommand {
+         return String.format(Locale.ROOT, "%f", value);
+     }
+ 
++    // Foliage start - serial mode: split out of performTeleport
++    private static void foliage$teleported(final CommandSourceStack source, final Entity victim, final @Nullable LookAt lookAt) {
++        if (lookAt != null) {
++            lookAt.perform(source, victim);
++        }
++
++        if (!(victim instanceof LivingEntity living && living.isFallFlying())) {
++            victim.setDeltaMovement(victim.getDeltaMovement().multiply(1.0, 0.0, 1.0));
++            victim.setOnGround(true);
++        }
++
++        if (victim instanceof PathfinderMob mob) {
++            mob.getNavigation().stop();
++        }
++    }
++    // Foliage end - serial mode
++
+     private static void performTeleport(
+         final CommandSourceStack source,
+         final Entity victim,
+@@ -232,6 +256,35 @@ public class TeleportCommand {
+         float relativeOrAbsoluteXRot = relatives.contains(Relative.X_ROT) ? xRot - victim.getXRot() : xRot;
+         float newYRot = Mth.wrapDegrees(relativeOrAbsoluteYRot);
+         float newXRot = Mth.wrapDegrees(relativeOrAbsoluteXRot);
++        // Foliage start - serial mode: done when the command returns, like Paper, except for players going to chunks that are
++        // not loaded and players using the command themselves from another region (these arrive a moment later)
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) {
++            try (io.github.clre20.foliage.compat.RegionContext.Walk regions = new io.github.clre20.foliage.compat.RegionContext.Walk()) {
++                regions.enter(victim);
++                if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(victim)) {
++                    final int chunkX = Mth.floor(x) >> 4;
++                    final int chunkZ = Mth.floor(z) >> 4;
++                    if (level == victim.level() && ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(level, chunkX, chunkZ, 8)
++                        && level.areChunksLoadedForMove(victim.getBoundingBoxAt(x, y, z))) {
++                        if (victim.teleportTo(level, relativeOrAbsoluteX, relativeOrAbsoluteY, relativeOrAbsoluteZ, relatives, newYRot, newXRot, true, org.bukkit.event.player.PlayerTeleportEvent.TeleportCause.COMMAND)) { // Paper - teleport cause
++                            foliage$teleported(source, victim, lookAt);
++                        }
++                        return;
++                    }
++                    final boolean now = !(victim instanceof net.minecraft.server.level.ServerPlayer)
++                        || io.github.clre20.foliage.compat.ParallelTicks.isGlobalTick() && level.getChunkIfLoaded(chunkX, chunkZ) != null;
++                    victim.stopRiding();
++                    victim.teleportAsync(
++                        level, new Vec3(x, y, z), Float.valueOf(newYRot), Float.valueOf(newXRot), victim.getDeltaMovement(),
++                        org.bukkit.event.player.PlayerTeleportEvent.TeleportCause.COMMAND,
++                        Entity.TELEPORT_FLAG_LOAD_CHUNK | Entity.TELEPORT_FLAG_TELEPORT_PASSENGERS | (now ? Entity.FOLIAGE_TELEPORT_FLAG_NOW : 0L),
++                        arrived -> foliage$teleported(source, arrived, lookAt)
++                    );
++                    return;
++                }
++            }
++        }
++        // Foliage end - serial mode
+         // Folia start - region threading
+         if (true) {
+             Vec3 posFinal = new Vec3(x, y, z);
+diff --git a/net/minecraft/server/commands/TimeCommand.java b/net/minecraft/server/commands/TimeCommand.java
+index ccc82abf6b1b9043f877294e175cfe68315e64ed..726c56645dde4b9ecc40d57e9b5d491a2082c448 100644
+--- a/net/minecraft/server/commands/TimeCommand.java
++++ b/net/minecraft/server/commands/TimeCommand.java
+@@ -162,7 +162,17 @@ public class TimeCommand {
+         return wrapTime(gameTime);
+     }
+ 
++    // Foliage start - serial mode: Paper's code; Folia runs this later and returns another result
++    private static int foliage$queryTime(final CommandSourceStack source, final Holder<WorldClock> clock) {
++        ServerClockManager clockManager = source.getLevel().clockManager(); // Paper - per-world time
++        long totalTicks = clockManager.getInstance(clock).totalTicks();
++        source.sendSuccess(() -> Component.translatable("commands.time.query.absolute", clock.getRegisteredName(), totalTicks), false);
++        return wrapTime(totalTicks);
++    }
++    // Foliage end - serial mode
++
+     private static int queryTime(final CommandSourceStack source, final Holder<WorldClock> clock) {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return foliage$queryTime(source, clock); // Foliage - serial mode
+         ServerClockManager clockManager = source.getLevel().clockManager(); // Paper - per-world time
+         io.papermc.paper.threadedregions.RegionizedServer.getInstance().addTask(() -> { // Folia - region threading
+         long totalTicks = clockManager.getInstance(clock).totalTicks();
+@@ -171,7 +181,21 @@ public class TimeCommand {
+         return 0; // Folia - region threading
+     }
+ 
++    // Foliage start - serial mode: Paper's code; Folia runs this later and returns another result
++    private static int foliage$queryTimelineTicks(final CommandSourceStack source, final Holder<WorldClock> clock, final Holder<Timeline> timeline) throws CommandSyntaxException {
++        if (!clock.equals(timeline.value().clock())) {
++            throw ERROR_WRONG_TIMELINE_FOR_CLOCK.create(clock.getRegisteredName(), timeline.getRegisteredName());
++        }
++
++        ServerClockManager clockManager = source.getLevel().clockManager(); // Paper - per-world time
++        long currentTicks = timeline.value().getCurrentTicks(clockManager);
++        source.sendSuccess(() -> Component.translatable("commands.time.query.timeline", timeline.getRegisteredName(), currentTicks), false);
++        return wrapTime(currentTicks);
++    }
++    // Foliage end - serial mode
++
+     private static int queryTimelineTicks(final CommandSourceStack source, final Holder<WorldClock> clock, final Holder<Timeline> timeline) throws CommandSyntaxException {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return foliage$queryTimelineTicks(source, clock, timeline); // Foliage - serial mode
+         if (!clock.equals(timeline.value().clock())) {
+             throw ERROR_WRONG_TIMELINE_FOR_CLOCK.create(clock.getRegisteredName(), timeline.getRegisteredName());
+         }
+@@ -184,7 +208,21 @@ public class TimeCommand {
+         return 0; // Folia - region threading
+     }
+ 
++    // Foliage start - serial mode: Paper's code; Folia runs this later and returns another result
++    private static int foliage$queryTimelineRepetitions(final CommandSourceStack source, final Holder<WorldClock> clock, final Holder<Timeline> timeline) throws CommandSyntaxException {
++        if (!clock.equals(timeline.value().clock())) {
++            throw ERROR_WRONG_TIMELINE_FOR_CLOCK.create(clock.getRegisteredName(), timeline.getRegisteredName());
++        }
++
++        ServerClockManager clockManager = source.getLevel().clockManager(); // Paper - per-world time
++        long repetitions = timeline.value().getPeriodCount(clockManager);
++        source.sendSuccess(() -> Component.translatable("commands.time.query.timeline.repetitions", timeline.getRegisteredName(), repetitions), false);
++        return wrapTime(repetitions);
++    }
++    // Foliage end - serial mode
++
+     private static int queryTimelineRepetitions(final CommandSourceStack source, final Holder<WorldClock> clock, final Holder<Timeline> timeline) throws CommandSyntaxException {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return foliage$queryTimelineRepetitions(source, clock, timeline); // Foliage - serial mode
+         if (!clock.equals(timeline.value().clock())) {
+             throw ERROR_WRONG_TIMELINE_FOR_CLOCK.create(clock.getRegisteredName(), timeline.getRegisteredName());
+         }
+@@ -197,7 +235,32 @@ public class TimeCommand {
+         return 0; // Folia - region threading
+     }
+ 
++    // Foliage start - serial mode: Paper's code; Folia runs this later and returns another result
++    private static int foliage$setTotalTicks(final CommandSourceStack source, final Holder<WorldClock> clock, final int totalTicks) throws CommandSyntaxException {
++        // Paper start - per-world time
++        ServerClockManager clockManager = source.getLevel().clockManager();
++        long currentTotalTicks = clockManager.getInstance(clock).totalTicks();
++        org.bukkit.event.world.ClockTimeSkipEvent event = org.bukkit.craftbukkit.event.CraftEventFactory.createTimeSkipEvent(source, clock, totalTicks - currentTotalTicks);
++        final long newTotalTicks;
++        final boolean cancelled = !event.callEvent();
++        if (!cancelled) {
++            newTotalTicks = Math.max(currentTotalTicks + event.getSkipAmount(), 0L);
++        } else {
++            newTotalTicks = totalTicks; // just pass it through
++        }
++        if (currentTotalTicks == newTotalTicks) {
++            throw ERROR_ALREADY_AT_TIME.create(clock.getRegisteredName(), newTotalTicks);
++        }
++
++        if (!cancelled) clockManager.setTotalTicks(clock, newTotalTicks);
++        source.sendSuccess(() -> Component.translatable("commands.time.set.absolute", clock.getRegisteredName(), newTotalTicks), true);
++        return wrapTime(newTotalTicks);
++        // Paper end - per-world time
++    }
++    // Foliage end - serial mode
++
+     private static int setTotalTicks(final CommandSourceStack source, final Holder<WorldClock> clock, final int totalTicks) throws CommandSyntaxException {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return foliage$setTotalTicks(source, clock, totalTicks); // Foliage - serial mode
+         // Folia start - region threading
+         io.papermc.paper.threadedregions.RegionizedServer.getInstance().addTask(() -> {
+             try {
+@@ -230,7 +293,23 @@ public class TimeCommand {
+         // Folia end - region threading
+     }
+ 
++    // Foliage start - serial mode: Paper's code; Folia runs this later and returns another result
++    private static int foliage$addTime(final CommandSourceStack source, final Holder<WorldClock> clock, final int time) {
++        // Paper start - per-world time
++        ServerClockManager clockManager = source.getLevel().clockManager();
++        org.bukkit.event.world.ClockTimeSkipEvent event = org.bukkit.craftbukkit.event.CraftEventFactory.createTimeSkipEvent(source, clock, time);
++        if (event.callEvent()) {
++            clockManager.addTicks(clock, event.getSkipAmount());
++        }
++        // Paper end - per-world time
++        long totalTicks = clockManager.getInstance(clock).totalTicks();
++        source.sendSuccess(() -> Component.translatable("commands.time.set.absolute", clock.getRegisteredName(), totalTicks), true);
++        return wrapTime(totalTicks);
++    }
++    // Foliage end - serial mode
++
+     private static int addTime(final CommandSourceStack source, final Holder<WorldClock> clock, final int time) {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return foliage$addTime(source, clock, time); // Foliage - serial mode
+         // Paper start - per-world time
+         ServerClockManager clockManager = source.getLevel().clockManager();
+         io.papermc.paper.threadedregions.RegionizedServer.getInstance().addTask(() -> { // Folia - region threading
+@@ -245,7 +324,27 @@ public class TimeCommand {
+         return 0; // Folia - region threading
+     }
+ 
++    // Foliage start - serial mode: Paper's code; Folia runs this later and returns another result
++    private static int foliage$setTimeToTimeMarker(final CommandSourceStack source, final Holder<WorldClock> clock, final ResourceKey<ClockTimeMarker> timeMarkerId) throws CommandSyntaxException {
++        ServerClockManager clockManager = source.getLevel().clockManager(); // Paper - per-world time
++        ServerClockManager.MoveResult moveResult = moveToTimeMarker(clock, timeMarkerId, clockManager, source); // Paper - time skip event
++        String clockName = clock.getRegisteredName();
++        String timeMarkerName = timeMarkerId.identifier().toString();
++        switch (moveResult) {
++            case NO_TIME_MARKER_FOUND:
++                throw ERROR_NO_TIME_MARKER_FOUND.create(clockName, timeMarkerName);
++            case NOT_MOVED:
++                throw ERROR_ALREADY_AT_TIME_MARKER.create(clockName, timeMarkerName);
++            case MOVED:
++                source.sendSuccess(() -> Component.translatable("commands.time.set.time_marker", clockName, timeMarkerName), true);
++            default:
++                return wrapTime(clockManager.getInstance(clock).totalTicks());
++        }
++    }
++    // Foliage end - serial mode
++
+     private static int setTimeToTimeMarker(final CommandSourceStack source, final Holder<WorldClock> clock, final ResourceKey<ClockTimeMarker> timeMarkerId) throws CommandSyntaxException {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return foliage$setTimeToTimeMarker(source, clock, timeMarkerId); // Foliage - serial mode
+         // Folia start - region threading
+         io.papermc.paper.threadedregions.RegionizedServer.getInstance().addTask(() -> {
+             try {
+@@ -287,7 +386,26 @@ public class TimeCommand {
+     }
+     // Paper end - time skip event
+ 
++    // Foliage start - serial mode: Paper's code; Folia runs this later and returns another result
++    private static int foliage$setPaused(final CommandSourceStack source, final Holder<WorldClock> clock, final boolean paused) throws CommandSyntaxException {
++        ServerClockManager clockManager = source.getLevel().clockManager(); // Paper - per-world time
++        String clockName = clock.getRegisteredName();
++        if (clockManager.getInstance(clock).isPaused() == paused) {
++            if (paused) {
++                throw ERROR_ALREADY_PAUSED.create(clockName);
++            } else {
++                throw ERROR_ALREADY_RUNNING.create(clockName);
++            }
++        } else {
++            clockManager.setPaused(clock, paused);
++            source.sendSuccess(() -> Component.translatable(paused ? "commands.time.pause" : "commands.time.resume", clockName), true);
++            return Command.SINGLE_SUCCESS;
++        }
++    }
++    // Foliage end - serial mode
++
+     private static int setPaused(final CommandSourceStack source, final Holder<WorldClock> clock, final boolean paused) throws CommandSyntaxException {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return foliage$setPaused(source, clock, paused); // Foliage - serial mode
+         // Folia start - region threading
+         io.papermc.paper.threadedregions.RegionizedServer.getInstance().addTask(() -> {
+             try {
+@@ -314,7 +432,21 @@ public class TimeCommand {
+         // Folia end - region threading
+     }
+ 
++    // Foliage start - serial mode: Paper's code; Folia runs this later and returns another result
++    private static int foliage$setRate(final CommandSourceStack source, final Holder<WorldClock> clock, final float rate) throws CommandSyntaxException {
++        ServerClockManager clockManager = source.getLevel().clockManager(); // Paper - per-world time
++        if (clockManager.getInstance(clock).rate() == rate) {
++            throw ERROR_ALREADY_SAME_RATE.create(clock.getRegisteredName(), rate);
++        }
++
++        clockManager.setRate(clock, rate);
++        source.sendSuccess(() -> Component.translatable("commands.time.rate", clock.getRegisteredName(), rate), true);
++        return Command.SINGLE_SUCCESS;
++    }
++    // Foliage end - serial mode
++
+     private static int setRate(final CommandSourceStack source, final Holder<WorldClock> clock, final float rate) throws CommandSyntaxException {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return foliage$setRate(source, clock, rate); // Foliage - serial mode
+         // Folia start - region threading
+         io.papermc.paper.threadedregions.RegionizedServer.getInstance().addTask(() -> {
+             try {
+diff --git a/net/minecraft/server/commands/WeatherCommand.java b/net/minecraft/server/commands/WeatherCommand.java
+index d0826acd4de70a7030d408faeb42903900bbbb74..91be0228e680ffa81ba708c93c724422d515f1e6 100644
+--- a/net/minecraft/server/commands/WeatherCommand.java
++++ b/net/minecraft/server/commands/WeatherCommand.java
+@@ -47,7 +47,16 @@ public class WeatherCommand {
+         return input == -1 ? defaultDistribution.sample(source.getLevel().getRandom()) : input;
+     }
+ 
++    // Foliage start - serial mode: Paper's code; Folia runs this later and returns another result
++    private static int foliage$setClear(final CommandSourceStack source, final int duration) {
++        source.getServer().setWeatherParameters(source.getLevel(), getDuration(source, duration, ServerLevel.RAIN_DELAY), 0, false, false); // CraftBukkit - SPIGOT-7680: per-world
++        source.sendSuccess(() -> Component.translatable("commands.weather.set.clear"), true);
++        return duration;
++    }
++    // Foliage end - serial mode
++
+     private static int setClear(final CommandSourceStack source, final int duration) {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return foliage$setClear(source, duration); // Foliage - serial mode
+         io.papermc.paper.threadedregions.RegionizedServer.getInstance().addTask(() -> { // Folia - region threading
+         source.getServer().setWeatherParameters(source.getLevel(), getDuration(source, duration, ServerLevel.RAIN_DELAY), 0, false, false); // CraftBukkit - SPIGOT-7680: per-world
+         source.sendSuccess(() -> Component.translatable("commands.weather.set.clear"), true);
+@@ -55,7 +64,16 @@ public class WeatherCommand {
+         return duration;
+     }
+ 
++    // Foliage start - serial mode: Paper's code; Folia runs this later and returns another result
++    private static int foliage$setRain(final CommandSourceStack source, final int duration) {
++        source.getServer().setWeatherParameters(source.getLevel(), 0, getDuration(source, duration, ServerLevel.RAIN_DURATION), true, false); // CraftBukkit - SPIGOT-7680: per-world
++        source.sendSuccess(() -> Component.translatable("commands.weather.set.rain"), true);
++        return duration;
++    }
++    // Foliage end - serial mode
++
+     private static int setRain(final CommandSourceStack source, final int duration) {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return foliage$setRain(source, duration); // Foliage - serial mode
+         io.papermc.paper.threadedregions.RegionizedServer.getInstance().addTask(() -> { // Folia - region threading
+         source.getServer().setWeatherParameters(source.getLevel(), 0, getDuration(source, duration, ServerLevel.RAIN_DURATION), true, false); // CraftBukkit - SPIGOT-7680: per-world
+         source.sendSuccess(() -> Component.translatable("commands.weather.set.rain"), true);
+@@ -63,7 +81,16 @@ public class WeatherCommand {
+         return duration;
+     }
+ 
++    // Foliage start - serial mode: Paper's code; Folia runs this later and returns another result
++    private static int foliage$setThunder(final CommandSourceStack source, final int duration) {
++        source.getServer().setWeatherParameters(source.getLevel(), 0, getDuration(source, duration, ServerLevel.THUNDER_DURATION), true, true); // CraftBukkit - SPIGOT-7680: per-world
++        source.sendSuccess(() -> Component.translatable("commands.weather.set.thunder"), true);
++        return duration;
++    }
++    // Foliage end - serial mode
++
+     private static int setThunder(final CommandSourceStack source, final int duration) {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return foliage$setThunder(source, duration); // Foliage - serial mode
+         io.papermc.paper.threadedregions.RegionizedServer.getInstance().addTask(() -> { // Folia - region threading
+         source.getServer().setWeatherParameters(source.getLevel(), 0, getDuration(source, duration, ServerLevel.THUNDER_DURATION), true, true); // CraftBukkit - SPIGOT-7680: per-world
+         source.sendSuccess(() -> Component.translatable("commands.weather.set.thunder"), true);
+diff --git a/net/minecraft/server/commands/WorldBorderCommand.java b/net/minecraft/server/commands/WorldBorderCommand.java
+index 5b998967b38800101d0b78ca5b6414c2fcf6921b..66e1b8580d55723e0bddf6486b7b59cdb712c46e 100644
+--- a/net/minecraft/server/commands/WorldBorderCommand.java
++++ b/net/minecraft/server/commands/WorldBorderCommand.java
+@@ -132,7 +132,21 @@ public class WorldBorderCommand {
+     }
+     // Folia end - region threading
+ 
++    // Foliage start - serial mode: Paper's code; Folia runs this later and returns another result
++    private static int foliage$setDamageBuffer(final CommandSourceStack source, final float distance) throws CommandSyntaxException {
++        WorldBorder border = source.getLevel().getWorldBorder();
++        if (border.getSafeZone() == distance) {
++            throw ERROR_SAME_DAMAGE_BUFFER.create();
++        }
++
++        border.setSafeZone(distance);
++        source.sendSuccess(() -> Component.translatable("commands.worldborder.damage.buffer.success", String.format(Locale.ROOT, "%.2f", distance)), true);
++        return (int)distance;
++    }
++    // Foliage end - serial mode
++
+     private static int setDamageBuffer(final CommandSourceStack source, final float distance) throws CommandSyntaxException {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return foliage$setDamageBuffer(source, distance); // Foliage - serial mode
+         // Folia start - region threading
+         io.papermc.paper.threadedregions.RegionizedServer.getInstance().addTask(() -> {
+             try {
+@@ -154,7 +168,21 @@ public class WorldBorderCommand {
+         // Folia end - region threading
+     }
+ 
++    // Foliage start - serial mode: Paper's code; Folia runs this later and returns another result
++    private static int foliage$setDamageAmount(final CommandSourceStack source, final float damagePerBlock) throws CommandSyntaxException {
++        WorldBorder border = source.getLevel().getWorldBorder();
++        if (border.getDamagePerBlock() == damagePerBlock) {
++            throw ERROR_SAME_DAMAGE_AMOUNT.create();
++        }
++
++        border.setDamagePerBlock(damagePerBlock);
++        source.sendSuccess(() -> Component.translatable("commands.worldborder.damage.amount.success", String.format(Locale.ROOT, "%.2f", damagePerBlock)), true);
++        return (int)damagePerBlock;
++    }
++    // Foliage end - serial mode
++
+     private static int setDamageAmount(final CommandSourceStack source, final float damagePerBlock) throws CommandSyntaxException {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return foliage$setDamageAmount(source, damagePerBlock); // Foliage - serial mode
+         // Folia start - region threading
+         io.papermc.paper.threadedregions.RegionizedServer.getInstance().addTask(() -> {
+             try {
+@@ -176,7 +204,21 @@ public class WorldBorderCommand {
+         // Folia end - region threading
+     }
+ 
++    // Foliage start - serial mode: Paper's code; Folia runs this later and returns another result
++    private static int foliage$setWarningTime(final CommandSourceStack source, final int ticks) throws CommandSyntaxException {
++        WorldBorder border = source.getLevel().getWorldBorder();
++        if (border.getWarningTime() == ticks) {
++            throw ERROR_SAME_WARNING_TIME.create();
++        }
++
++        border.setWarningTime(ticks);
++        source.sendSuccess(() -> Component.translatable("commands.worldborder.warning.time.success", formatTicksToSeconds(ticks)), true);
++        return ticks;
++    }
++    // Foliage end - serial mode
++
+     private static int setWarningTime(final CommandSourceStack source, final int ticks) throws CommandSyntaxException {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return foliage$setWarningTime(source, ticks); // Foliage - serial mode
+         // Folia start - region threading
+         io.papermc.paper.threadedregions.RegionizedServer.getInstance().addTask(() -> {
+             try {
+@@ -198,7 +240,21 @@ public class WorldBorderCommand {
+         // Folia end - region threading
+     }
+ 
++    // Foliage start - serial mode: Paper's code; Folia runs this later and returns another result
++    private static int foliage$setWarningDistance(final CommandSourceStack source, final int distance) throws CommandSyntaxException {
++        WorldBorder border = source.getLevel().getWorldBorder();
++        if (border.getWarningBlocks() == distance) {
++            throw ERROR_SAME_WARNING_DISTANCE.create();
++        }
++
++        border.setWarningBlocks(distance);
++        source.sendSuccess(() -> Component.translatable("commands.worldborder.warning.distance.success", distance), true);
++        return distance;
++    }
++    // Foliage end - serial mode
++
+     private static int setWarningDistance(final CommandSourceStack source, final int distance) throws CommandSyntaxException {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return foliage$setWarningDistance(source, distance); // Foliage - serial mode
+         // Folia start - region threading
+         io.papermc.paper.threadedregions.RegionizedServer.getInstance().addTask(() -> {
+             try {
+@@ -220,7 +276,16 @@ public class WorldBorderCommand {
+         // Folia end - region threading
+     }
+ 
++    // Foliage start - serial mode: Paper's code; Folia runs this later and returns another result
++    private static int foliage$getSize(final CommandSourceStack source) {
++        double size = source.getLevel().getWorldBorder().getSize();
++        source.sendSuccess(() -> Component.translatable("commands.worldborder.get", String.format(Locale.ROOT, "%.0f", size)), false);
++        return Mth.floor(size + 0.5);
++    }
++    // Foliage end - serial mode
++
+     private static int getSize(final CommandSourceStack source) {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return foliage$getSize(source); // Foliage - serial mode
+         // Folia start - region threading
+         io.papermc.paper.threadedregions.RegionizedServer.getInstance().addTask(() -> {
+             // Folia end - region threading
+@@ -233,7 +298,28 @@ public class WorldBorderCommand {
+         // Folia end - region threading
+     }
+ 
++    // Foliage start - serial mode: Paper's code; Folia runs this later and returns another result
++    private static int foliage$setCenter(final CommandSourceStack source, final Vec2 center) throws CommandSyntaxException {
++        WorldBorder border = source.getLevel().getWorldBorder();
++        if (border.getCenterX() == center.x && border.getCenterZ() == center.y) {
++            throw ERROR_SAME_CENTER.create();
++        } else if (!(Math.abs(center.x) > 2.9999984E7) && !(Math.abs(center.y) > 2.9999984E7)) {
++            border.setCenter(center.x, center.y);
++            source.sendSuccess(
++                () -> Component.translatable(
++                    "commands.worldborder.center.success", String.format(Locale.ROOT, "%.2f", center.x), String.format(Locale.ROOT, "%.2f", center.y)
++                ),
++                true
++            );
++            return 0;
++        } else {
++            throw ERROR_TOO_FAR_OUT.create();
++        }
++    }
++    // Foliage end - serial mode
++
+     private static int setCenter(final CommandSourceStack source, final Vec2 center) throws CommandSyntaxException {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return foliage$setCenter(source, center); // Foliage - serial mode
+         // Folia start - region threading
+         io.papermc.paper.threadedregions.RegionizedServer.getInstance().addTask(() -> {
+             try {
+@@ -262,7 +348,42 @@ public class WorldBorderCommand {
+         // Folia end - region threading
+     }
+ 
++    // Foliage start - serial mode: Paper's code; Folia runs this later and returns another result
++    private static int foliage$setSize(final CommandSourceStack source, final double distance, final long ticks) throws CommandSyntaxException {
++        ServerLevel level = source.getLevel();
++        WorldBorder border = level.getWorldBorder();
++        double current = border.getSize();
++        if (current == distance) {
++            throw ERROR_SAME_SIZE.create();
++        }
++
++        if (distance < 1.0) {
++            throw ERROR_TOO_SMALL.create();
++        }
++
++        if (distance > 5.999997E7F) {
++            throw ERROR_TOO_BIG.create();
++        }
++
++        String formattedDistance = String.format(Locale.ROOT, "%.1f", distance);
++        if (ticks > 0L) {
++            border.lerpSizeBetween(current, distance, ticks, level.getGameTime());
++            if (distance > current) {
++                source.sendSuccess(() -> Component.translatable("commands.worldborder.set.grow", formattedDistance, formatTicksToSeconds(ticks)), true);
++            } else {
++                source.sendSuccess(() -> Component.translatable("commands.worldborder.set.shrink", formattedDistance, formatTicksToSeconds(ticks)), true);
++            }
++        } else {
++            border.setSize(distance);
++            source.sendSuccess(() -> Component.translatable("commands.worldborder.set.immediate", formattedDistance), true);
++        }
++
++        return (int)(distance - current);
++    }
++    // Foliage end - serial mode
++
+     private static int setSize(final CommandSourceStack source, final double distance, final long ticks) throws CommandSyntaxException {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return foliage$setSize(source, distance, ticks); // Foliage - serial mode
+         // Folia start - region threading
+         io.papermc.paper.threadedregions.RegionizedServer.getInstance().addTask(() -> {
+             try {
+diff --git a/net/minecraft/server/level/ChunkMap.java b/net/minecraft/server/level/ChunkMap.java
+index 7eeaf7628071d0754e33c921ee17d1cecf43a442..1711f6e7b4b4e4b9997e8eed145ca2d161d88b3b 100644
+--- a/net/minecraft/server/level/ChunkMap.java
++++ b/net/minecraft/server/level/ChunkMap.java
+@@ -437,6 +437,17 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+ 
+     protected void saveAllChunks(final boolean flushStorage) {
+         // Paper start - rewrite chunk system
++        // Foliage start - serial mode: Folia only saves the chunks of the current region, and none from the global tick
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED && io.papermc.paper.threadedregions.TickRegionScheduler.canSwapTickingRegion()) {
++            final ca.spottedleaf.moonrise.patches.chunk_system.scheduling.ChunkHolderManager holders =
++                ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemServerLevel)this.level).moonrise$getChunkTaskScheduler().chunkHolderManager;
++            io.github.clre20.foliage.compat.RegionContext.inEveryRegion(this.level, () -> holders.saveAllChunksRegionised(flushStorage, false, false, false, true, false, false));
++            if (flushStorage) {
++                holders.foliage$flushStorage();
++            }
++            return;
++        }
++        // Foliage end - serial mode
+         ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemServerLevel)this.level).moonrise$getChunkTaskScheduler().chunkHolderManager.saveAllChunks(
+             flushStorage, false, false, false
+         );
+diff --git a/net/minecraft/server/level/ServerChunkCache.java b/net/minecraft/server/level/ServerChunkCache.java
+index dafdc44c055198c8425a115361b1f36f6aceac93..8a33d03a4d2c5a0a5a1103066c1667eaa9a9c8e5 100644
+--- a/net/minecraft/server/level/ServerChunkCache.java
++++ b/net/minecraft/server/level/ServerChunkCache.java
+@@ -391,6 +391,19 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+     public CompletableFuture<ChunkResult<ChunkAccess>> getChunkFuture(final int chunkX, final int chunkZ,
+                                                                       final ChunkStatus toStatus,
+                                                                       final boolean create) {
++        // Foliage start - serial mode
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) {
++            final CompletableFuture<ChunkResult<ChunkAccess>> ret = new CompletableFuture<>();
++            final java.util.function.Consumer<ChunkAccess> done = chunk ->
++                ret.complete(chunk == null ? ChunkResult.error("Unloaded chunk") : ChunkResult.of(chunk));
++            if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThread() || !create) {
++                done.accept(this.getChunk(chunkX, chunkZ, toStatus, create)); // like Paper: done when this returns
++            } else {
++                this.level.moonrise$getChunkTaskScheduler().scheduleChunkLoad(chunkX, chunkZ, toStatus, true, ca.spottedleaf.concurrentutil.util.Priority.HIGHER, done);
++            }
++            return ret;
++        }
++        // Foliage end - serial mode
+         if (true) throw new UnsupportedOperationException(); // Folia - region threading
+         if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.level, chunkX, chunkZ)) {
+             final CompletableFuture<ChunkResult<ChunkAccess>> ret = this.getChunkFutureInternal(chunkX, chunkZ, toStatus, create, true);
+@@ -907,6 +920,11 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+         // Folia start - region threading
+         @Override
+         public <V> CompletableFuture<V> submit(java.util.function.Supplier<V> task) {
++            // Foliage start - serial mode: plugins using this queue mean the main thread
++            if (io.github.clre20.foliage.compat.SerialMode.ENABLED) {
++                return ServerChunkCache.this.level.getServer().submit(task);
++            }
++            // Foliage end - serial mode
+             if (true) {
+                 throw new UnsupportedOperationException();
+             }
+@@ -915,6 +933,11 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+ 
+         @Override
+         public CompletableFuture<Void> submit(Runnable task) {
++            // Foliage start - serial mode: plugins using this queue mean the main thread
++            if (io.github.clre20.foliage.compat.SerialMode.ENABLED) {
++                return ServerChunkCache.this.level.getServer().submit(task);
++            }
++            // Foliage end - serial mode
+             if (true) {
+                 throw new UnsupportedOperationException();
+             }
+@@ -923,6 +946,12 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+ 
+         @Override
+         public void schedule(Runnable runnable) {
++            // Foliage start - serial mode: plugins using this queue mean the main thread
++            if (io.github.clre20.foliage.compat.SerialMode.ENABLED) {
++                ServerChunkCache.this.level.getServer().execute(runnable);
++                return;
++            }
++            // Foliage end - serial mode
+             if (true) {
+                 throw new UnsupportedOperationException();
+             }
+@@ -931,6 +960,12 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+ 
+         @Override
+         public void executeBlocking(Runnable runnable) {
++            // Foliage start - serial mode: plugins using this queue mean the main thread
++            if (io.github.clre20.foliage.compat.SerialMode.ENABLED) {
++                ServerChunkCache.this.level.getServer().executeBlocking(runnable);
++                return;
++            }
++            // Foliage end - serial mode
+             if (true) {
+                 throw new UnsupportedOperationException();
+             }
+@@ -939,6 +974,12 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+ 
+         @Override
+         public void execute(Runnable runnable) {
++            // Foliage start - serial mode: plugins using this queue mean the main thread
++            if (io.github.clre20.foliage.compat.SerialMode.ENABLED) {
++                ServerChunkCache.this.level.getServer().execute(runnable);
++                return;
++            }
++            // Foliage end - serial mode
+             if (true) {
+                 throw new UnsupportedOperationException();
+             }
+@@ -947,6 +988,12 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+ 
+         @Override
+         public void executeIfPossible(Runnable runnable) {
++            // Foliage start - serial mode: plugins using this queue mean the main thread
++            if (io.github.clre20.foliage.compat.SerialMode.ENABLED) {
++                ServerChunkCache.this.level.getServer().executeIfPossible(runnable);
++                return;
++            }
++            // Foliage end - serial mode
+             if (true) {
+                 throw new UnsupportedOperationException();
+             }
+diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
+index 644b8620c2e9a68d677eba0196cf434c6ae5ecd0..5e2937451a74d4313531a2d704a3594382a32248 100644
+--- a/net/minecraft/server/level/ServerLevel.java
++++ b/net/minecraft/server/level/ServerLevel.java
+@@ -3271,7 +3271,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+                 ServerLevel.this.getWaypointManager().untrackWaypoint(waypoint);
+             }
+ 
+-            //ServerLevel.this.getScoreboard().entityRemoved(entity); // Folia - region threading
++            if (io.github.clre20.foliage.compat.SerialMode.ENABLED) ServerLevel.this.getScoreboard().entityRemoved(entity); // Foliage - serial mode: scoreboards are synchronized // Folia - region threading
+         }
+ 
+         @Override
+diff --git a/net/minecraft/server/level/ServerPlayer.java b/net/minecraft/server/level/ServerPlayer.java
+index 382f795d0e23536cb76dbf54a60d2024fa81d189..bab511214a7c43613823dbace486615c003ac7f1 100644
+--- a/net/minecraft/server/level/ServerPlayer.java
++++ b/net/minecraft/server/level/ServerPlayer.java
+@@ -279,7 +279,7 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+     private @Nullable BlockPos raidOmenPosition;
+     private Vec3 lastKnownClientMovement = Vec3.ZERO;
+     private Input lastClientInput = Input.EMPTY;
+-    private final Set<ThrownEnderpearl> enderPearls = new HashSet<>();
++    private final Set<ThrownEnderpearl> enderPearls = java.util.concurrent.ConcurrentHashMap.newKeySet(); // Foliage - serial mode: pearls fly in other regions
+     private boolean postEffectsDirty = true;
+     private long timeEntitySatOnShoulder;
+     private CompoundTag shoulderEntityLeft = new CompoundTag();
+@@ -788,7 +788,14 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+                     LOGGER.warn("Trying to save removed ender pearl, skipping");
+                 } else {
+                     ValueOutput pearlTag = pearlsOutput.addChild();
++                    // Foliage start - serial mode: the pearl may be in another region
++                    final Object region = io.github.clre20.foliage.compat.RegionContext.enterReflective(enderPearl, null);
++                    try {
+                     enderPearl.save(pearlTag);
++                    } finally {
++                        io.github.clre20.foliage.compat.RegionContext.exit(region);
++                    }
++                    // Foliage end - serial mode
+                     pearlTag.store("ender_pearl_dimension", Level.RESOURCE_KEY_CODEC, enderPearl.level().dimension());
+                 }
+             }
+@@ -1721,6 +1728,12 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+             return;
+         }
+         this.wonGame = false;
++        // Foliage start - serial mode: killed during the credits
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED && !this.isAlive()) {
++            this.respawn(null, org.bukkit.event.player.PlayerRespawnEvent.RespawnReason.DEATH);
++            return;
++        }
++        // Foliage end - serial mode
+ 
+         this.respawn((player) -> {
+             CriteriaTriggers.CHANGED_DIMENSION.trigger(player, Level.END, Level.OVERWORLD);
+@@ -1768,9 +1781,32 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+         ca.spottedleaf.concurrentutil.completable.CallbackCompletable<org.bukkit.Location> spawnPosComplete =
+             new ca.spottedleaf.concurrentutil.completable.CallbackCompletable<>();
+         boolean[] usedRespawnAnchor = new boolean[1];
++        // Foliage start - serial mode: PlayerRespawnEvent, PlayerPostRespawnEvent
++        final boolean[] foliage$bed = new boolean[1];
++        final boolean[] foliage$missing = new boolean[1];
++        final Runnable[] foliage$charge = new Runnable[1];
++        // Foliage end - serial mode
+ 
+         // set up post spawn location logic
+-        spawnPosComplete.addWaiter((spawnLoc, throwable) -> {
++        spawnPosComplete.addWaiter((foliage$defaultLoc, throwable) -> {
++            // Foliage start - serial mode
++            final org.bukkit.Location spawnLoc;
++            final boolean foliage$anchor = usedRespawnAnchor[0];
++            if (io.github.clre20.foliage.compat.SerialMode.ENABLED) {
++                final org.bukkit.event.player.PlayerRespawnEvent event = new org.bukkit.event.player.PlayerRespawnEvent(
++                    ServerPlayer.this.getBukkitEntity(), foliage$defaultLoc.clone(), foliage$bed[0], foliage$anchor, foliage$missing[0], reason
++                );
++                event.callEvent();
++                spawnLoc = event.getRespawnLocation();
++                if (!spawnLoc.equals(foliage$defaultLoc)) {
++                    usedRespawnAnchor[0] = false;
++                } else if (foliage$charge[0] != null) {
++                    foliage$charge[0].run();
++                }
++            } else {
++                spawnLoc = foliage$defaultLoc;
++            }
++            // Foliage end - serial mode
+             // update pos and velocity
+             ServerPlayer.this.setPosRaw(spawnLoc.getX(), spawnLoc.getY(), spawnLoc.getZ());
+             ServerPlayer.this.setYRot(spawnLoc.getYaw());
+@@ -1799,6 +1835,13 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+                     }
+                     ServerPlayer.this.connection.restartClientLoadTimerAfterRespawn();
+                     // now the respawn logic is complete
++                    // Foliage start - serial mode
++                    if (io.github.clre20.foliage.compat.SerialMode.ENABLED) {
++                        new com.destroystokyo.paper.event.player.PlayerPostRespawnEvent(
++                            ServerPlayer.this.getBukkitEntity(), spawnLoc.clone(), foliage$bed[0], foliage$anchor, foliage$missing[0], reason
++                        ).callEvent();
++                    }
++                    // Foliage end - serial mode
+ 
+                     // last, call the function callback
+                     if (respawnComplete != null) {
+@@ -1824,6 +1867,7 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+                     ).orElse(null);
+                     if (spawnPos == null) {
+                         // no spawn
++                        foliage$missing[0] = true; // Foliage - serial mode
+                         ServerPlayer.this.connection.send(
+                             new ClientboundGameEventPacket(ClientboundGameEventPacket.NO_RESPAWN_BLOCK_AVAILABLE, 0.0F)
+                         );
+@@ -1838,6 +1882,10 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+                     boolean isRespawnAnchor = respawnWorld.getBlockState(respawnConfig.respawnData.pos()).is(net.minecraft.world.level.block.Blocks.RESPAWN_ANCHOR);
+                     boolean isBed = respawnWorld.getBlockState(respawnConfig.respawnData.pos()).is(net.minecraft.tags.BlockTags.BEDS);
+                     usedRespawnAnchor[0] = !alive && isRespawnAnchor;
++                    // Foliage start - serial mode
++                    foliage$bed[0] = isBed;
++                    foliage$charge[0] = spawnPos.consumeAnchorCharge();
++                    // Foliage end - serial mode
+ 
+                     // finished now, pass the location on
+                     spawnPosComplete.complete(
+@@ -1999,6 +2047,18 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+             if (!this.canPortalAsync(null, false)) {
+                 return false;
+             }
++            // Foliage start - serial mode: the credits after the first way out of the End; the client answers with PERFORM_RESPAWN
++            // (see exitEndCredits). The player stays in the world meanwhile, not ticking and not taking damage
++            if (io.github.clre20.foliage.compat.SerialMode.ENABLED && !this.seenCredits) {
++                this.seenCredits = true;
++                if (!this.level().paperConfig().misc.disableEndCredits) {
++                    this.unRide();
++                    this.wonGame = true;
++                    this.connection.send(new ClientboundGameEventPacket(ClientboundGameEventPacket.WIN_GAME, 0.0F));
++                    return true;
++                }
++            }
++            // Foliage end - serial mode
+             this.wonGame = true;
+             // TODO is there a better solution to this that DOESN'T skip the credits?
+             this.seenCredits = true;
+@@ -2021,6 +2081,28 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+     }
+     // Folia end - region threading
+ 
++    // Foliage start - serial mode: during the end credits vanilla has taken the player out of the world
++    @Override
++    protected boolean canTeleportAsync() {
++        return super.canTeleportAsync() && !(this.wonGame && io.github.clre20.foliage.compat.SerialMode.ENABLED);
++    }
++    // Foliage end - serial mode
++
++    // Foliage start - serial mode: teleports through teleportAsync and portals
++    @Override
++    protected org.bukkit.@Nullable Location foliage$callTeleportEvent(final org.bukkit.Location from, final org.bukkit.Location to,
++                                                                     final org.bukkit.event.player.PlayerTeleportEvent.TeleportCause cause) {
++        final org.bukkit.event.player.PlayerTeleportEvent event;
++        if (this.foliage$gateway() instanceof net.minecraft.world.level.block.entity.TheEndGatewayBlockEntity gateway) {
++            event = new com.destroystokyo.paper.event.player.PlayerTeleportEndGatewayEvent(this.getBukkitEntity(), from, to, new org.bukkit.craftbukkit.block.CraftEndGateway(this.level().getWorld(), gateway, true));
++        } else {
++            event = new org.bukkit.event.player.PlayerTeleportEvent(this.getBukkitEntity(), from, to, cause);
++        }
++        event.callEvent();
++        return event.isCancelled() || event.getTo().getWorld() == null ? null : event.getTo();
++    }
++    // Foliage end - serial mode
++
+     @Override
+     public @Nullable ServerPlayer teleport(TeleportTransition transition) { // Paper - make non-final
+         // Folia start - region threading
+@@ -2032,7 +2114,7 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+         }
+         // Folia end - region threading
+         if (this.isSleeping()) return null; // CraftBukkit - SPIGOT-3154
+-        if (this.isRemoved()) {
++        if (this.isRemoved() || this.wonGame && io.github.clre20.foliage.compat.SerialMode.ENABLED) { // Foliage - serial mode: end credits
+             return null;
+         }
+ 
+@@ -2307,7 +2389,7 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+     @Override
+     public boolean isInvulnerableTo(final ServerLevel level, final DamageSource source) {
+         // Paper start - disable player cramming
+-        return (super.isInvulnerableTo(level, source) || this.isChangingDimension() && !source.is(DamageTypes.ENDER_PEARL) || !this.connection.hasClientLoaded())
++        return (super.isInvulnerableTo(level, source) || this.isChangingDimension() && !source.is(DamageTypes.ENDER_PEARL) || !this.connection.hasClientLoaded() || this.wonGame && io.github.clre20.foliage.compat.SerialMode.ENABLED) // Foliage - serial mode: end credits
+             || (!this.level().paperConfig().collisions.allowPlayerCrammingDamage && source.is(DamageTypes.CRAMMING));
+         // Paper end - disable player cramming
+     }
+@@ -3482,11 +3564,11 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+     }
+ 
+     public void registerEnderPearl(final ThrownEnderpearl enderPearl) {
+-        //this.enderPearls.add(enderPearl); // Folia - region threading - do not track ender pearls
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) this.enderPearls.add(enderPearl); // Foliage - serial mode // Folia - region threading - do not track ender pearls
+     }
+ 
+     public void deregisterEnderPearl(final ThrownEnderpearl enderPearl) {
+-        //this.enderPearls.remove(enderPearl); // Folia - region threading - do not track ender pearls
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) this.enderPearls.remove(enderPearl); // Foliage - serial mode // Folia - region threading - do not track ender pearls
+     }
+ 
+     public Set<ThrownEnderpearl> getEnderPearls() {
+@@ -3667,7 +3749,7 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+ 
+     @Override
+     public boolean isImmobile() {
+-        return super.isImmobile() || (this.connection != null && this.connection.isDisconnected()); // Paper - Fix duplication bugs
++        return super.isImmobile() || (this.connection != null && this.connection.isDisconnected()) || this.wonGame && io.github.clre20.foliage.compat.SerialMode.ENABLED; // Paper - Fix duplication bugs // Foliage - serial mode: end credits
+     }
+ 
+     public void reset() {
+diff --git a/net/minecraft/server/network/ServerGamePacketListenerImpl.java b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
+index 0e32b1df2635c2af277035cf67414785620e88f2..b0863a18aa15cfe88f12b304214870957baeaa3b 100644
+--- a/net/minecraft/server/network/ServerGamePacketListenerImpl.java
++++ b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
+@@ -376,6 +376,16 @@ public class ServerGamePacketListenerImpl
+         // Folia start - region threading
+         this.keepConnectionAlive();
+         if (this.player.wonGame) {
++            // Foliage start - serial mode: chat and commands still count during the credits, so the limits must recover too
++            if (io.github.clre20.foliage.compat.SerialMode.ENABLED) {
++                this.chatSpamThrottler.tick();
++                this.commandSpamThrottler.tick();
++                this.dropSpamThrottler.tick();
++                this.commandSuggestionsProvider.tick();
++                this.tabSpamThrottler.tick();
++                this.recipeSpamPackets.tick();
++            }
++            // Foliage end - serial mode
+             return;
+         }
+         // Folia end - region threading
+@@ -2741,7 +2751,7 @@ public class ServerGamePacketListenerImpl
+         if (rawMessage.isEmpty()) {
+             LOGGER.warn("{} tried to send an empty message", this.player.getScoreboardName());
+         } else if (this.getCraftPlayer().isConversing()) {
+-            if (true) throw new UnsupportedOperationException(); // Folia - region threading
++            if (!io.github.clre20.foliage.compat.SerialMode.ENABLED) throw new UnsupportedOperationException(); // Folia - region threading
+             final String conversationInput = rawMessage;
+             this.server.processQueue.add(() -> ServerGamePacketListenerImpl.this.getCraftPlayer().acceptConversationInput(conversationInput));
+         } else if (this.player.getChatVisibility() == ChatVisiblity.SYSTEM) { // Re-add "Command Only" flag check
+diff --git a/net/minecraft/server/network/ServerLoginPacketListenerImpl.java b/net/minecraft/server/network/ServerLoginPacketListenerImpl.java
+index eae5096f5ce28aa4bbe1cde689cb6de93fe53038..b1aa33949ae443e4f7090345af6a3504708ca19d 100644
+--- a/net/minecraft/server/network/ServerLoginPacketListenerImpl.java
++++ b/net/minecraft/server/network/ServerLoginPacketListenerImpl.java
+@@ -347,7 +347,7 @@ public class ServerLoginPacketListenerImpl implements ServerLoginPacketListener,
+         uniqueId = gameprofile.id();
+         // Paper end - Add more fields to AsyncPlayerPreLoginEvent
+ 
+-        if (false && PlayerPreLoginEvent.getHandlerList().getRegisteredListeners().length != 0) { // Folia - region threading
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED && PlayerPreLoginEvent.getHandlerList().getRegisteredListeners().length != 0) { // Folia - region threading
+             final PlayerPreLoginEvent event = new PlayerPreLoginEvent(playerName, address, uniqueId);
+             if (asyncEvent.getResult() != PlayerPreLoginEvent.Result.ALLOWED) {
+                 event.disallow(asyncEvent.getResult(), asyncEvent.kickMessage()); // Paper - Adventure
+diff --git a/net/minecraft/server/network/config/PrepareSpawnTask.java b/net/minecraft/server/network/config/PrepareSpawnTask.java
+index a9972c5e32abf69fd6542332fdaedceb5fe5f827..bee70c75cae35638bff6e177660c60d892ab42b6 100644
+--- a/net/minecraft/server/network/config/PrepareSpawnTask.java
++++ b/net/minecraft/server/network/config/PrepareSpawnTask.java
+@@ -226,7 +226,7 @@ public class PrepareSpawnTask implements ConfigurationTask {
+             Vec3 spawnPosition = this.spawnPosition.join();
+             if (this.chunkLoadFuture == null) {
+                 // Paper start - PlayerSpawnLocationEvent
+-                if (false && this.eventFuture == null && org.spigotmc.event.player.PlayerSpawnLocationEvent.getHandlerList().getRegisteredListeners().length != 0) { // Folia - region threading
++                if (io.github.clre20.foliage.compat.SerialMode.ENABLED && this.eventFuture == null && org.spigotmc.event.player.PlayerSpawnLocationEvent.getHandlerList().getRegisteredListeners().length != 0) { // Folia - region threading
+                     ServerPlayer player;
+                     if (PrepareSpawnTask.this.listener.connection.savedPlayerForLegacyEvents != null) {
+                         player = PrepareSpawnTask.this.listener.connection.savedPlayerForLegacyEvents;
+diff --git a/net/minecraft/server/players/PlayerList.java b/net/minecraft/server/players/PlayerList.java
+index 53d5ea396c7e4a56ea1a59be8696446d967b485c..c40ba413b1eb4b02e2e048d33cdf853735284bb0 100644
+--- a/net/minecraft/server/players/PlayerList.java
++++ b/net/minecraft/server/players/PlayerList.java
+@@ -380,7 +380,7 @@ public abstract class PlayerList {
+         // Paper start - Configurable player collision; Add to collideRule team if needed
+         final net.minecraft.world.scores.Scoreboard scoreboard = this.getServer().getLevel(Level.OVERWORLD).getScoreboard();
+         final PlayerTeam collideRuleTeam = scoreboard.getPlayerTeam(this.collideRuleTeamName);
+-        if (false && this.collideRuleTeamName != null && collideRuleTeam != null && player.getTeam() == null) { // Folia - region threading
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED && this.collideRuleTeamName != null && collideRuleTeam != null && player.getTeam() == null) { // Folia - region threading
+             scoreboard.addPlayerToTeam(player.getScoreboardName(), collideRuleTeam);
+         }
+         // Paper end - Configurable player collision
+@@ -521,7 +521,7 @@ public abstract class PlayerList {
+         // CraftBukkit end
+ 
+         // Paper start - Configurable player collision; Remove from collideRule team if needed
+-        if (false && this.collideRuleTeamName != null) { // Folia - region threading
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED && this.collideRuleTeamName != null) { // Folia - region threading
+             final net.minecraft.world.scores.Scoreboard scoreBoard = this.server.getLevel(Level.OVERWORLD).getScoreboard();
+             final PlayerTeam team = scoreBoard.getPlayersTeam(this.collideRuleTeamName);
+             if (player.getTeam() == team && team != null) {
+@@ -562,7 +562,14 @@ public abstract class PlayerList {
+         for (ThrownEnderpearl enderpearl : player.getEnderPearls()) {
+             // Paper start - Allow using old ender pearl behavior
+             if (!enderpearl.level().paperConfig().misc.legacyEnderPearlBehavior) {
++                // Foliage start - serial mode: the pearl may be in another region
++                final Object region = io.github.clre20.foliage.compat.RegionContext.enterReflective(enderpearl, null);
++                try {
+                 enderpearl.setRemoved(Entity.RemovalReason.UNLOADED_WITH_PLAYER, org.bukkit.event.entity.EntityRemoveEvent.Cause.PLAYER_QUIT); // CraftBukkit - add Bukkit remove cause
++                } finally {
++                    io.github.clre20.foliage.compat.RegionContext.exit(region);
++                }
++                // Foliage end - serial mode
+             }
+             // Paper end - Allow using old ender pearl behavior
+         }
+@@ -1044,6 +1051,21 @@ public abstract class PlayerList {
+         // Paper start - Incremental chunk and player saving
+             int numSaved = 0;
+             final long now = System.nanoTime(); // Folia - region threading
++            // Foliage start - serial mode: Folia skips the players of other regions; /save-all and Bukkit.savePlayers() mean everybody
++            if (interval == -1 && io.github.clre20.foliage.compat.SerialMode.ENABLED && io.papermc.paper.threadedregions.TickRegionScheduler.canSwapTickingRegion()
++                && !ca.spottedleaf.moonrise.common.util.TickThread.isShutdownThread()) {
++                io.github.clre20.foliage.compat.ParallelTicks.needWorld();
++                for (final ServerPlayer player : this.players) {
++                    final Object region = io.github.clre20.foliage.compat.RegionContext.enterReflective(player, null);
++                    try {
++                        this.save(player);
++                    } finally {
++                        io.github.clre20.foliage.compat.RegionContext.exit(region);
++                    }
++                }
++                return;
++            }
++            // Foliage end - serial mode
+             final long timeInterval = (long)interval * io.papermc.paper.threadedregions.TickRegionScheduler.TIME_BETWEEN_TICKS; // Folia - region threading
+             for (final ServerPlayer player : this.players) {
+             // Folia start - region threading
+@@ -1193,7 +1215,7 @@ public abstract class PlayerList {
+         // CraftBukkit end
+ 
+         // Paper start - Configurable player collision; Remove collideRule team if it exists
+-        if (false && this.collideRuleTeamName != null) { // Folia - region threading
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED && this.collideRuleTeamName != null) { // Folia - region threading
+             final net.minecraft.world.scores.Scoreboard scoreboard = this.getServer().getLevel(Level.OVERWORLD).getScoreboard();
+             final PlayerTeam team = scoreboard.getPlayersTeam(this.collideRuleTeamName);
+             if (team != null) scoreboard.removePlayerTeam(team);
+diff --git a/net/minecraft/server/waypoints/ServerWaypointManager.java b/net/minecraft/server/waypoints/ServerWaypointManager.java
+index b455050c16946f54fc1d9893173777e39baf4290..78d799c9372d882ef8331fe7542a413e929f6312 100644
+--- a/net/minecraft/server/waypoints/ServerWaypointManager.java
++++ b/net/minecraft/server/waypoints/ServerWaypointManager.java
+@@ -1,15 +1,9 @@
+ package net.minecraft.server.waypoints;
+ 
+ import com.google.common.collect.HashBasedTable;
+-import com.google.common.collect.ImmutableSet;
+-import com.google.common.collect.Sets;
+ import com.google.common.collect.Table;
+-import com.google.common.collect.Tables;
+-import com.google.common.collect.Sets.SetView;
+ import java.util.HashSet;
+-import java.util.Map;
+ import java.util.Set;
+-import java.util.Map.Entry;
+ import net.minecraft.server.level.ServerPlayer;
+ import net.minecraft.world.level.gamerules.GameRules;
+ import net.minecraft.world.waypoints.WaypointManager;
+@@ -20,69 +14,161 @@ public class ServerWaypointManager implements WaypointManager<WaypointTransmitte
+     private final Set<ServerPlayer> players = new HashSet<>();
+     private final Table<ServerPlayer, WaypointTransmitter, WaypointTransmitter.Connection> connections = HashBasedTable.create();
+     // Paper start - optimize ServerWaypointManager with locator bar disabled
+-    public boolean locatorBarEnabled; // Avoid a gamerule lookup for each player
++    public volatile boolean locatorBarEnabled; // Foliage - serial mode: volatile // Avoid a gamerule lookup for each player
+ 
+     public ServerWaypointManager(net.minecraft.server.level.ServerLevel serverLevel) {
+         this.locatorBarEnabled = serverLevel.getGameRules().get(GameRules.LOCATOR_BAR);
+     }
+     // Paper end - optimize ServerWaypointManager with locator bar disabled
+ 
+-    @Override
+-    public void trackWaypoint(final WaypointTransmitter waypoint) {
+-        // Folia - region threading
++    // Foliage start - serial mode: Folia turned the locator bar off because it links players of different regions.
++    // Entities report here from their region ticks; the global tick (no region is ticking then) does the work, for all
++    // worlds in the order it was reported: a player and a team mate changing worlds together are removed from the old
++    // world before they are linked in the new one.
++    private static final java.util.concurrent.ConcurrentLinkedQueue<Runnable> FOLIAGE_QUEUE = new java.util.concurrent.ConcurrentLinkedQueue<>();
++    private final Set<Object> foliage$moved = java.util.concurrent.ConcurrentHashMap.newKeySet();
++
++    private static void foliage$later(final Runnable change) {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) {
++            FOLIAGE_QUEUE.add(change);
++        }
+     }
+ 
+-    @Override
+-    public void updateWaypoint(final WaypointTransmitter waypoint) {
+-        if (!this.locatorBarEnabled) return; // Paper - optimize ServerWaypointManager with locator bar disabled
+-        if (this.waypoints.contains(waypoint)) {
+-            Map<ServerPlayer, WaypointTransmitter.Connection> playerConnection = Tables.transpose(this.connections).row(waypoint);
+-            SetView<ServerPlayer> potentialPlayers = Sets.difference(this.players, playerConnection.keySet());
++    private static void foliage$applyQueue() {
++        Runnable change;
++        while ((change = FOLIAGE_QUEUE.poll()) != null) {
++            change.run();
++        }
++    }
+ 
+-            for (Entry<ServerPlayer, WaypointTransmitter.Connection> waypointConnection : ImmutableSet.copyOf(playerConnection.entrySet())) {
+-                this.updateConnection(waypointConnection.getKey(), waypoint, waypointConnection.getValue());
+-            }
++    /** Global tick only. */
++    public static void foliage$tick(final Iterable<net.minecraft.server.level.ServerLevel> levels) {
++        foliage$applyQueue();
++        for (final net.minecraft.server.level.ServerLevel level : levels) {
++            level.getWaypointManager().foliage$updateMoved();
++        }
++    }
+ 
+-            for (ServerPlayer player : potentialPlayers) {
+-                this.createConnection(player, waypoint);
++    // every pair is looked at once, also when both the player and the waypoint moved
++    private void foliage$updateMoved() {
++        if (this.foliage$moved.isEmpty()) {
++            return;
++        }
++        final Set<Object> moved = new HashSet<>(this.foliage$moved);
++        this.foliage$moved.removeAll(moved);
++        if (!this.locatorBarEnabled || this.players.isEmpty()) {
++            return;
++        }
++        final java.util.List<WaypointTransmitter> movedWaypoints = new java.util.ArrayList<>();
++        for (final Object entity : moved) {
++            if (entity instanceof WaypointTransmitter waypoint && this.waypoints.contains(waypoint)) {
++                movedWaypoints.add(waypoint);
++            }
++        }
++        for (final ServerPlayer player : this.players) {
++            for (final WaypointTransmitter waypoint : moved.contains(player) ? this.waypoints : movedWaypoints) {
++                final WaypointTransmitter.Connection connection = this.connections.get(player, waypoint);
++                if (connection != null) {
++                    this.updateConnection(player, waypoint, connection);
++                } else {
++                    this.createConnection(player, waypoint);
++                }
+             }
+         }
+     }
+ 
++    @Override
++    public void trackWaypoint(final WaypointTransmitter waypoint) {
++        foliage$later(() -> this.foliage$trackWaypoint(waypoint));
++    }
++
++    private void foliage$trackWaypoint(final WaypointTransmitter waypoint) {
++        this.waypoints.add(waypoint);
++        this.foliage$remakeConnections(waypoint);
++    }
++
++    @Override
++    public void updateWaypoint(final WaypointTransmitter waypoint) {
++        if (!this.locatorBarEnabled || !io.github.clre20.foliage.compat.SerialMode.ENABLED) return; // Paper - optimize ServerWaypointManager with locator bar disabled
++        this.foliage$moved.add(waypoint);
++    }
++
+     @Override
+     public void untrackWaypoint(final WaypointTransmitter waypoint) {
+-        this.connections.column(waypoint).forEach((player, connection) -> connection.disconnect());
+-        Tables.transpose(this.connections).row(waypoint).clear();
+-        this.waypoints.remove(waypoint);
++        foliage$later(() -> this.foliage$untrackWaypoint(waypoint));
++    }
++
++    private void foliage$untrackWaypoint(final WaypointTransmitter waypoint) {
++        if (!this.waypoints.remove(waypoint)) {
++            return;
++        }
++        this.foliage$moved.remove(waypoint);
++        for (final ServerPlayer player : this.players) {
++            final WaypointTransmitter.Connection connection = this.connections.remove(player, waypoint);
++            if (connection != null) {
++                connection.disconnect();
++            }
++        }
+     }
+ 
+     public void addPlayer(final ServerPlayer player) {
+-        // Folia - region threading
++        foliage$later(() -> {
++            this.players.add(player);
++
++            for (WaypointTransmitter waypoint : this.waypoints) {
++                this.createConnection(player, waypoint);
++            }
++
++            if (player.isTransmittingWaypoint()) {
++                this.foliage$trackWaypoint(player);
++            }
++        });
+     }
+ 
+     public void updatePlayer(final ServerPlayer player) {
+-        // Folia - region threading
++        if (!this.locatorBarEnabled || !io.github.clre20.foliage.compat.SerialMode.ENABLED) return; // Paper - optimize ServerWaypointManager with locator bar disabled
++        this.foliage$moved.add(player);
+     }
+ 
+     public void removePlayer(final ServerPlayer player) {
+-        // Folia - region threading
++        foliage$later(() -> {
++            this.connections.row(player).values().removeIf(connection -> {
++                connection.disconnect();
++                return true;
++            });
++            this.foliage$untrackWaypoint(player);
++            this.foliage$moved.remove(player);
++            this.players.remove(player);
++        });
+     }
+ 
+     public void breakAllConnections() {
+-        this.connections.values().forEach(WaypointTransmitter.Connection::disconnect);
+-        this.connections.clear();
++        foliage$later(() -> {
++            this.connections.values().forEach(WaypointTransmitter.Connection::disconnect);
++            this.connections.clear();
++        });
+     }
+ 
+     public void remakeConnections(final WaypointTransmitter waypoint) {
++        foliage$later(() -> this.foliage$remakeConnections(waypoint));
++    }
++
++    private void foliage$remakeConnections(final WaypointTransmitter waypoint) {
+         if (!this.locatorBarEnabled) return; // Paper - optimize ServerWaypointManager with locator bar disabled
+         for (ServerPlayer player : this.players) {
+             this.createConnection(player, waypoint);
+         }
+     }
+ 
++    // /waypoint list
+     public Set<WaypointTransmitter> transmitters() {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) {
++            io.github.clre20.foliage.compat.ParallelTicks.needWorld();
++            foliage$applyQueue();
++        }
+         return this.waypoints;
+     }
++    // Foliage end - serial mode
+ 
+     // Paper start - optimize ServerWaypointManager with locator bar disabled
+     // Avoid a gamerule lookup for each player
+diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
+index 70f2a3578dc1c36c55d19f81d804e21e79c0e634..86be16c28cf16c30d041d16cabaef6bdfaa0ed37 100644
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -4430,6 +4430,130 @@ public abstract class Entity
+         destination.addDuringTeleport(this);
+     }
+ 
++    // Foliage start - serial mode: /tp, the entity is in place when the command returns
++    public static final long FOLIAGE_TELEPORT_FLAG_NOW = 1L << 40;
++    /** The caller has fired the teleport event, or this is no teleport for plugins. */
++    public static final long FOLIAGE_TELEPORT_FLAG_NO_EVENT = 1L << 41;
++
++    /** Answer of the plugins to PlayerPortalEvent/EntityPortalEvent, for {@link #findOrCreatePortalAsync}. */
++    private org.bukkit.craftbukkit.event.@Nullable PortalEventResult foliage$portalTarget;
++
++    /** Fires the teleport event Paper fires in {@link #teleport}; null when it was cancelled. */
++    protected org.bukkit.@Nullable Location foliage$callTeleportEvent(final org.bukkit.Location from, final org.bukkit.Location to,
++                                                                     final org.bukkit.event.player.PlayerTeleportEvent.TeleportCause cause) {
++        final org.bukkit.event.entity.EntityTeleportEvent event;
++        if (this.foliage$gateway() instanceof net.minecraft.world.level.block.entity.TheEndGatewayBlockEntity gateway) {
++            event = new com.destroystokyo.paper.event.entity.EntityTeleportEndGatewayEvent(this.getBukkitEntity(), from, to, new org.bukkit.craftbukkit.block.CraftEndGateway(to.getWorld(), gateway, true));
++        } else {
++            event = new org.bukkit.event.entity.EntityTeleportEvent(this.getBukkitEntity(), from, to);
++        }
++        event.callEvent();
++        return event.isCancelled() || event.getTo() == null || event.getTo().getWorld() == null ? null : event.getTo();
++    }
++
++    protected net.minecraft.world.level.block.entity.@Nullable BlockEntity foliage$gateway() {
++        return this.portalProcess != null && this.portalProcess.isSamePortal((net.minecraft.world.level.block.EndGatewayBlock) Blocks.END_GATEWAY)
++            && ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.level, this.portalProcess.getEntryPosition())
++            ? this.level.getBlockEntity(this.portalProcess.getEntryPosition()) : null;
++    }
++
++    /** PlayerPortalEvent/EntityPortalEvent before the entity leaves its world; returns the world to go to, or null. */
++    private @Nullable ServerLevel foliage$callPortalEvent(final ServerLevel destination, final PortalType type) {
++        this.foliage$portalTarget = null;
++        final Vec3 to;
++        final float yaw;
++        int searchRadius = 0;
++        int createRadius = 0;
++        if (type == PortalType.NETHER) {
++            final double scale = net.minecraft.world.level.dimension.DimensionType.getTeleportationScale(((ServerLevel) this.level).dimensionType(), destination.dimensionType());
++            to = Vec3.atLowerCornerOf(destination.getWorldBorder().clampToBounds(this.getX() * scale, this.getY(), this.getZ() * scale));
++            yaw = 0.0F;
++            searchRadius = destination.paperConfig().environment.portalSearchRadius;
++            if (this.level.paperConfig().environment.portalSearchVanillaDimensionScaling && destination.getTypeKey() == net.minecraft.world.level.dimension.LevelStem.NETHER) {
++                searchRadius = (int) (searchRadius / destination.dimensionType().coordinateScale());
++            }
++            createRadius = destination.paperConfig().environment.portalCreateRadius;
++        } else if (destination.getTypeKey() == net.minecraft.world.level.dimension.LevelStem.END) {
++            to = Vec3.atBottomCenterOf(ServerLevel.END_SPAWN_POINT.below());
++            yaw = Direction.WEST.toYRot();
++        } else {
++            to = Vec3.atBottomCenterOf(destination.getRespawnData().pos());
++            yaw = this.getYRot();
++        }
++        final org.bukkit.Location location = org.bukkit.craftbukkit.util.CraftLocation.toBukkit(to, destination, yaw, type == PortalType.NETHER ? 0.0F : this.getXRot());
++        final org.bukkit.craftbukkit.event.PortalEventResult result = org.bukkit.craftbukkit.event.CraftEventFactory.handlePortalEvents(
++            this, location.clone(), type == PortalType.NETHER ? org.bukkit.PortalType.NETHER : org.bukkit.PortalType.ENDER, searchRadius, createRadius
++        );
++        if (result == null || this.isRemoved() || !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this)) {
++            return null;
++        }
++        if (type == PortalType.NETHER || !result.to().equals(location)) {
++            this.foliage$portalTarget = result;
++        }
++        return ((org.bukkit.craftbukkit.CraftWorld) result.to().getWorld()).getHandle();
++    }
++
++    /** Teleport event of a portal, once the exit is known (the entity is in no world then). Null: goes back. */
++    private @Nullable TeleportTransition foliage$callPortalTeleportEvent(final TeleportTransition info, final org.bukkit.Location from) {
++        final PositionMoveRotation move = PositionMoveRotation.calculateAbsolute(PositionMoveRotation.of(this), PositionMoveRotation.of(info), info.relatives());
++        final org.bukkit.Location to = org.bukkit.craftbukkit.util.CraftLocation.toBukkit(move.position(), info.newLevel(), move.yRot(), move.xRot());
++        org.bukkit.Location target = this.foliage$callTeleportEvent(from, to.clone(), info.cause());
++        if (target == null) {
++            return null;
++        }
++        TeleportTransition transition = info;
++        Vec3 velocity = move.deltaMovement();
++        if (!target.equals(to)) {
++            velocity = Vec3.ZERO;
++            transition = info.withChangedLocation(target).withVelocity(velocity).withRelatives(Set.of());
++        }
++        if (!(this instanceof ServerPlayer)) {
++            final org.bukkit.util.Vector before = this.getBukkitEntity().getVelocity();
++            final org.bukkit.util.Vector after = org.bukkit.craftbukkit.util.CraftVector.toBukkit(velocity);
++            final org.bukkit.event.entity.EntityPortalExitEvent event = new org.bukkit.event.entity.EntityPortalExitEvent(this.getBukkitEntity(), from.clone(), target.clone(), before, after);
++            event.callEvent();
++            if (event.isCancelled() || !target.equals(event.getTo()) || !after.equals(event.getAfter())) {
++                if (event.isCancelled() || event.getTo() == null) {
++                    final org.bukkit.World world = target.getWorld();
++                    target = event.getFrom().clone();
++                    target.setWorld(world); // like Paper: cancelling keeps the world change
++                    velocity = org.bukkit.craftbukkit.util.CraftVector.toVec3(event.getBefore());
++                } else {
++                    target = event.getTo().clone();
++                    velocity = org.bukkit.craftbukkit.util.CraftVector.toVec3(event.getAfter());
++                }
++                transition = transition.withChangedLocation(target).withRelatives(Set.of()).withVelocity(velocity);
++            }
++        }
++        return transition;
++    }
++
++    /** Entities that already left their world go to another world than planned. */
++    private static void foliage$changeLevel(final List<EntityTreeNode> tree, final ServerLevel level, final Vec3 pos, final Float yaw, final Float pitch, final Vec3 velocity) {
++        for (final EntityTreeNode node : tree) {
++            if (node.root instanceof ServerPlayer player) {
++                player.setServerLevel(level);
++                node.root.transform(pos, yaw, pitch, velocity);
++            } else {
++                node.root = node.root.transformForAsyncTeleport(level, pos, yaw, pitch, velocity);
++            }
++        }
++    }
++
++    private static boolean foliage$placeNow(final ServerLevel destination, final ChunkPos chunk, final Runnable place) {
++        final Object token = io.github.clre20.foliage.compat.RegionContext.enterLevelChunk(destination, chunk.x(), chunk.z());
++        try {
++            if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(destination, chunk.x(), chunk.z())) {
++                return false;
++            }
++            place.run();
++            return true;
++        } finally {
++            io.github.clre20.foliage.compat.RegionContext.exit(token);
++        }
++    }
++    // Foliage end - serial mode
++
+     protected final void placeInAsync(ServerLevel originWorld, ServerLevel destination, long teleportFlags,
+                                       EntityTreeNode passengerTree, java.util.function.Consumer<Entity> teleportComplete) {
+         Vec3 pos = this.position();
+@@ -4449,10 +4573,7 @@ public abstract class Entity
+         final ServerLevel.PendingTeleport pendingTeleport = new ServerLevel.PendingTeleport(passengerTree, pos);
+         destination.pushPendingTeleport(pendingTeleport);
+ 
+-        Runnable scheduleEntityJoin = () -> {
+-            io.papermc.paper.threadedregions.RegionizedServer.getInstance().taskQueue.queueTickTaskQueue(
+-                destination,
+-                ca.spottedleaf.moonrise.common.util.CoordinateUtils.getChunkX(pos), ca.spottedleaf.moonrise.common.util.CoordinateUtils.getChunkZ(pos),
++        final Runnable foliage$place = // Foliage - serial mode: split out of scheduleEntityJoin
+                 () -> {
+                     if (!destination.removePendingTeleport(pendingTeleport)) {
+                         // shutdown logic placed the entity already, and we are shutting down - do nothing to ensure
+@@ -4487,11 +4608,30 @@ public abstract class Entity
+                     for (EntityTreeNode node : fullTree) {
+                         node.root.postChangeDimension();
+                     }
++                    // Foliage start - serial mode
++                    if (io.github.clre20.foliage.compat.SerialMode.ENABLED && originWorld != destination) {
++                        for (EntityTreeNode node : fullTree) {
++                            if (node.root instanceof ServerPlayer player) {
++                                new org.bukkit.event.player.PlayerChangedWorldEvent(player.getBukkitEntity(), originWorld.getWorld()).callEvent();
++                            }
++                        }
++                    }
++                    // Foliage end - serial mode
+ 
+                     if (teleportComplete != null) {
+                         teleportComplete.accept(Entity.this);
+                     }
+-                }
++                };
++        // Foliage start - serial mode
++        if ((teleportFlags & FOLIAGE_TELEPORT_FLAG_NOW) != 0L && foliage$placeNow(destination, posChunk, foliage$place)) {
++            return;
++        }
++        // Foliage end - serial mode
++        Runnable scheduleEntityJoin = () -> {
++            io.papermc.paper.threadedregions.RegionizedServer.getInstance().taskQueue.queueTickTaskQueue(
++                destination,
++                ca.spottedleaf.moonrise.common.util.CoordinateUtils.getChunkX(pos), ca.spottedleaf.moonrise.common.util.CoordinateUtils.getChunkZ(pos),
++                foliage$place
+             );
+         };
+ 
+@@ -4625,17 +4765,48 @@ public abstract class Entity
+             this.unRide();
+         }
+ 
++        final boolean foliage$passenger = this.isPassenger() && !io.github.clre20.foliage.compat.SerialMode.ENABLED; // Foliage - serial mode: dismounts below
+         if ((teleportFlags & TELEPORT_FLAG_TELEPORT_PASSENGERS) != 0L) {
+-            if (this.isPassenger()) {
++            if (foliage$passenger) { // Foliage - serial mode
+                 return false;
+             }
+         } else {
+-            if (this.isVehicle() || this.isPassenger()) {
++            if (this.isVehicle() || foliage$passenger) { // Foliage - serial mode
+                 return false;
+             }
+         }
+ 
+         // TODO any events that can modify go HERE
++        // Foliage start - serial mode: PlayerTeleportEvent/EntityTeleportEvent, like Paper's teleport
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED && (teleportFlags & FOLIAGE_TELEPORT_FLAG_NO_EVENT) == 0L) {
++            final org.bukkit.Location to = org.bukkit.craftbukkit.util.CraftLocation.toBukkit(pos, destination, yaw == null ? this.getYRot() : yaw, pitch == null ? this.getXRot() : pitch);
++            final org.bukkit.Location target = this.foliage$callTeleportEvent(this.getBukkitEntity().getLocation(), to.clone(), cause);
++            if (target == null || this.isRemoved() || !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this)) {
++                return false; // cancelled, or a listener teleported it elsewhere
++            }
++            if (!target.equals(to)) {
++                destination = ((org.bukkit.craftbukkit.CraftWorld) target.getWorld()).getHandle();
++                pos = org.bukkit.craftbukkit.util.CraftLocation.toVec3(target);
++                yaw = target.getYaw();
++                pitch = target.getPitch();
++                velocity = Vec3.ZERO;
++                if (!ServerLevel.isInSpawnableBounds(BlockPos.containing(pos))) {
++                    return false;
++                }
++            }
++        }
++        // like Paper: a teleported passenger leaves its vehicle
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED && this.isPassenger()) {
++            if (this instanceof ServerPlayer) {
++                this.removeVehicle();
++            } else {
++                this.stopRiding();
++            }
++            if (this.isPassenger() || !this.canTeleportAsync()) {
++                return false; // a plugin keeps it on the vehicle
++            }
++        }
++        // Foliage end - serial mode
+ 
+         // check for same region
+         if (destination == this.level()
+@@ -4721,6 +4892,16 @@ public abstract class Entity
+         ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this, "Cannot portal entity async");
+ 
+         ServerLevel destination = this.level().getServer().getLevel(this.level().getTypeKey() == net.minecraft.world.level.dimension.LevelStem.NETHER ? Level.OVERWORLD : Level.NETHER);
++        // Foliage start - serial mode
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED && io.papermc.paper.event.entity.EntityPortalReadyEvent.getHandlerList().getRegisteredListeners().length != 0) {
++            final io.papermc.paper.event.entity.EntityPortalReadyEvent readyEvent = new io.papermc.paper.event.entity.EntityPortalReadyEvent(this.getBukkitEntity(), destination == null ? null : destination.getWorld(), org.bukkit.PortalType.NETHER);
++            if (!readyEvent.callEvent()) {
++                this.portalProcess = null;
++                return false;
++            }
++            destination = readyEvent.getTargetWorld() == null ? null : ((org.bukkit.craftbukkit.CraftWorld) readyEvent.getTargetWorld()).getHandle();
++        }
++        // Foliage end - serial mode
+         if (destination == null) {
+             // wat
+             return false;
+@@ -4740,6 +4921,26 @@ public abstract class Entity
+     // we need to first search, then report back, ...
+     protected void findOrCreatePortalAsync(ServerLevel origin, BlockPos originPortal, ServerLevel destination, PortalType type,
+                                            ca.spottedleaf.concurrentutil.completable.CallbackCompletable<TeleportTransition> portalInfoCompletable) {
++        // Foliage start - serial mode: what plugins answered to the portal event
++        final org.bukkit.craftbukkit.event.PortalEventResult foliage$target = this.foliage$portalTarget;
++        this.foliage$portalTarget = null;
++        if (foliage$target != null && type == PortalType.END) {
++            final org.bukkit.Location to = foliage$target.to();
++            destination.moonrise$loadChunksAsync(
++                org.bukkit.craftbukkit.util.CraftLocation.toBlockPos(to), 16, ca.spottedleaf.concurrentutil.util.Priority.HIGH,
++                (chunks) -> portalInfoCompletable.complete(
++                    new TeleportTransition(
++                        destination, org.bukkit.craftbukkit.util.CraftLocation.toVec3(to), Vec3.ZERO, to.getYaw(), to.getPitch(),
++                        false, false, Relative.DELTA,
++                        TeleportTransition.PLAY_PORTAL_SOUND.then(TeleportTransition.PLACE_PORTAL_TICKET),
++                        org.bukkit.event.player.PlayerTeleportEvent.TeleportCause.END_PORTAL,
++                        TeleportTransition.PassengerTeleportationMode.POSITION_RIDER
++                    )
++                )
++            );
++            return;
++        }
++        // Foliage end - serial mode
+         switch (type) {
+             // end portal logic is quite simple, the spawn in the end is fixed and when returning to the overworld
+             // we just select the spawn position
+@@ -4814,14 +5015,14 @@ public abstract class Entity
+ 
+                 boolean destinationIsNether = destination.getTypeKey() == net.minecraft.world.level.dimension.LevelStem.NETHER;
+ 
+-                int portalSearchRadius = origin.paperConfig().environment.portalSearchVanillaDimensionScaling && destinationIsNether ?
++                int portalSearchRadius = foliage$target != null ? foliage$target.searchRadius() : origin.paperConfig().environment.portalSearchVanillaDimensionScaling && destinationIsNether ?
+                     (int)(destination.paperConfig().environment.portalSearchRadius / destination.dimensionType().coordinateScale()) :
+                     destination.paperConfig().environment.portalSearchRadius;
+-                int portalCreateRadius = destination.paperConfig().environment.portalCreateRadius;
++                int portalCreateRadius = foliage$target != null ? foliage$target.createRadius() : destination.paperConfig().environment.portalCreateRadius;
+ 
+                 WorldBorder destinationBorder = destination.getWorldBorder();
+                 double dimensionScale = net.minecraft.world.level.dimension.DimensionType.getTeleportationScale(origin.dimensionType(), destination.dimensionType());
+-                BlockPos targetPos = destination.getWorldBorder().clampToBounds(this.getX() * dimensionScale, this.getY(), this.getZ() * dimensionScale);
++                BlockPos targetPos = foliage$target != null ? destination.getWorldBorder().clampToBounds(foliage$target.to().getX(), foliage$target.to().getY(), foliage$target.to().getZ()) : destination.getWorldBorder().clampToBounds(this.getX() * dimensionScale, this.getY(), this.getZ() * dimensionScale);
+ 
+                 ca.spottedleaf.concurrentutil.completable.CallbackCompletable<BlockUtil.FoundRectangle> portalFound
+                     = new ca.spottedleaf.concurrentutil.completable.CallbackCompletable<>();
+@@ -4831,6 +5032,12 @@ public abstract class Entity
+                     (BlockUtil.FoundRectangle portal, Throwable thr) -> {
+                         // no portal could be created
+                         if (portal == null) {
++                            // Foliage start - serial mode: no portal, no teleport (like Paper)
++                            if (foliage$target != null) {
++                                portalInfoCompletable.complete(null);
++                                return;
++                            }
++                            // Foliage end - serial mode
+                             portalInfoCompletable.complete(
+                                 new TeleportTransition(destination, Vec3.atCenterOf(targetPos), Vec3.ZERO,
+                                     90.0f, 0.0f,
+@@ -4865,6 +5072,12 @@ public abstract class Entity
+                             portalFound.complete(portal);
+                             return;
+                         }
++                        // Foliage start - serial mode
++                        if (foliage$target != null && (!foliage$target.canCreatePortal() || this.isSpectator())) {
++                            portalFound.complete(null);
++                            return;
++                        }
++                        // Foliage end - serial mode
+ 
+                         // add tickets so that we can re-search for a portal once the chunks are loaded
+                         Long ticketId = Long.valueOf(CREATE_PORTAL_DOUBLE_CHECK.getAndIncrement());
+@@ -4960,6 +5173,21 @@ public abstract class Entity
+             || !this.canPortalAsync(destination, takePassengers)) {
+             return false;
+         }
++        // Foliage start - serial mode: portal events
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) {
++            destination = this.foliage$callPortalEvent(destination, type);
++            if (destination == null || !this.canPortalAsync(destination, takePassengers)) {
++                this.foliage$portalTarget = null;
++                this.setPortalCooldown();
++                return false;
++            }
++        }
++        final org.bukkit.craftbukkit.event.PortalEventResult foliage$target = this.foliage$portalTarget;
++        this.foliage$portalTarget = null;
++        final org.bukkit.Location foliage$from = this.getBukkitEntity().getLocation();
++        final Vec3 foliage$velocity = this.getDeltaMovement();
++        final ServerLevel destinationFinal = destination;
++        // Foliage end - serial mode
+ 
+         Vec3 initialPosition = this.position();
+         ChunkPos initialPositionChunk = new ChunkPos(
+@@ -5010,6 +5238,23 @@ public abstract class Entity
+                 ca.spottedleaf.moonrise.patches.chunk_system.scheduling.ChunkHolderManager.MAX_TICKET_LEVEL,
+                 teleportHoldId
+             );
++            // Foliage start - serial mode
++            ServerLevel placeWorld = destinationFinal;
++            if (io.github.clre20.foliage.compat.SerialMode.ENABLED) {
++                info = info == null ? null : passengerTree.root.foliage$callPortalTeleportEvent(info, foliage$from.clone());
++                if (info == null) {
++                    // cancelled or no portal at the other side: back to where it was
++                    foliage$changeLevel(fullPassengerTree, originWorld, initialPosition, foliage$from.getYaw(), foliage$from.getPitch(), foliage$velocity);
++                    passengerTree.root.placeInAsync(originWorld, originWorld, Entity.TELEPORT_FLAG_LOAD_CHUNK, passengerTree, teleportComplete);
++                    return;
++                }
++                if (info.newLevel() != destinationFinal) {
++                    placeWorld = info.newLevel();
++                    foliage$changeLevel(fullPassengerTree, placeWorld, info.position(), info.yRot(), info.xRot(), info.deltaMovement());
++                }
++            }
++            final TeleportTransition.PostTeleportTransition foliage$post = info.postTeleportTransition();
++            // Foliage end - serial mode
+             // adjust passenger tree to final pos/rot/speed
+             for (EntityTreeNode node : fullPassengerTree) {
+                 node.root.transform(info);
+@@ -5017,11 +5262,11 @@ public abstract class Entity
+ 
+             // place
+             passengerTree.root.placeInAsync(
+-                originWorld, destination, Entity.TELEPORT_FLAG_LOAD_CHUNK | (takePassengers ? Entity.TELEPORT_FLAG_TELEPORT_PASSENGERS : 0L),
++                originWorld, placeWorld, Entity.TELEPORT_FLAG_LOAD_CHUNK | (takePassengers ? Entity.TELEPORT_FLAG_TELEPORT_PASSENGERS : 0L),
+                 passengerTree,
+                 (Entity teleported) -> {
+-                    if (info.postTeleportTransition() != null) {
+-                        info.postTeleportTransition().onTransition(teleported);
++                    if (foliage$post != null) { // Foliage - serial mode
++                        foliage$post.onTransition(teleported); // Foliage - serial mode
+                     }
+ 
+                     if (teleportComplete != null) {
+@@ -5032,6 +5277,7 @@ public abstract class Entity
+         });
+ 
+ 
++        passengerTree.root.foliage$portalTarget = foliage$target; // Foliage - serial mode
+         passengerTree.root.findOrCreatePortalAsync(originWorld, portalPos, destination, type, portalInfoCompletable);
+ 
+         return true;
+@@ -5106,7 +5352,7 @@ public abstract class Entity
+ 
+         this.teleportAsync(
+             (ServerLevel)this.level(), this.position, null, null, null,
+-            org.bukkit.event.player.PlayerTeleportEvent.TeleportCause.UNKNOWN, Entity.TELEPORT_FLAG_LOAD_CHUNK | Entity.TELEPORT_FLAG_TELEPORT_PASSENGERS,
++            org.bukkit.event.player.PlayerTeleportEvent.TeleportCause.UNKNOWN, Entity.TELEPORT_FLAG_LOAD_CHUNK | Entity.TELEPORT_FLAG_TELEPORT_PASSENGERS | FOLIAGE_TELEPORT_FLAG_NO_EVENT, // Foliage - serial mode
+             null
+         );
+     }
+diff --git a/net/minecraft/world/entity/TamableAnimal.java b/net/minecraft/world/entity/TamableAnimal.java
+index b4fb28dea2f2fc2bbb33e94495eb9b96c5eda4f5..4db9211f1fc5d8618bc047c4b3779ecb9c1c9398 100644
+--- a/net/minecraft/world/entity/TamableAnimal.java
++++ b/net/minecraft/world/entity/TamableAnimal.java
+@@ -301,7 +301,7 @@ public abstract class TamableAnimal extends Animal implements OwnableEntity {
+                         (net.minecraft.server.level.ServerLevel)nmsEntity.level(),
+                         new net.minecraft.world.phys.Vec3(finalTo.getX(), finalTo.getY(), finalTo.getZ()),
+                         Float.valueOf(finalTo.getYaw()), Float.valueOf(finalTo.getPitch()),
+-                        net.minecraft.world.phys.Vec3.ZERO, org.bukkit.event.player.PlayerTeleportEvent.TeleportCause.UNKNOWN, Entity.TELEPORT_FLAG_LOAD_CHUNK,
++                        net.minecraft.world.phys.Vec3.ZERO, org.bukkit.event.player.PlayerTeleportEvent.TeleportCause.UNKNOWN, Entity.TELEPORT_FLAG_LOAD_CHUNK | Entity.FOLIAGE_TELEPORT_FLAG_NO_EVENT, // Foliage - serial mode: fired above
+                         null
+                 );
+             }
+diff --git a/net/minecraft/world/entity/projectile/throwableitemprojectile/ThrownEnderpearl.java b/net/minecraft/world/entity/projectile/throwableitemprojectile/ThrownEnderpearl.java
+index 0d6739bfc20a93367944eeca3a23b381da27aebe..29add42f9f85c936fc29932443405156a9932109 100644
+--- a/net/minecraft/world/entity/projectile/throwableitemprojectile/ThrownEnderpearl.java
++++ b/net/minecraft/world/entity/projectile/throwableitemprojectile/ThrownEnderpearl.java
+@@ -54,10 +54,18 @@ public class ThrownEnderpearl extends ThrowableItemProjectile {
+     }
+ 
+     private void deregisterFromCurrentOwner() {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED && this.foliage$thrower() instanceof ServerPlayer player) player.deregisterEnderPearl(this); // Foliage - serial mode
+         // Folia - region threading - we remove the registration logic, we do not need to fetch the owner
+     }
+ 
++    // Foliage start - serial mode: the thrower may be in another region or teleporting
++    private @Nullable Entity foliage$thrower() {
++        return this.owner != null && this.level() instanceof ServerLevel level ? findOwnerIncludingDeadPlayer(level, this.owner.getUUID()) : null;
++    }
++    // Foliage end - serial mode
++
+     private void registerToCurrentOwner() {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED && this.foliage$thrower() instanceof ServerPlayer player) player.registerEnderPearl(this); // Foliage - serial mode
+         // Folia - region threading - we remove the registration logic, we do not need to fetch the owner
+     }
+ 
+diff --git a/net/minecraft/world/level/BaseCommandBlock.java b/net/minecraft/world/level/BaseCommandBlock.java
+index 664422d93449a11b545832558326dfbe8f2cefd7..4382a99657e6709f51138dfb7c755a1b6f248797 100644
+--- a/net/minecraft/world/level/BaseCommandBlock.java
++++ b/net/minecraft/world/level/BaseCommandBlock.java
+@@ -91,7 +91,7 @@ public abstract class BaseCommandBlock {
+     }
+ 
+     public boolean performCommand(final ServerLevel level) {
+-        if (true) return false; // Folia - region threading
++        if (!io.github.clre20.foliage.compat.SerialMode.ENABLED) return false; // Foliage - serial mode: like Paper // Folia - region threading
+         if (level.getGameTime() == this.lastExecution) {
+             return false;
+         }
+diff --git a/net/minecraft/world/level/block/entity/TheEndGatewayBlockEntity.java b/net/minecraft/world/level/block/entity/TheEndGatewayBlockEntity.java
+index 53b47d04f3643775ee6b12f40a1c48eeb5f2e794..f1f98a4a0f60b8a5300dd8974c58b0aa7d74ce01 100644
+--- a/net/minecraft/world/level/block/entity/TheEndGatewayBlockEntity.java
++++ b/net/minecraft/world/level/block/entity/TheEndGatewayBlockEntity.java
+@@ -214,6 +214,11 @@ public class TheEndGatewayBlockEntity extends TheEndPortalBlockEntity {
+             return toTeleport.teleportAsync(
+                 teleport, net.minecraft.world.entity.Entity.TELEPORT_FLAG_LOAD_CHUNK | net.minecraft.world.entity.Entity.TELEPORT_FLAG_TELEPORT_PASSENGERS,
+                 (net.minecraft.world.entity.Entity teleportedEntity) -> {
++                    // Foliage start - serial mode: a plugin chose another target
++                    if (io.github.clre20.foliage.compat.SerialMode.ENABLED && (teleportedEntity.level() != portalWorld || teleportedEntity.distanceToSqr(Vec3.atCenterOf(teleportPos)) > 16.0)) {
++                        return;
++                    }
++                    // Foliage end - serial mode
+                     // adjust to the final exit position
+                     Vec3 adjusted = Vec3.atCenterOf(TheEndGatewayBlockEntity.findExitPosition(portalWorld, teleportPos));
+                     // teleportTo will adjust rider positions
+diff --git a/net/minecraft/world/level/levelgen/feature/EndPlatformFeature.java b/net/minecraft/world/level/levelgen/feature/EndPlatformFeature.java
+index 7b1fb75a3a8e038fcc005f7c72b3e7af0c99cda1..989a50d8b3cb421955959969fc6d46e88f8daa77 100644
+--- a/net/minecraft/world/level/levelgen/feature/EndPlatformFeature.java
++++ b/net/minecraft/world/level/levelgen/feature/EndPlatformFeature.java
+@@ -51,9 +51,9 @@ public record EndPlatformFeature() implements Feature {
+ 
+         // CraftBukkit start
+         // SPIGOT-7746: Entity will only be null during world generation, which is async, so just generate without event
+-        if (false) { // Folia - region threading
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED && dropResources) { // Foliage - serial mode: the traveller is between two worlds here, so the event has no entity // Folia - region threading
+             org.bukkit.World bworld = newLevel.getLevel().getWorld();
+-            org.bukkit.event.world.PortalCreateEvent portalEvent = new org.bukkit.event.world.PortalCreateEvent((java.util.List<org.bukkit.block.BlockState>) (java.util.List) blockList.getSnapshotBlocks(), bworld, entity.getBukkitEntity(), org.bukkit.event.world.PortalCreateEvent.CreateReason.END_PLATFORM);
++            org.bukkit.event.world.PortalCreateEvent portalEvent = new org.bukkit.event.world.PortalCreateEvent((java.util.List<org.bukkit.block.BlockState>) (java.util.List) blockList.getSnapshotBlocks(), bworld, entity == null ? null : entity.getBukkitEntity(), org.bukkit.event.world.PortalCreateEvent.CreateReason.END_PLATFORM);
+             newLevel.getLevel().getCraftServer().getPluginManager().callEvent(portalEvent);
+             if (portalEvent.isCancelled()) return;
+         }

@@ -1,0 +1,7 @@
+name: VanTest
+version: '1'
+main: t.VanTest
+api-version: '26.3'
+commands:
+  vantest:
+    description: t

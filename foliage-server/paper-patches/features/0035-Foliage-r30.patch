@@ -1,0 +1,241 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clre20 <167730039+clre20@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 02:43:52 +0800
+Subject: [PATCH] Foliage r30
+
+
+diff --git a/src/main/java/io/github/clre20/foliage/compat/ParallelTicks.java b/src/main/java/io/github/clre20/foliage/compat/ParallelTicks.java
+index 4edfd1f3f062196f0fe672d9ca9f88cae2efd2e6..2179dcad513135f85117aff46597a515673000d4 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/ParallelTicks.java
++++ b/src/main/java/io/github/clre20/foliage/compat/ParallelTicks.java
+@@ -196,6 +196,13 @@ public final class ParallelTicks {
+         }
+     }
+ 
++    private static final Map<String, LongAdder> TASK_NANOS = new ConcurrentHashMap<>();
++
++    /** A synchronous scheduler task ran on the global tick, while no region could tick. */
++    public static void taskRan(final org.bukkit.plugin.Plugin owner, final long nanos) {
++        TASK_NANOS.computeIfAbsent(owner.getName(), k -> new LongAdder()).add(nanos);
++    }
++
+     /** Efficiency since the last reset: region/global tick time per second, how many regions ran at once, busiest regions. */
+     public static synchronized String report(final boolean reset) {
+         final long now = System.nanoTime();
+@@ -217,7 +224,18 @@ public final class ParallelTicks {
+             final RegionStat st = top.get(i).getValue();
+             sb.append(i == 0 ? "" : "、").append(st.where).append(String.format(java.util.Locale.ROOT, " %.1f ms/s", st.nanos.sum() / 1e6 / secs));
+         }
++        final List<Map.Entry<String, LongAdder>> tasks = new ArrayList<>(TASK_NANOS.entrySet());
++        tasks.sort((a, b) -> Long.compare(b.getValue().sum(), a.getValue().sum()));
++        long taskNanos = 0L;
++        for (final Map.Entry<String, LongAdder> task : tasks) {
++            taskNanos += task.getValue().sum();
++        }
++        sb.append(String.format(java.util.Locale.ROOT, "｜全域 tick 內的插件定時任務 %.1f ms/s：", taskNanos / 1e6 / secs));
++        for (int i = 0; i < Math.min(6, tasks.size()); i++) {
++            sb.append(i == 0 ? "" : "、").append(tasks.get(i).getKey()).append(String.format(java.util.Locale.ROOT, " %.1f", tasks.get(i).getValue().sum() / 1e6 / secs));
++        }
+         if (reset) {
++            TASK_NANOS.clear();
+             windowStart = now;
+             windowBase = new long[] {REGION_NANOS.sum(), GLOBAL_NANOS.sum(), any + windowBase[2]};
+             REGION_STATS.clear();
+@@ -477,6 +495,20 @@ public final class ParallelTicks {
+         }
+     }
+ 
++    /** Whether nothing else ticks now: global tick, or a region tick that stopped the others ({@link #needWorld}). */
++    public static boolean holdsWorld() {
++        if (!ENABLED || isWorldStopped()) {
++            return true;
++        }
++        final State st = STATES.get(Thread.currentThread());
++        return st != null && st.stopFrame != 0;
++    }
++
++    /** Whether this is the global tick (console, scheduler tasks, functions). */
++    public static boolean isGlobalTick() {
++        return ENABLED ? isWorldStopped() : TickRegionScheduler.getCurrentTickingTask() == io.papermc.paper.threadedregions.RegionizedServer.getGlobalTickData();
++    }
++
+     /** Whether {@link #needWorld} would stop the other regions now. */
+     static boolean mayStop() {
+         if (PluginLocks.depth() == 0 || !TickRegionScheduler.foliage$isTickRunner() || isWorldStopped()) {
+diff --git a/src/main/java/io/github/clre20/foliage/compat/RegionContext.java b/src/main/java/io/github/clre20/foliage/compat/RegionContext.java
+index 920571a052f8b610fbba6ff5a6103bf611bb424f..966069171e027423d68ffe0e41835847af7b45ea 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/RegionContext.java
++++ b/src/main/java/io/github/clre20/foliage/compat/RegionContext.java
+@@ -259,6 +259,70 @@ public final class RegionContext {
+     }
+     // Foliage end - parallel mode
+ 
++    /**
++     * Vanilla commands: Paper's code goes through entities anywhere in the server. This enters the region of the entity
++     * it is working on, and returns to the caller's region on close.
++     */
++    public static final class Walk implements AutoCloseable {
++        private Object token = NONE;
++
++        public Walk() {
++            ParallelTicks.needWorld();
++        }
++
++        public void enter(final net.minecraft.world.entity.Entity entity) {
++            this.close();
++            this.token = enterNms(entity);
++        }
++
++        /** Enters the region of each entity before it is handed out. */
++        public <T extends net.minecraft.world.entity.Entity> Iterable<T> over(final Iterable<? extends T> entities) {
++            return () -> new java.util.Iterator<>() {
++                private final java.util.Iterator<? extends T> it = entities.iterator();
++
++                @Override
++                public boolean hasNext() {
++                    if (this.it.hasNext()) {
++                        return true;
++                    }
++                    Walk.this.close();
++                    return false;
++                }
++
++                @Override
++                public T next() {
++                    final T entity = this.it.next();
++                    Walk.this.enter(entity);
++                    return entity;
++                }
++            };
++        }
++
++        @Override
++        public void close() {
++            final Object token = this.token;
++            this.token = NONE;
++            RegionContext.exit(token);
++        }
++    }
++
++    /** Runs {@code action} once inside every region of a world (World#save, /save-all). */
++    public static void inEveryRegion(final ServerLevel level, final Runnable action) {
++        ParallelTicks.needWorld();
++        final java.util.List<ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData>> all = new java.util.ArrayList<>();
++        level.regioniser.computeForAllRegionsUnsynchronised(all::add);
++        for (final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> region : all) {
++            final Object token = enterRegion(region);
++            try {
++                if (TickRegionScheduler.getCurrentRegion() == region) {
++                    action.run();
++                }
++            } finally {
++                exit(token);
++            }
++        }
++    }
++
+     @SuppressWarnings("unchecked")
+     public static void exit(final Object token) {
+         if (token == NONE) {
+diff --git a/src/main/java/io/papermc/paper/adventure/ChatProcessor.java b/src/main/java/io/papermc/paper/adventure/ChatProcessor.java
+index 8295af85c3b393a7c18de630d1c3427302a22d3a..73fafc70a74e98e03d788d9a2c3e377ee324630d 100644
+--- a/src/main/java/io/papermc/paper/adventure/ChatProcessor.java
++++ b/src/main/java/io/papermc/paper/adventure/ChatProcessor.java
+@@ -83,7 +83,7 @@ public final class ChatProcessor {
+             final CraftPlayer player = this.player.getBukkitEntity();
+             final AsyncPlayerChatEvent asyncChatEvent = new AsyncPlayerChatEvent(this.async, player, this.craftbukkit$originalMessage, new LazyPlayerSet(this.server));
+             this.post(asyncChatEvent);
+-            if (false && listenersOnSyncEvent) { // Folia - region threading
++            if (io.github.clre20.foliage.compat.SerialMode.ENABLED && listenersOnSyncEvent) { // Foliage - serial mode: runs on the global tick // Folia - region threading
+                 final PlayerChatEvent chatEvent = new PlayerChatEvent(player, asyncChatEvent.getMessage(), asyncChatEvent.getFormat(), asyncChatEvent.getRecipients());
+                 chatEvent.setCancelled(asyncChatEvent.isCancelled()); // propagate cancelled state
+                 this.queueIfAsyncOrRunImmediately(new Waitable<>() {
+@@ -150,7 +150,7 @@ public final class ChatProcessor {
+         ae.setCancelled(cancelled); // propagate cancelled state
+         this.post(ae);
+         final boolean listenersOnSyncEvent = canYouHearMe(ChatEvent.getHandlerList());
+-        if (false && listenersOnSyncEvent) { // Folia - region threading
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED && listenersOnSyncEvent) { // Foliage - serial mode: runs on the global tick // Folia - region threading
+             this.queueIfAsyncOrRunImmediately(new Waitable<>() {
+                 @Override
+                 protected Void evaluate() {
+diff --git a/src/main/java/io/papermc/paper/util/MCUtil.java b/src/main/java/io/papermc/paper/util/MCUtil.java
+index 0ef9ddb8e409d4fbef270b3ea375c2362c5aa9ee..612e56a3994f536d32beefeede7426f30117f178 100644
+--- a/src/main/java/io/papermc/paper/util/MCUtil.java
++++ b/src/main/java/io/papermc/paper/util/MCUtil.java
+@@ -126,7 +126,7 @@ public final class MCUtil {
+      */
+     public static void ensureMain(String reason, Runnable run) {
+         if (!isMainThread()) {
+-            if (true) throw new UnsupportedOperationException(); // Folia - region threading
++            if (!io.github.clre20.foliage.compat.SerialMode.ENABLED) throw new UnsupportedOperationException(); // Folia - region threading
+             if (reason != null) {
+                 MinecraftServer.LOGGER.warn("Asynchronous " + reason + "!", new IllegalStateException());
+             }
+diff --git a/src/main/java/org/bukkit/craftbukkit/CraftWorld.java b/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
+index e2a49dc89388feec71452efb829c5789e7fef2e1..0b050f9370525e3576d9a3b26f3dc505ce74a55c 100644
+--- a/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
++++ b/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
+@@ -241,6 +241,12 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+ 
+     @Override
+     public int getTickableTileEntityCount() {
++        // Foliage start - serial mode: every region ticks its own block entities
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) {
++            io.github.clre20.foliage.compat.ParallelTicks.needWorld();
++            return io.papermc.paper.threadedregions.RegionizedWorldData.foliage$tickableBlockEntities(this.world);
++        }
++        // Foliage end - serial mode
+         throw new UnsupportedOperationException(); // Folia - region threading - TODO fix this?
+     }
+ 
+diff --git a/src/main/java/org/bukkit/craftbukkit/entity/CraftEntity.java b/src/main/java/org/bukkit/craftbukkit/entity/CraftEntity.java
+index 8fc7268806a1946f53e0c5bd7b454c3a3ebb76f2..ec87a564854e42f635bcbeedd51ba715bdae2bd6 100644
+--- a/src/main/java/org/bukkit/craftbukkit/entity/CraftEntity.java
++++ b/src/main/java/org/bukkit/craftbukkit/entity/CraftEntity.java
+@@ -334,8 +334,8 @@ public abstract class CraftEntity implements org.bukkit.entity.Entity {
+         if (location.getWorld() != this.getWorld()
+             || !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(((org.bukkit.craftbukkit.CraftWorld) location.getWorld()).getHandle(), location.getBlockX() >> 4, location.getBlockZ() >> 4)
+             || !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.getHandleRaw())) {
+-            this.teleportAsync(location, cause, flags);
+-            return true;
++            final java.util.concurrent.CompletableFuture<Boolean> teleport = this.teleportAsync(location, cause, flags);
++            return !teleport.isDone() || teleport.join(); // false when a plugin cancelled it
+         }
+         // Foliage end - serial mode
+         // Folia end - region threading
+diff --git a/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java b/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java
+index 2bfd1b4abd49382af7ade987f30d347cd291bf1e..686d77f707709ebba7b6cf1ea380e722d8cb343a 100644
+--- a/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java
++++ b/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java
+@@ -1350,8 +1350,8 @@ public class CraftPlayer extends CraftHumanEntity implements Player, PluginMessa
+         if (location.getWorld() != this.getWorld()
+             || !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(((org.bukkit.craftbukkit.CraftWorld) location.getWorld()).getHandle(), location.getBlockX() >> 4, location.getBlockZ() >> 4)
+             || !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.getHandleRaw())) {
+-            this.teleportAsync(location, cause, flags);
+-            return true;
++            final java.util.concurrent.CompletableFuture<Boolean> teleport = this.teleportAsync(location, cause, flags);
++            return !teleport.isDone() || teleport.join(); // false when a plugin cancelled it
+         }
+         // Foliage end - serial mode
+         // Folia end - region threading
+diff --git a/src/main/java/org/bukkit/craftbukkit/scheduler/CraftScheduler.java b/src/main/java/org/bukkit/craftbukkit/scheduler/CraftScheduler.java
+index 1281180c797d881a5abe5ea11ff2b3341c1b0b33..713c612bf6092cea97e8d9c4a02fe6724ac73545 100644
+--- a/src/main/java/org/bukkit/craftbukkit/scheduler/CraftScheduler.java
++++ b/src/main/java/org/bukkit/craftbukkit/scheduler/CraftScheduler.java
+@@ -471,6 +471,7 @@ public class CraftScheduler implements BukkitScheduler {
+             if (task.isSync()) {
+                 this.currentTask = task;
+                 final Object foliageLocks = io.github.clre20.foliage.compat.PluginLocks.enterTask(task.getOwner()); // Foliage - phase C: plugin locks
++                final long foliageStart = System.nanoTime(); // Foliage - who uses the global tick
+                 try {
+                     task.run();
+                 } catch (final Throwable throwable) {
+@@ -487,6 +488,7 @@ public class CraftScheduler implements BukkitScheduler {
+                         new com.destroystokyo.paper.event.server.ServerExceptionEvent(new com.destroystokyo.paper.exception.ServerSchedulerException(logMessage, throwable, task)));
+                     // Paper end
+                 } finally {
++                    io.github.clre20.foliage.compat.ParallelTicks.taskRan(task.getOwner(), System.nanoTime() - foliageStart); // Foliage - who uses the global tick
+                     io.github.clre20.foliage.compat.PluginLocks.exit(foliageLocks); // Foliage - phase C: plugin locks
+                     this.currentTask = null;
+                 }
