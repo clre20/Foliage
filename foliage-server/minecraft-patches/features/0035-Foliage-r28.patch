@@ -1,0 +1,186 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clre20 <167730039+clre20@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 21:46:32 +0800
+Subject: [PATCH] Foliage r28
+
+
+diff --git a/io/papermc/paper/threadedregions/TickRegionScheduler.java b/io/papermc/paper/threadedregions/TickRegionScheduler.java
+index dc246b8843add95d1e95ccbddee8a213b340b896..0a1a87e17d32caa7900a8c720af55fc5130b2239 100644
+--- a/io/papermc/paper/threadedregions/TickRegionScheduler.java
++++ b/io/papermc/paper/threadedregions/TickRegionScheduler.java
+@@ -329,6 +329,7 @@ public final class TickRegionScheduler {
+ 
+         // prevent further ticks from occurring
+         // we CANNOT sync, because WE ARE ON A SCHEDULER THREAD
++        io.github.clre20.foliage.compat.ParallelTicks.stopping(); // Foliage - parallel mode: this region is never released, do not wait for it
+         this.scheduler.halt();
+ 
+         final ChunkPos center = handle.region == null ? null : handle.region.region.getCenterChunk();
+@@ -447,7 +448,7 @@ public final class TickRegionScheduler {
+             }
+             final long start = System.nanoTime();
+             try {
+-                while (!this.cancelled.get()) {
++                while (!this.cancelled.get() && !io.github.clre20.foliage.compat.ParallelTicks.isStopping()) {
+                     java.util.concurrent.locks.LockSupport.parkNanos(20_000L);
+                     if (this.tryMarkTicking()) {
+                         return true;
+@@ -482,7 +483,7 @@ public final class TickRegionScheduler {
+             final long tickStart = System.nanoTime();
+ 
+             if (!this.foliage$tryMarkTicking()) {
+-                if (!this.cancelled.get()) {
++                if (!this.cancelled.get() && !io.github.clre20.foliage.compat.ParallelTicks.isStopping()) { // Foliage - parallel mode
+                     throw new IllegalStateException("Scheduled region should be acquirable");
+                 }
+                 // region was killed
+@@ -558,7 +559,7 @@ public final class TickRegionScheduler {
+             final long tickCount = Math.max(1L, this.tickSchedule.getPeriodsAhead(TIME_BETWEEN_TICKS, tickStart));
+ 
+             if (!this.foliage$tryMarkTicking()) {
+-                if (!this.cancelled.get()) {
++                if (!this.cancelled.get() && !io.github.clre20.foliage.compat.ParallelTicks.isStopping()) { // Foliage - parallel mode
+                     throw new IllegalStateException("Scheduled region should be acquirable");
+                 }
+                 // region was killed
+diff --git a/net/minecraft/server/commands/SpreadPlayersCommand.java b/net/minecraft/server/commands/SpreadPlayersCommand.java
+index 04cf77b77516fc3eae7231586a9519c24bc1fcf8..0477e9ff89588a680182b300be959756ea9e355e 100644
+--- a/net/minecraft/server/commands/SpreadPlayersCommand.java
++++ b/net/minecraft/server/commands/SpreadPlayersCommand.java
+@@ -256,6 +256,17 @@ public class SpreadPlayersCommand {
+                 position = positions[positionIndex++];
+             }
+ 
++            // Foliage start - serial mode: the target is usually in another region
++            if (io.github.clre20.foliage.compat.SerialMode.ENABLED) {
++                final org.bukkit.Location to = new org.bukkit.Location(level.getWorld(), Mth.floor(position.x) + 0.5, position.getSpawnY(level, maxHeight), Mth.floor(position.z) + 0.5, entity.getYRot(), entity.getXRot());
++                final Object region = io.github.clre20.foliage.compat.RegionContext.enterEntity(entity.getBukkitEntity());
++                try {
++                    entity.getBukkitEntity().teleport(to, org.bukkit.event.player.PlayerTeleportEvent.TeleportCause.COMMAND);
++                } finally {
++                    io.github.clre20.foliage.compat.RegionContext.exit(region);
++                }
++            } else
++            // Foliage end - serial mode
+             entity.teleportTo(
+                 level,
+                 Mth.floor(position.x) + 0.5,
+@@ -342,7 +353,21 @@ public class SpreadPlayersCommand {
+             return changed;
+         }
+ 
++        // Foliage start - serial mode: positions may be in any region
+         public int getSpawnY(final BlockGetter level, final int maxHeight) {
++            if (!io.github.clre20.foliage.compat.SerialMode.ENABLED || !(level instanceof ServerLevel serverLevel)) {
++                return this.foliage$getSpawnY(level, maxHeight);
++            }
++            final Object region = io.github.clre20.foliage.compat.RegionContext.enterLevelChunk(serverLevel, Mth.floor(this.x) >> 4, Mth.floor(this.z) >> 4);
++            try {
++                return this.foliage$getSpawnY(level, maxHeight);
++            } finally {
++                io.github.clre20.foliage.compat.RegionContext.exit(region);
++            }
++        }
++
++        private int foliage$getSpawnY(final BlockGetter level, final int maxHeight) {
++            // Foliage end - serial mode
+             BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos(this.x, maxHeight + 1, this.z);
+             boolean air2Above = level.getBlockState(pos).isAir();
+             pos.move(Direction.DOWN);
+@@ -364,7 +389,16 @@ public class SpreadPlayersCommand {
+ 
+         public boolean isSafe(final BlockGetter level, final int maxHeight) {
+             BlockPos pos = BlockPos.containing(this.x, this.getSpawnY(level, maxHeight) - 1, this.z);
+-            BlockState state = level.getBlockState(pos);
++            // Foliage start - serial mode: positions may be in any region
++            final Object region = io.github.clre20.foliage.compat.SerialMode.ENABLED && level instanceof ServerLevel serverLevel
++                ? io.github.clre20.foliage.compat.RegionContext.enterLevelChunk(serverLevel, pos.getX() >> 4, pos.getZ() >> 4) : null;
++            BlockState state;
++            try {
++                state = level.getBlockState(pos);
++            } finally {
++                if (region != null) io.github.clre20.foliage.compat.RegionContext.exit(region);
++            }
++            // Foliage end - serial mode
+             return pos.getY() < maxHeight && !state.liquid() && state.is(BlockTags.ENTITIES_CAN_TELEPORT_TO);
+         }
+ 
+diff --git a/net/minecraft/server/level/ServerPlayer.java b/net/minecraft/server/level/ServerPlayer.java
+index f6b1d7077cdc305a6a623c469ced22082983cd83..382f795d0e23536cb76dbf54a60d2024fa81d189 100644
+--- a/net/minecraft/server/level/ServerPlayer.java
++++ b/net/minecraft/server/level/ServerPlayer.java
+@@ -441,6 +441,7 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+     public double maxHealthCache;
+     public boolean joining = true;
+     public boolean sentListPacket = false;
++    public @Nullable Runnable foliage$loginTeleport; // Foliage - serial mode: teleport requested in PlayerJoinEvent, run once the login is complete
+     public boolean suppressTrackerForLogin = false; // Paper - Fire PlayerJoinEvent when Player is actually ready
+     // CraftBukkit end
+     public boolean isRealPlayer; // Paper
+diff --git a/net/minecraft/server/network/ServerGamePacketListenerImpl.java b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
+index 1bc39cc63b6f9bcaaadb29cfaeb73b4ac05bec4f..0e32b1df2635c2af277035cf67414785620e88f2 100644
+--- a/net/minecraft/server/network/ServerGamePacketListenerImpl.java
++++ b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
+@@ -742,6 +742,11 @@ public class ServerGamePacketListenerImpl
+                     Location oldTo = to.clone();
+                     PlayerMoveEvent event = new PlayerMoveEvent(player, from, to);
+                     this.cserver.getPluginManager().callEvent(event);
++                    // Foliage start - serial mode: a listener teleported the player to another region, which removed it from this one
++                    if (io.github.clre20.foliage.compat.SerialMode.ENABLED && this.player.isRemoved()) {
++                        return;
++                    }
++                    // Foliage end - serial mode
+ 
+                     // If the event is cancelled we move the player back to their old location.
+                     if (event.isCancelled()) {
+@@ -1779,6 +1784,11 @@ public class ServerGamePacketListenerImpl
+                         Location oldTo = to.clone();
+                         PlayerMoveEvent event = new PlayerMoveEvent(player, from, to);
+                         this.cserver.getPluginManager().callEvent(event);
++                        // Foliage start - serial mode: a listener teleported the player to another region, which removed it from this one
++                        if (io.github.clre20.foliage.compat.SerialMode.ENABLED && this.player.isRemoved()) {
++                            return;
++                        }
++                        // Foliage end - serial mode
+ 
+                         // If the event is cancelled we move the player back to their old location.
+                         if (event.isCancelled()) {
+diff --git a/net/minecraft/server/network/config/PrepareSpawnTask.java b/net/minecraft/server/network/config/PrepareSpawnTask.java
+index 9fad06eda81b4c2c1889a9cfa7a6948e7ee01862..a9972c5e32abf69fd6542332fdaedceb5fe5f827 100644
+--- a/net/minecraft/server/network/config/PrepareSpawnTask.java
++++ b/net/minecraft/server/network/config/PrepareSpawnTask.java
+@@ -373,6 +373,13 @@ public class PrepareSpawnTask implements ConfigurationTask {
+                     player.loadAndSpawnEnderPearls(tag);
+                     player.loadAndSpawnParentVehicle(tag);
+                 });
++                // Foliage start - serial mode: teleport requested in PlayerJoinEvent
++                final Runnable loginTeleport = player.foliage$loginTeleport;
++                if (loginTeleport != null) {
++                    player.foliage$loginTeleport = null;
++                    loginTeleport.run();
++                }
++                // Foliage end - serial mode
+                 return player;
+             }
+         }
+diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
+index 3c7fcb35713897e48d33052b598b2710eeb24fe1..70f2a3578dc1c36c55d19f81d804e21e79c0e634 100644
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -4465,6 +4465,16 @@ public abstract class Entity
+                         teleportHoldId
+                     );
+                     List<EntityTreeNode> fullTree = passengerTree.getFullTree();
++                    // Foliage start - serial mode: Paper code that kept running after requesting the teleport may have moved the
++                    // entity since, but only this region may add it
++                    if (io.github.clre20.foliage.compat.SerialMode.ENABLED) {
++                        for (EntityTreeNode node : fullTree) {
++                            if (!node.root.position().equals(pos)) {
++                                node.root.setPosRaw(pos.x, pos.y, pos.z, true);
++                            }
++                        }
++                    }
++                    // Foliage end - serial mode
+                     for (EntityTreeNode node : fullTree) {
+                         node.root.placeSingleSync(originWorld, destination, node, teleportFlags);
+                     }
