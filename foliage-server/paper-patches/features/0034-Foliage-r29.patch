@@ -1,0 +1,940 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clre20 <167730039+clre20@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 00:05:21 +0800
+Subject: [PATCH] Foliage r29
+
+
+diff --git a/src/main/java/io/github/clre20/foliage/compat/InternalAccess.java b/src/main/java/io/github/clre20/foliage/compat/InternalAccess.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..498c04d0335cbca057f2c3c0b75a9aa8c5e6662d
+--- /dev/null
++++ b/src/main/java/io/github/clre20/foliage/compat/InternalAccess.java
+@@ -0,0 +1,149 @@
++package io.github.clre20.foliage.compat;
++
++import ca.spottedleaf.moonrise.common.util.TickThread;
++import java.util.Set;
++import net.minecraft.server.level.ServerLevel;
++import net.minecraft.world.entity.Entity;
++import net.minecraft.world.level.block.entity.BlockEntity;
++import net.minecraft.world.level.chunk.LevelChunk;
++
++/**
++ * Parallel mode: plugin code that uses server internals (net.minecraft, CraftBukkit) directly.
++ * <p>
++ * The region bridges only know Bukkit objects, so such code used to stop every other region before it started. Now
++ * {@link RegionBridgeTransformer} puts a check in front of each internal call that could touch live world state:
++ * objects of the current region go on as they are, calls on an entity or block entity of another region run inside that
++ * region like Bukkit calls do, anything else stops the other regions at that point ({@link ParallelTicks#needWorld}),
++ * until the plugin's handler returns. Calls that only work on their own data
++ * (items, NBT, chat components, packets, registries...) get no check at all.
++ */
++public final class InternalAccess {
++
++    static final String OWNER = "io/github/clre20/foliage/compat/InternalAccess";
++
++    /** Classes whose methods work on values, constants or thread-safe objects, unless a level or entity is passed in. */
++    private static final String[] VALUE_PREFIXES = {
++        "net/minecraft/nbt/", "net/minecraft/network/", "net/minecraft/resources/", "net/minecraft/core/", "net/minecraft/util/",
++        "net/minecraft/sounds/", "net/minecraft/tags/", "net/minecraft/ChatFormatting", "net/minecraft/SharedConstants",
++        "net/minecraft/world/item/", "net/minecraft/world/phys/", "net/minecraft/world/effect/", "net/minecraft/world/level/material/",
++        "net/minecraft/world/level/block/state/", "net/minecraft/world/level/block/Block", "net/minecraft/world/level/biome/",
++        "net/minecraft/world/entity/EntityType", "net/minecraft/world/entity/EquipmentSlot", "net/minecraft/world/entity/ai/attributes/Attributes",
++        "net/minecraft/advancements/",
++        "org/bukkit/craftbukkit/inventory/CraftItem", "org/bukkit/craftbukkit/inventory/CraftMeta", "org/bukkit/craftbukkit/util/",
++        "org/bukkit/craftbukkit/legacy/", "org/bukkit/craftbukkit/persistence/", "org/bukkit/craftbukkit/block/data/",
++        "org/bukkit/craftbukkit/CraftSound", "org/bukkit/craftbukkit/CraftParticle", "org/bukkit/craftbukkit/CraftArt",
++        "org/bukkit/craftbukkit/CraftRegistry", "org/bukkit/craftbukkit/CraftEquipmentSlot",
++        "org/bukkit/craftbukkit/scoreboard/", "org/bukkit/craftbukkit/boss/CraftBossBar" // synchronized themselves
++    };
++    /** Exceptions of the list above: live data of an entity. */
++    private static final String[] LIVE_PREFIXES = {
++        "net/minecraft/network/syncher/", "net/minecraft/core/dispenser/", "net/minecraft/util/thread/"
++    };
++    /** Parameters that make a value method touch the world. */
++    private static final String[] LIVE_ARGS = {
++        "Lnet/minecraft/world/level/Level", "Lnet/minecraft/server/", "Lnet/minecraft/world/level/BlockGetter;",
++        "Lnet/minecraft/world/level/CommonLevelAccessor;", "Lnet/minecraft/world/level/ServerLevelAccessor;",
++        "Lnet/minecraft/world/level/WorldGenLevel;", "Lnet/minecraft/world/level/chunk/", "Lnet/minecraft/world/entity/player/",
++        "Lnet/minecraft/world/entity/Entity;", "Lnet/minecraft/world/entity/LivingEntity;", "Lnet/minecraft/world/entity/Mob;",
++        "Lnet/minecraft/world/entity/item/", "Lnet/minecraft/world/item/context/"
++    };
++    /** Getters that only hand out an object or a value that never changes. */
++    private static final Set<String> HANDLES = Set.of(
++        "<init>", "getHandle", "getHandleRaw", "getServer", "getCraftServer", "getBukkitEntity", "getBukkit", "getWorld", "getCraftWorld",
++        "registryAccess", "getMinecraftWorld", "getType", "getUUID", "getStringUUID", "getId", "level", "dimension", "getPlayerList",
++        "getDataVersion", "getMinecraftServer", "getClass", "hashCode", "equals", "toString"
++    );
++    /** Lookups that Folia itself keeps thread-safe. */
++    private static final Set<String> PLAYER_LOOKUPS = Set.of("getPlayer", "getPlayerByName", "getPlayers");
++
++    private InternalAccess() {
++    }
++
++    static boolean isInternal(final String owner) {
++        return owner.startsWith("net/minecraft/") || owner.startsWith("org/bukkit/craftbukkit/");
++    }
++
++    /** Whether a call to an internal method can run while other regions tick, whatever object it is called on. */
++    static boolean harmless(final String owner, final String name, final String desc) {
++        if (HANDLES.contains(name)) {
++            return true;
++        }
++        // Bukkit objects in CraftBukkit clothes: the region bridges enter their region
++        if (owner.startsWith("org/bukkit/craftbukkit/") && RegionBridgeTransformer.classify(owner, name, desc) != null) {
++            return true;
++        }
++        if (owner.equals("net/minecraft/server/players/PlayerList") && PLAYER_LOOKUPS.contains(name)) {
++            return true;
++        }
++        if (name.equals("send") && owner.startsWith("net/minecraft/server/network/")) {
++            return true; // sending a packet
++        }
++        final String args = desc.substring(0, desc.indexOf(')') + 1);
++        for (final String live : LIVE_ARGS) {
++            if (args.contains(live)) {
++                return false;
++            }
++        }
++        return isValue(owner);
++    }
++
++    private static boolean isValue(final String owner) {
++        for (final String live : LIVE_PREFIXES) {
++            if (owner.startsWith(live)) {
++                return false;
++            }
++        }
++        for (final String value : VALUE_PREFIXES) {
++            if (owner.startsWith(value)) {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    /** Reading a number or a reference is as safe as the calls made on it later; collections are used through java.util, so they count here. */
++    static boolean harmlessRead(final String owner, final String desc) {
++        return isValue(owner) || desc.length() == 1 || desc.startsWith("Lnet/minecraft/") || desc.startsWith("Lorg/bukkit/") || desc.startsWith("Ljava/lang/");
++    }
++
++    /** Around an internal call on {@code target}; the token goes to {@link RegionContext#exit}. */
++    public static Object enter(final Object target) {
++        if (!ParallelTicks.ENABLED || !ParallelTicks.mayStop() || target == null || isOwn(target)) {
++            return RegionContext.NONE;
++        }
++        if (target instanceof Entity || target instanceof BlockEntity) {
++            return RegionContext.enterReflective(target, null);
++        }
++        ParallelTicks.needWorld();
++        return RegionContext.NONE;
++    }
++
++    /** Inserted before a collection read from a field of {@code target}. */
++    public static void touch(final Object target) {
++        if (!ParallelTicks.ENABLED || !ParallelTicks.mayStop() || target == null || isOwn(target)) {
++            return;
++        }
++        ParallelTicks.needWorld();
++    }
++
++    /** Inserted before internal calls without a checkable target (static methods, super calls, field writes). */
++    public static void touchWorld() {
++        ParallelTicks.needWorld();
++    }
++
++    private static boolean isOwn(final Object target) {
++        if (target instanceof Entity entity) {
++            return TickThread.isTickThreadFor(entity);
++        }
++        if (target instanceof BlockEntity block) {
++            return !(block.getLevel() instanceof ServerLevel level) || TickThread.isTickThreadFor(level, block.getBlockPos());
++        }
++        if (target instanceof LevelChunk chunk) {
++            return TickThread.isTickThreadFor(chunk.getLevel(), chunk.locX, chunk.locZ);
++        }
++        if (target instanceof net.minecraft.server.network.ServerGamePacketListenerImpl connection) {
++            return TickThread.isTickThreadFor(connection.player);
++        }
++        return target instanceof net.minecraft.world.entity.player.Inventory inventory && TickThread.isTickThreadFor(inventory.player);
++    }
++}
+diff --git a/src/main/java/io/github/clre20/foliage/compat/OnlinePlayers.java b/src/main/java/io/github/clre20/foliage/compat/OnlinePlayers.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..fe4cd4fb2ceaa84a51c7b4a558c3ad8c6a2a10e3
+--- /dev/null
++++ b/src/main/java/io/github/clre20/foliage/compat/OnlinePlayers.java
+@@ -0,0 +1,110 @@
++package io.github.clre20.foliage.compat;
++
++import java.util.AbstractList;
++import java.util.Iterator;
++import java.util.List;
++import java.util.ListIterator;
++import java.util.RandomAccess;
++import java.util.Spliterator;
++import java.util.function.Consumer;
++import java.util.stream.Stream;
++import net.minecraft.server.level.ServerPlayer;
++import org.bukkit.craftbukkit.entity.CraftPlayer;
++
++/**
++ * Bukkit.getOnlinePlayers(): a live view like Paper's, but every single operation (iterating, copying, streaming) works on
++ * one consistent snapshot. Players join and quit in their own region while plugins in other regions copy the list; Paper's
++ * view reads size and elements separately and would hand out nulls or fail.
++ */
++public final class OnlinePlayers extends AbstractList<CraftPlayer> implements RandomAccess {
++
++    private final List<ServerPlayer> players; // copy-on-write, so its iterator is a snapshot
++
++    public OnlinePlayers(final List<ServerPlayer> players) {
++        this.players = players;
++    }
++
++    private List<CraftPlayer> snapshot() {
++        final Object[] now = this.players.toArray();
++        final CraftPlayer[] out = new CraftPlayer[now.length];
++        for (int i = 0; i < now.length; i++) {
++            out[i] = ((ServerPlayer) now[i]).getBukkitEntity();
++        }
++        return List.of(out);
++    }
++
++    @Override
++    public CraftPlayer get(final int index) {
++        return this.players.get(index).getBukkitEntity();
++    }
++
++    @Override
++    public int size() {
++        return this.players.size();
++    }
++
++    @Override
++    public boolean contains(final Object o) {
++        return o != null && this.snapshot().contains(o);
++    }
++
++    @Override
++    public int indexOf(final Object o) {
++        return o == null ? -1 : this.snapshot().indexOf(o);
++    }
++
++    @Override
++    public int lastIndexOf(final Object o) {
++        return o == null ? -1 : this.snapshot().lastIndexOf(o);
++    }
++
++    @Override
++    public Iterator<CraftPlayer> iterator() {
++        return this.snapshot().iterator();
++    }
++
++    @Override
++    public ListIterator<CraftPlayer> listIterator(final int index) {
++        return this.snapshot().listIterator(index);
++    }
++
++    @Override
++    public List<CraftPlayer> subList(final int fromIndex, final int toIndex) {
++        return this.snapshot().subList(fromIndex, toIndex);
++    }
++
++    @Override
++    public void forEach(final Consumer<? super CraftPlayer> action) {
++        this.snapshot().forEach(action);
++    }
++
++    @Override
++    public Spliterator<CraftPlayer> spliterator() {
++        return this.snapshot().spliterator();
++    }
++
++    @Override
++    public Stream<CraftPlayer> stream() {
++        return this.snapshot().stream();
++    }
++
++    @Override
++    public Object[] toArray() {
++        return this.snapshot().toArray();
++    }
++
++    @Override
++    public <T> T[] toArray(final T[] a) {
++        return this.snapshot().toArray(a);
++    }
++
++    @Override
++    public boolean equals(final Object o) {
++        return o == this || this.snapshot().equals(o);
++    }
++
++    @Override
++    public int hashCode() {
++        return this.snapshot().hashCode();
++    }
++}
+diff --git a/src/main/java/io/github/clre20/foliage/compat/ParallelTicks.java b/src/main/java/io/github/clre20/foliage/compat/ParallelTicks.java
+index 2f7b4b984507b437ddfb8dd54d985ecf0ad13d56..4edfd1f3f062196f0fe672d9ca9f88cae2efd2e6 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/ParallelTicks.java
++++ b/src/main/java/io/github/clre20/foliage/compat/ParallelTicks.java
+@@ -29,7 +29,8 @@ import org.slf4j.Logger;
+  *   A wait longer than {@code bridge-wait-millis} goes ahead without a loan and is counted.</li>
+  *   <li><b>Stop the world</b> - plugin code running inside a region tick takes every other region before it touches
+  *   server-wide state, and gives them back when its handler returns: calls like dispatchCommand and World.getEntities
+- *   do it themselves ({@link #needWorld}), code with a GLOBAL plan (server internals, scoreboards) before it starts.</li>
++ *   do it themselves ({@link #needWorld}), server internals of another region at the call ({@link InternalAccess}),
++ *   code with a GLOBAL plan (vanilla commands, code that could not be analysed) before it starts.</li>
+  * </ul>
+  */
+ public final class ParallelTicks {
+@@ -476,6 +477,39 @@ public final class ParallelTicks {
+         }
+     }
+ 
++    /** Whether {@link #needWorld} would stop the other regions now. */
++    static boolean mayStop() {
++        if (PluginLocks.depth() == 0 || !TickRegionScheduler.foliage$isTickRunner() || isWorldStopped()) {
++            return false;
++        }
++        final State st = STATES.get(Thread.currentThread());
++        return st == null || st.stopFrame == 0;
++    }
++
++    // which plugin code stopped the world, by the first plugin class on the stack
++    private static final Map<String, LongAdder> STOP_BY = new ConcurrentHashMap<>();
++    private static final StackWalker WALKER = StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
++
++    private static String stopper() {
++        return WALKER.walk(frames -> frames.filter(f -> !f.getMethodName().startsWith("foliage$")
++                && f.getDeclaringClass().getClassLoader() instanceof io.papermc.paper.plugin.provider.classloader.ConfiguredPluginClassLoader)
++            .findFirst()
++            .map(f -> ((io.papermc.paper.plugin.provider.classloader.ConfiguredPluginClassLoader) f.getDeclaringClass().getClassLoader()).getConfiguration().getName()
++                + "：" + f.getDeclaringClass().getSimpleName() + "." + f.getMethodName())
++            .orElse("伺服器"));
++    }
++
++    /** The plugin code that stopped the world most often, e.g. "Shopkeepers：A.b 120 次". */
++    public static List<String> topStops(final int n) {
++        final List<Map.Entry<String, LongAdder>> list = new ArrayList<>(STOP_BY.entrySet());
++        list.sort((a, b) -> Long.compare(b.getValue().sum(), a.getValue().sum()));
++        final List<String> out = new ArrayList<>();
++        for (int i = 0; i < Math.min(n, list.size()); i++) {
++            out.add(list.get(i).getKey() + " " + list.get(i).getValue().sum() + " 次");
++        }
++        return out;
++    }
++
+     static boolean isRegionThread() {
+         return TickRegionScheduler.foliage$isTickRunner();
+     }
+@@ -491,6 +525,9 @@ public final class ParallelTicks {
+         }
+         final long start = System.nanoTime();
+         STOPS.increment();
++        if (STOP_BY.size() < 1000) {
++            STOP_BY.computeIfAbsent(stopper(), k -> new LongAdder()).increment();
++        }
+         final List<ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData>> all = new ArrayList<>();
+         for (final ServerLevel level : MinecraftServer.getServer().getAllLevels()) {
+             level.regioniser.computeForAllRegionsUnsynchronised(all::add);
+diff --git a/src/main/java/io/github/clre20/foliage/compat/PluginAnalyzer.java b/src/main/java/io/github/clre20/foliage/compat/PluginAnalyzer.java
+index 3fdff67c7d76c481d6de2bb1ce76ca38b2271be9..2e9428a994f78f9861108d50dd7095b9a06a17c5 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/PluginAnalyzer.java
++++ b/src/main/java/io/github/clre20/foliage/compat/PluginAnalyzer.java
+@@ -46,7 +46,7 @@ import org.slf4j.Logger;
+ public final class PluginAnalyzer {
+ 
+     private static final Logger LOGGER = LogUtils.getClassLogger();
+-    private static final int FORMAT = 7;
++    private static final int FORMAT = 8;
+     public static final Path DIR = Path.of("foliage", "analysis");
+ 
+     public enum Kind {
+@@ -283,6 +283,25 @@ public final class PluginAnalyzer {
+         return true;
+     }
+ 
++    /** Jar the class was loaded from, or null. */
++    static Path jarOfClass(final Class<?> type) {
++        try {
++            final var src = type.getProtectionDomain().getCodeSource();
++            return src == null ? null : Path.of(src.getLocation().toURI());
++        } catch (final Exception e) {
++            return null;
++        }
++    }
++
++    /** Report of a jar that {@code plugin} loaded itself (a PlaceholderAPI expansion), or null while it is not analysed. */
++    static Report moduleReport(final Plugin plugin, final Class<?> type, final Path jar) {
++        if (jar == null || analyseOwnJar(plugin, type)) {
++            return null;
++        }
++        final java.util.Optional<Report> r = EXTRA.get(jar);
++        return r == null ? null : r.orElse(null);
++    }
++
+     /** Analyses one module jar of {@code plugin}; calls into the plugin itself are not cross-plugin calls. */
+     private static Report analyseJar(final Plugin plugin, final Path jar, final String label) throws Exception {
+         final Map<String, String> classOwners = CLASS_OWNERS;
+@@ -290,6 +309,7 @@ public final class PluginAnalyzer {
+         r.plugin = label;
+         r.foliaSupported = plugin.getPluginMeta().isFoliaSupported();
+         final JarModel model = new JarModel();
++        model.unchecked = true; // loaded by a class loader of its own, not through the region bridges
+         try (JarFile jf = new JarFile(jar.toFile())) {
+             final var entries = jf.entries();
+             while (entries.hasMoreElements()) {
+@@ -465,19 +485,15 @@ public final class PluginAnalyzer {
+         "getEntities", "getLivingEntities", "getEntitiesByClass", "getEntitiesByClasses", "getLoadedChunks"
+     );
+     /**
+-     * Server-wide data that is not owned by any region: scoreboards, boss bars, world time/weather/game rules and
+-     * commands (a dispatched command may touch any of it). Two regions must not change it at the same time.
++     * Server-wide data that is not owned by any region: world time/weather/game rules and commands (a dispatched
++     * command may touch any of it). Two regions must not change it at the same time. Scoreboards and boss bars are
++     * synchronized themselves, so they need nothing here.
+      */
+     private static final Set<String> GLOBAL_DATA_METHODS = Set.of(
+-        "dispatchCommand", "getScoreboardManager", "createBossBar", "setTime", "setFullTime", "setStorm", "setThundering",
++        "dispatchCommand", "setTime", "setFullTime", "setStorm", "setThundering",
+         "setWeatherDuration", "setThunderDuration", "setClearWeatherDuration", "setGameRule", "setGameRuleValue", "setDifficulty"
+     );
+ 
+-    /** Methods on objects that belong to no region and cannot stop the world themselves. */
+-    private static boolean globalObject(final String owner) {
+-        return owner.startsWith("org/bukkit/scoreboard/") || owner.startsWith("org/bukkit/boss/");
+-    }
+-
+     /** Calls whose implementation starts with {@link ParallelTicks#needWorld()}. */
+     private static boolean lazyCall(final String owner, final String name) {
+         return GLOBAL_OWNERS.contains(owner) && (GLOBAL_METHODS.contains(name) || GLOBAL_DATA_METHODS.contains(name));
+@@ -502,9 +518,8 @@ public final class PluginAnalyzer {
+     /** One method of the jar being analysed: what it calls and what it touches directly. */
+     private static final class MethodInfo {
+         final List<String[]> calls = new ArrayList<>(); // {owner, name, desc}
+-        String global; // first call into scoreboard or boss bar objects, null if none
+         String lazy; // first server-wide call that stops the world on its own (e.g. "Bukkit.dispatchCommand"), null if none
+-        String internal; // first server-internal class used, null if none
++        String internal; // first server-internal call that may touch live world state, null if none
+         String snapshot; // first snapshot read (e.g. "Bukkit.getOnlinePlayers"), null if none
+         final TreeSet<String> foreign = new TreeSet<>(); // other plugins whose classes are called
+         final Set<String> foreignClasses = new java.util.HashSet<>(); // those classes (internal names)
+@@ -515,6 +530,7 @@ public final class PluginAnalyzer {
+         final Map<String, String> superOf = new java.util.HashMap<>();
+         final Map<String, String[]> interfacesOf = new java.util.HashMap<>();
+         final Map<String, MethodInfo> methods = new java.util.HashMap<>(); // "owner.name desc"
++        boolean unchecked; // loaded without the region bridges: internal calls cannot check their target at run time
+         final List<String[]> handlers = new ArrayList<>(); // {owner, name, desc, eventInternalName}
+         Map<String, List<String>> subtypes;
+ 
+@@ -587,8 +603,12 @@ public final class PluginAnalyzer {
+                         if (opcode == Opcodes.PUTSTATIC && !clinit) {
+                             r.mutableStatics++;
+                         }
+-                        if (fOwner.startsWith("net/minecraft/") || fOwner.startsWith("org/bukkit/craftbukkit/")) {
+-                            internal(fOwner);
++                        if (InternalAccess.isInternal(fOwner)) {
++                            internal(fOwner, switch (opcode) {
++                                case Opcodes.GETSTATIC -> true;
++                                case Opcodes.GETFIELD -> InternalAccess.harmlessRead(fOwner, fDesc);
++                                default -> false;
++                            });
+                         }
+                         foreign(fOwner);
+                     }
+@@ -601,12 +621,6 @@ public final class PluginAnalyzer {
+                             if (info.lazy == null) {
+                                 info.lazy = simple(mOwner) + "." + mName;
+                             }
+-                        } else if (globalObject(mOwner)) {
+-                            r.globalWorldCalls++;
+-                            add(r.globalExamples, simple(mOwner) + "." + mName);
+-                            if (info.global == null) {
+-                                info.global = simple(mOwner) + "." + mName;
+-                            }
+                         } else if (GLOBAL_OWNERS.contains(mOwner) && SNAPSHOT_METHODS.contains(mName)) {
+                             if (info.snapshot == null) {
+                                 info.snapshot = simple(mOwner) + "." + mName;
+@@ -614,8 +628,8 @@ public final class PluginAnalyzer {
+                         } else if (CROSS_OWNERS.contains(mOwner) && CROSS_METHODS.contains(mName)) {
+                             r.crossPluginCalls++;
+                             add(r.crossExamples, simple(mOwner) + "." + mName);
+-                        } else if (mOwner.startsWith("net/minecraft/") || mOwner.startsWith("org/bukkit/craftbukkit/")) {
+-                            internal(mOwner);
++                        } else if (InternalAccess.isInternal(mOwner)) {
++                            internal(mOwner, InternalAccess.harmless(mOwner, mName, mDesc));
+                         } else if ("org/bukkit/scheduler/BukkitScheduler".equals(mOwner) && SYNC_SCHEDULER.contains(mName)) {
+                             r.syncScheduler++;
+                         } else if (("java/lang/reflect/Method".equals(mOwner) && "invoke".equals(mName))
+@@ -639,10 +653,10 @@ public final class PluginAnalyzer {
+                         }
+                     }
+ 
+-                    private void internal(final String o) {
++                    private void internal(final String o, final boolean harmless) {
+                         r.internalCalls++;
+                         add(r.internalExamples, simple(o));
+-                        if (info.internal == null) {
++                        if (info.internal == null && (!harmless || model.unchecked)) {
+                             info.internal = simple(o);
+                         }
+                     }
+@@ -718,14 +732,14 @@ public final class PluginAnalyzer {
+         if (!r.foliaSupported) {
+             final Set<String> foreignClasses = new java.util.HashSet<>();
+             for (final MethodInfo m : model.methods.values()) {
+-                if (!r.taskGlobal && (m.global != null || m.internal != null)) {
++                if (!r.taskGlobal && model.unchecked && m.internal != null) {
+                     r.taskGlobal = true;
+-                    r.taskReason = m.global != null ? "使用全域物件（" + m.global + "）" : "使用伺服器內部（" + m.internal + "）";
++                    r.taskReason = "使用伺服器內部（" + m.internal + "）";
+                 }
+-                if (!r.taskLazy && m.lazy != null) {
++                if (!r.taskLazy && (m.lazy != null || m.internal != null)) {
+                     r.taskLazy = true;
+                     if (!r.taskGlobal) {
+-                        r.taskReason = "用到才停其他區域（" + m.lazy + "）";
++                        r.taskReason = "用到才停其他區域（" + (m.lazy != null ? m.lazy : "伺服器內部 " + m.internal) + "）";
+                     }
+                 }
+                 r.taskPlugins.addAll(m.foreign);
+@@ -824,7 +838,6 @@ public final class PluginAnalyzer {
+                 queue.add(root);
+             }
+         }
+-        String global = null;
+         String lazy = null;
+         String internal = null;
+         String snapshot = null;
+@@ -835,9 +848,6 @@ public final class PluginAnalyzer {
+             if (m == null) {
+                 continue;
+             }
+-            if (global == null && m.global != null) {
+-                global = m.global;
+-            }
+             if (lazy == null && m.lazy != null) {
+                 lazy = m.lazy;
+             }
+@@ -877,10 +887,11 @@ public final class PluginAnalyzer {
+         if (capped) {
+             out.plan = Plan.GLOBAL;
+             out.reason = "呼叫範圍超過 " + MAX_REACH + " 個方法";
+-        } else if (global != null || internal != null) {
++        } else if (model.unchecked && internal != null) {
+             out.plan = Plan.GLOBAL;
+-            out.reason = global != null ? "使用全域物件（" + global + "）" : "使用伺服器內部（" + internal + "）";
+-        } else if (lazy != null) {
++            out.reason = "使用伺服器內部（" + internal + "）";
++        } else if (lazy != null || internal != null) {
++            lazy = lazy != null ? lazy : "伺服器內部 " + internal;
+             out.plan = Plan.LAZY;
+             out.reason = "用到才停其他區域（" + lazy + "）" + (out.plugins.isEmpty() ? "" : "；呼叫其他插件（" + String.join("、", out.plugins) + "）");
+         } else if (!out.plugins.isEmpty()) {
+diff --git a/src/main/java/io/github/clre20/foliage/compat/PluginLocks.java b/src/main/java/io/github/clre20/foliage/compat/PluginLocks.java
+index 70cc29944ab2b86bb30d9f7cc121bcdc370d40e1..395d1a756d144c03d9b4b68e75cec6d148cfb15b 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/PluginLocks.java
++++ b/src/main/java/io/github/clre20/foliage/compat/PluginLocks.java
+@@ -21,7 +21,7 @@ import org.slf4j.Logger;
+  *   <li>NONE - nothing (Folia-supported plugins);</li>
+  *   <li>PLUGIN - the plugin's own lock;</li>
+  *   <li>MULTI - the plugin's lock and the locks of the plugins it calls into;</li>
+- *   <li>GLOBAL - the global lock first, then the plugin locks.</li>
++ *   <li>GLOBAL - the global lock first, then the plugin locks (code that could not be analysed or checked).</li>
+  * </ul>
+  * Locks are always taken in one order (global, then plugins by name), so independent calls cannot deadlock. A call nested
+  * inside other plugin code (an event fired from a handler) that needs a lock it does not hold yet only waits a bounded time
+@@ -155,8 +155,9 @@ public final class PluginLocks {
+     }
+ 
+     /**
+-     * Locks for code of whichever plugin loaded {@code type} (a PlaceholderAPI expansion). Classes of no plugin
+-     * (PlaceholderAPI's downloaded expansions) take the global lock; Folia-supported plugins take none.
++     * Locks for code of whichever plugin loaded {@code type} (a PlaceholderAPI expansion). PlaceholderAPI's downloaded
++     * expansions belong to no plugin: they take a lock per jar once the jar is analysed, the global lock before that
++     * or when they use server internals. Folia-supported plugins take none.
+      */
+     public static Object enterOwner(final Class<?> type, final String kind) {
+         if (!enabled || !ca.spottedleaf.moonrise.common.util.TickThread.isTickThread()) {
+@@ -164,11 +165,40 @@ public final class PluginLocks {
+         }
+         final Plugin owner = pluginOf(type);
+         if (owner == null) {
+-            return take("PlaceholderAPI 外部擴充", EXTERNAL, kind);
++            return take("PlaceholderAPI 外部擴充", expansionPlan(type), kind);
+         }
+         return enterPlugin(owner, kind, true);
+     }
+ 
++    private static final ClassValue<java.util.Optional<java.nio.file.Path>> EXPANSION_JAR = new ClassValue<>() {
++        @Override
++        protected java.util.Optional<java.nio.file.Path> computeValue(final Class<?> type) {
++            return java.util.Optional.ofNullable(PluginAnalyzer.jarOfClass(type));
++        }
++    };
++    private static final Map<java.nio.file.Path, Resolved> EXPANSION_PLANS = new ConcurrentHashMap<>();
++
++    private static Resolved expansionPlan(final Class<?> type) {
++        final java.nio.file.Path jar = EXPANSION_JAR.get(type).orElse(null);
++        final Plugin papi = jar == null ? null : org.bukkit.Bukkit.getPluginManager().getPlugin("PlaceholderAPI");
++        if (papi == null) {
++            return EXTERNAL;
++        }
++        final Resolved known = EXPANSION_PLANS.get(jar);
++        if (known != null) {
++            return known;
++        }
++        final PluginAnalyzer.Report report = PluginAnalyzer.moduleReport(papi, type, jar);
++        if (report == null) {
++            return EXTERNAL; // being analysed
++        }
++        final TreeSet<String> names = new TreeSet<>(report.taskPlugins);
++        names.add("PlaceholderAPI/" + jar.getFileName());
++        final Resolved plan = build(report.taskGlobal, names);
++        EXPANSION_PLANS.put(jar, plan);
++        return plan;
++    }
++
+     /** Whole-jar locks of the plugin. Without {@code stop} its GLOBAL plan takes the global lock but does not stop the other regions up front. */
+     private static Object enterPlugin(final Plugin owner, final String kind, final boolean stop) {
+         if (owner.getPluginMeta().isFoliaSupported()) {
+@@ -282,7 +312,7 @@ public final class PluginLocks {
+         names.add(plugin);
+         boolean global = true;
+         if (report != null) {
+-            global = report.taskGlobal;
++            global = report.taskGlobal || RegionBridgeTransformer.UNCHECKED.contains(plugin);
+             names.addAll(report.taskPlugins);
+         }
+         return build(global, names);
+@@ -315,7 +345,7 @@ public final class PluginLocks {
+                 if (h.plan == PluginAnalyzer.Plan.NONE) {
+                     continue;
+                 }
+-                global |= h.plan == PluginAnalyzer.Plan.GLOBAL;
++                global |= h.plan == PluginAnalyzer.Plan.GLOBAL || RegionBridgeTransformer.UNCHECKED.contains(plugin);
+                 names.addAll(h.plugins);
+             }
+         }
+diff --git a/src/main/java/io/github/clre20/foliage/compat/RegionBridgeTransformer.java b/src/main/java/io/github/clre20/foliage/compat/RegionBridgeTransformer.java
+index ae6890b093952b2e0ef1ec00fa428cdc62363442..ca097152213901b94c6ab6481ca4b76449833de4 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/RegionBridgeTransformer.java
++++ b/src/main/java/io/github/clre20/foliage/compat/RegionBridgeTransformer.java
+@@ -57,6 +57,8 @@ public final class RegionBridgeTransformer {
+     );
+ 
+     private static volatile boolean warned;
++    /** Plugins with a class that could not be transformed: their internal calls have no checks, so their plans stay global. */
++    static final Set<String> UNCHECKED = java.util.concurrent.ConcurrentHashMap.newKeySet();
+ 
+     private RegionBridgeTransformer() {
+     }
+@@ -72,6 +74,7 @@ public final class RegionBridgeTransformer {
+             reader.accept(visitor, 0);
+             return visitor.changed ? writer.toByteArray() : bytecode;
+         } catch (final Throwable thr) {
++            UNCHECKED.add(pluginName);
+             if (!warned) {
+                 warned = true;
+                 LOGGER.warn("Could not apply region bridges to a class of plugin {}; it is loaded unchanged", pluginName, thr);
+@@ -80,7 +83,7 @@ public final class RegionBridgeTransformer {
+         }
+     }
+ 
+-    private enum Kind { ENTITY, BLOCK, CHUNK, INVENTORY, LOCATION, WORLD_XYZ, WORLD_XZ_BLOCK, WORLD_XZ_CHUNK, ARG_ENTITY, REFLECT }
++    private enum Kind { ENTITY, BLOCK, CHUNK, INVENTORY, LOCATION, WORLD_XYZ, WORLD_XZ_BLOCK, WORLD_XZ_CHUNK, ARG_ENTITY, REFLECT, INTERNAL }
+ 
+     private static final String[] PLATFORM_PREFIXES = {
+         "java/", "javax/", "jdk/", "sun/", "kotlin/", "scala/", "org/bukkit/", "net/minecraft/", "io/papermc/",
+@@ -169,6 +172,7 @@ public final class RegionBridgeTransformer {
+ 
+         private final Map<Call, Bridge> bridges = new LinkedHashMap<>();
+         private String className;
++        private String superName;
+         private boolean isInterface;
+         private int version;
+         private boolean skip;
+@@ -183,6 +187,7 @@ public final class RegionBridgeTransformer {
+         @Override
+         public void visit(final int version, final int access, final String name, final String signature, final String superName, final String[] interfaces) {
+             this.className = name;
++            this.superName = superName;
+             this.version = version & 0xFFFF;
+             this.isInterface = (access & Opcodes.ACC_INTERFACE) != 0;
+             // static methods in interfaces need class file version 52 (Java 8)
+@@ -218,6 +223,16 @@ public final class RegionBridgeTransformer {
+                         BridgeClassVisitor.this.changed = true;
+                         return;
+                     }
++                    if (InternalAccess.isInternal(owner)) {
++                        if (opcode == Opcodes.GETFIELD && !InternalAccess.harmlessRead(owner, fDesc)) {
++                            super.visitInsn(Opcodes.DUP);
++                            super.visitMethodInsn(Opcodes.INVOKESTATIC, InternalAccess.OWNER, "touch", "(Ljava/lang/Object;)V", false);
++                            BridgeClassVisitor.this.changed = true;
++                        } else if ((opcode == Opcodes.PUTFIELD && !owner.startsWith("net/minecraft/network/")) || opcode == Opcodes.PUTSTATIC) {
++                            super.visitMethodInsn(Opcodes.INVOKESTATIC, InternalAccess.OWNER, "touchWorld", "()V", false);
++                            BridgeClassVisitor.this.changed = true;
++                        }
++                    }
+                     super.visitFieldInsn(opcode, owner, fName, fDesc);
+                 }
+ 
+@@ -261,6 +276,18 @@ public final class RegionBridgeTransformer {
+                             return;
+                         }
+                     }
++                    // Server internals used directly: check the target (parallel mode, see InternalAccess)
++                    if (InternalAccess.isInternal(owner) && !InternalAccess.harmless(owner, mName, mDesc)) {
++                        BridgeClassVisitor.this.changed = true;
++                        if ((opcode == Opcodes.INVOKEVIRTUAL || opcode == Opcodes.INVOKEINTERFACE) && !owner.equals(BridgeClassVisitor.this.superName)) {
++                            final Bridge bridge = BridgeClassVisitor.this.bridgeFor(new Call(opcode, owner, mName, mDesc, itf), Kind.INTERNAL);
++                            super.visitMethodInsn(Opcodes.INVOKESTATIC, BridgeClassVisitor.this.className, bridge.name(),
++                                bridgeDesc(bridge.call()), BridgeClassVisitor.this.isInterface);
++                            return;
++                        } else {
++                            super.visitMethodInsn(Opcodes.INVOKESTATIC, InternalAccess.OWNER, "touchWorld", "()V", false);
++                        }
++                    }
+                     super.visitMethodInsn(opcode, owner, mName, mDesc, itf);
+                 }
+ 
+@@ -382,6 +409,10 @@ public final class RegionBridgeTransformer {
+                     mv.visitVarInsn(Opcodes.ILOAD, slots[2]);
+                     mv.visitMethodInsn(Opcodes.INVOKESTATIC, CONTEXT, "enterWorldBlock", "(Ljava/lang/Object;II)Ljava/lang/Object;", false);
+                 }
++                case INTERNAL -> {
++                    mv.visitVarInsn(Opcodes.ALOAD, 0);
++                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, InternalAccess.OWNER, "enter", "(Ljava/lang/Object;)Ljava/lang/Object;", false);
++                }
+                 case REFLECT -> { // (method, target, args)
+                     mv.visitVarInsn(Opcodes.ALOAD, slots[1]);
+                     mv.visitVarInsn(Opcodes.ALOAD, slots[2]);
+diff --git a/src/main/java/io/github/clre20/foliage/compat/RegionContext.java b/src/main/java/io/github/clre20/foliage/compat/RegionContext.java
+index 5fde82931a232a76b122152e7e9bd8f40aa165ae..920571a052f8b610fbba6ff5a6103bf611bb424f 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/RegionContext.java
++++ b/src/main/java/io/github/clre20/foliage/compat/RegionContext.java
+@@ -21,7 +21,7 @@ import org.bukkit.craftbukkit.entity.CraftEntity;
+ public final class RegionContext {
+ 
+     /** Returned when no switch happened. */
+-    private static final Object NONE = new Object();
++    static final Object NONE = new Object();
+     /** Returned when the previous region was "no region" (global tick, plugin enable, console). */
+     private static final Object NO_REGION = new Object();
+ 
+diff --git a/src/main/java/org/bukkit/craftbukkit/CraftServer.java b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
+index 02d87a94fcff2e485346fb15e08cf6a749fc153a..d4e82386f5c5eb050b5d364d2280481be5230c28 100644
+--- a/src/main/java/org/bukkit/craftbukkit/CraftServer.java
++++ b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
+@@ -381,7 +381,7 @@ public final class CraftServer implements Server {
+     public CraftServer(DedicatedServer console, PlayerList playerList) {
+         this.console = console;
+         this.playerList = (DedicatedPlayerList) playerList;
+-        this.playerView = MCUtil.transformUnmodifiable(playerList.getPlayers(), ServerPlayer::getBukkitEntity);
++        this.playerView = io.github.clre20.foliage.compat.SerialMode.ENABLED ? new io.github.clre20.foliage.compat.OnlinePlayers(playerList.getPlayers()) : MCUtil.transformUnmodifiable(playerList.getPlayers(), ServerPlayer::getBukkitEntity); // Foliage - consistent while other regions add or remove players
+         this.serverVersion = io.papermc.paper.ServerBuildInfo.buildInfo().asString(io.papermc.paper.ServerBuildInfo.StringRepresentation.VERSION_SIMPLE); // Paper - improve version
+         this.structureManager = new CraftStructureManager(console.getStructureTemplateManager(), console.registryAccess());
+         this.serverTickManager = new CraftServerTickManager(console.tickRateManager());
+@@ -2400,7 +2400,6 @@ public final class CraftServer implements Server {
+ 
+     @Override
+     public CraftScoreboardManager getScoreboardManager() {
+-        io.github.clre20.foliage.compat.ParallelTicks.needWorld(); // Foliage - parallel mode
+         return this.scoreboardManager;
+     }
+ 
+@@ -2478,7 +2477,6 @@ public final class CraftServer implements Server {
+ 
+     @Override
+     public BossBar createBossBar(String title, BarColor color, BarStyle style, BarFlag... flags) {
+-        io.github.clre20.foliage.compat.ParallelTicks.needWorld(); // Foliage - parallel mode
+         return new CraftBossBar(title, color, style, flags);
+     }
+ 
+diff --git a/src/main/java/org/bukkit/craftbukkit/scoreboard/CraftObjective.java b/src/main/java/org/bukkit/craftbukkit/scoreboard/CraftObjective.java
+index f1a8529bac83de33d4a27bde60b83877119443d7..c96ced66a6d458d35c6a52e8c18e02cf54908623 100644
+--- a/src/main/java/org/bukkit/craftbukkit/scoreboard/CraftObjective.java
++++ b/src/main/java/org/bukkit/craftbukkit/scoreboard/CraftObjective.java
+@@ -181,6 +181,7 @@ final class CraftObjective extends CraftScoreboardComponent implements Objective
+ 
+     @Override
+     public void unregister() {
++        CraftScoreboardManager.foliage$beforeRemoval(this.getScoreboard()); // Foliage - parallel mode
+         this.checkState();
+         this.getScoreboard().getHandle().removeObjective(this.objective);
+     }
+diff --git a/src/main/java/org/bukkit/craftbukkit/scoreboard/CraftScoreboardManager.java b/src/main/java/org/bukkit/craftbukkit/scoreboard/CraftScoreboardManager.java
+index 27e8885f51f43c7e1d4737b92cfa41319b9fe88c..441ef4a104ff07e1d57dddf470cc6bcd8556ec36 100644
+--- a/src/main/java/org/bukkit/craftbukkit/scoreboard/CraftScoreboardManager.java
++++ b/src/main/java/org/bukkit/craftbukkit/scoreboard/CraftScoreboardManager.java
+@@ -31,6 +31,16 @@ public final class CraftScoreboardManager implements ScoreboardManager {
+         this.scoreboards.add(this.mainScoreboard);
+     }
+ 
++    // Foliage start - parallel mode: another plugin may be walking the teams or objectives of the main scoreboard in its
++    // region right now, and using a removed one throws. Boards made by a plugin are only used under that plugin's lock.
++    static void foliage$beforeRemoval(final org.bukkit.scoreboard.Scoreboard scoreboard) {
++        final CraftScoreboardManager manager = ((org.bukkit.craftbukkit.CraftServer) org.bukkit.Bukkit.getServer()).getScoreboardManager();
++        if (manager != null && manager.mainScoreboard == scoreboard) {
++            io.github.clre20.foliage.compat.ParallelTicks.needWorld();
++        }
++    }
++    // Foliage end - parallel mode
++
+     @Override
+     public CraftScoreboard getMainScoreboard() {
+         return this.mainScoreboard;
+@@ -43,14 +53,16 @@ public final class CraftScoreboardManager implements ScoreboardManager {
+         CraftScoreboard scoreboard = new CraftScoreboard(new ServerScoreboard(this.server));
+         if (io.papermc.paper.configuration.GlobalConfiguration.get().scoreboards.trackPluginScoreboards) {
+             scoreboard.registeredGlobally = true;
+-            this.scoreboards.add(scoreboard);
++            this.registerScoreboardForVanilla(scoreboard); // Foliage - parallel mode: synchronized
+         }
+         return scoreboard;
+     }
+ 
+     public void registerScoreboardForVanilla(CraftScoreboard scoreboard) {
+         org.spigotmc.AsyncCatcher.catchOp("scoreboard registration");
+-        this.scoreboards.add(scoreboard);
++        synchronized (this.scoreboards) { // Foliage - parallel mode
++            this.scoreboards.add(scoreboard);
++        }
+     }
+ 
+     public CraftScoreboard getPlayerBoard(CraftPlayer player) {
+@@ -75,6 +87,7 @@ public final class CraftScoreboardManager implements ScoreboardManager {
+         ServerPlayer serverPlayer = player.getHandle();
+ 
+         // Old objective tracking
++        synchronized (oldBoard) { // Foliage - parallel mode
+         HashSet<Objective> removed = new HashSet<>();
+         for (net.minecraft.world.scores.DisplaySlot displaySlot : net.minecraft.world.scores.DisplaySlot.values()) { // Paper - clear all display slots
+             Objective objective = oldBoard.getDisplayObjective(displaySlot); // Paper - clear all display slots
+@@ -88,6 +101,7 @@ public final class CraftScoreboardManager implements ScoreboardManager {
+         for (final PlayerTeam team : oldBoard.getPlayerTeams()) {
+             serverPlayer.connection.send(ClientboundSetPlayerTeamPacket.createRemovePacket(team));
+         }
++        } // Foliage - parallel mode
+ 
+         // The above is the reverse of the below method.
+         this.server.getPlayerList().updateEntireScoreboard((ServerScoreboard) newBoard, player.getHandle());
+@@ -100,7 +114,15 @@ public final class CraftScoreboardManager implements ScoreboardManager {
+ 
+     // CraftBukkit method
+     public void forAllObjectives(ObjectiveCriteria criteria, ScoreHolder holder, Consumer<ScoreAccess> consumer) {
+-        for (CraftScoreboard scoreboard : this.scoreboards) {
++        // Foliage start - parallel mode: other regions may add one meanwhile
++        final java.util.List<CraftScoreboard> scoreboards = new java.util.ArrayList<>();
++        synchronized (this.scoreboards) {
++            for (final CraftScoreboard scoreboard : this.scoreboards) {
++                scoreboards.add(scoreboard);
++            }
++        }
++        for (CraftScoreboard scoreboard : scoreboards) {
++            // Foliage end - parallel mode
+             scoreboard.getHandle().forAllObjectives(criteria, holder, consumer);
+         }
+     }
+diff --git a/src/main/java/org/bukkit/craftbukkit/scoreboard/CraftTeam.java b/src/main/java/org/bukkit/craftbukkit/scoreboard/CraftTeam.java
+index 4a1e986231093c64f4dd86986bd9bc853f1a06e2..a8069cfc01bada5dce50c6fc5cdcc10c199b85ef 100644
+--- a/src/main/java/org/bukkit/craftbukkit/scoreboard/CraftTeam.java
++++ b/src/main/java/org/bukkit/craftbukkit/scoreboard/CraftTeam.java
+@@ -202,12 +202,20 @@ final class CraftTeam extends CraftScoreboardComponent implements Team {
+         this.team.setNameTagVisibility(CraftTeam.bukkitToNotch(visibility));
+     }
+ 
++    // Foliage start - parallel mode: other regions may change the team meanwhile
++    private java.util.List<String> foliage$players() {
++        synchronized (this.team.getScoreboard()) {
++            return java.util.List.copyOf(this.team.getPlayers());
++        }
++    }
++    // Foliage end - parallel mode
++
+     @Override
+     public Set<OfflinePlayer> getPlayers() {
+         this.checkState();
+ 
+         ImmutableSet.Builder<OfflinePlayer> players = ImmutableSet.builder();
+-        for (String playerName : this.team.getPlayers()) {
++        for (String playerName : this.foliage$players()) { // Foliage - parallel mode: copy
+             players.add(Bukkit.getOfflinePlayer(playerName));
+         }
+         return players.build();
+@@ -218,7 +226,7 @@ final class CraftTeam extends CraftScoreboardComponent implements Team {
+         this.checkState();
+ 
+         ImmutableSet.Builder<String> entries = ImmutableSet.builder();
+-        for (String playerName : this.team.getPlayers()) {
++        for (String playerName : this.foliage$players()) { // Foliage - parallel mode: copy
+             entries.add(playerName);
+         }
+         return entries.build();
+@@ -228,7 +236,7 @@ final class CraftTeam extends CraftScoreboardComponent implements Team {
+     public int getSize() {
+         this.checkState();
+ 
+-        return this.team.getPlayers().size();
++        return this.foliage$players().size(); // Foliage - parallel mode
+     }
+ 
+     @Override
+@@ -271,12 +279,14 @@ final class CraftTeam extends CraftScoreboardComponent implements Team {
+         Preconditions.checkArgument(entry != null, "Entry cannot be null");
+         this.checkState();
+ 
++        synchronized (this.team.getScoreboard()) { // Foliage - parallel mode
+         if (!this.team.getPlayers().contains(entry)) {
+             return false;
+         }
+ 
+         this.getScoreboard().getHandle().removePlayerFromTeam(entry, this.team);
+         return true;
++        } // Foliage - parallel mode
+     }
+ 
+     @Override
+@@ -289,6 +299,7 @@ final class CraftTeam extends CraftScoreboardComponent implements Team {
+         Preconditions.checkArgument(entries != null, "Entry cannot be null");
+         this.checkState();
+ 
++        synchronized (this.team.getScoreboard()) { // Foliage - parallel mode
+         for (String entry : entries) {
+             if (this.team.getPlayers().contains(entry)) {
+                 ((net.minecraft.server.ServerScoreboard) this.getScoreboard().getHandle()).removePlayersFromTeam(entries, this.team);
+@@ -297,6 +308,7 @@ final class CraftTeam extends CraftScoreboardComponent implements Team {
+         }
+ 
+         return false;
++        } // Foliage - parallel mode
+     }
+ 
+     @Override
+@@ -311,11 +323,14 @@ final class CraftTeam extends CraftScoreboardComponent implements Team {
+         Preconditions.checkArgument(entry != null, "Entry cannot be null");
+         this.checkState();
+ 
+-        return this.team.getPlayers().contains(entry);
++        synchronized (this.team.getScoreboard()) { // Foliage - parallel mode
++            return this.team.getPlayers().contains(entry);
++        }
+     }
+ 
+     @Override
+     public void unregister() {
++        CraftScoreboardManager.foliage$beforeRemoval(this.getScoreboard()); // Foliage - parallel mode
+         this.checkState();
+         this.getScoreboard().getHandle().removePlayerTeam(this.team);
+     }
+@@ -366,7 +381,7 @@ final class CraftTeam extends CraftScoreboardComponent implements Team {
+     public Iterable<? extends Audience> audiences() {
+         this.checkState();
+         List<Audience> audiences = new ArrayList<>();
+-        for (String playerName : this.team.getPlayers()) {
++        for (String playerName : this.foliage$players()) { // Foliage - parallel mode: copy
+             org.bukkit.entity.Player player = Bukkit.getPlayerExact(playerName);
+             if (player != null) {
+                 audiences.add(player);
