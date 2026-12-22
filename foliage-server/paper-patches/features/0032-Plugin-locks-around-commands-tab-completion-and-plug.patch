@@ -1,0 +1,657 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clre20 <167730039+clre20@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 19:59:18 +0800
+Subject: [PATCH] Plugin locks around commands, tab completion and plugin
+ messages; loans for wait cycles
+
+
+diff --git a/src/main/java/io/github/clre20/foliage/compat/ParallelTicks.java b/src/main/java/io/github/clre20/foliage/compat/ParallelTicks.java
+index 816f23236b793855f8b7133e192c07db4006ceeb..f9e1160952dc9f1c58d3101d25eaab8931eaaf73 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/ParallelTicks.java
++++ b/src/main/java/io/github/clre20/foliage/compat/ParallelTicks.java
+@@ -23,9 +23,10 @@ import org.slf4j.Logger;
+  *   takes the write lock, so the global tick still sees a stopped world like Paper's main thread.</li>
+  *   <li><b>Ownership</b> - a cross-region call ({@link RegionContext}) marks the target region as ticking with Folia's
+  *   own {@code tryMarkTicking}, so its owner thread cannot tick it meanwhile; the call waits while another thread holds it.</li>
+- *   <li><b>Cycles</b> - when the holder of the wanted region is itself waiting (for a region or a plugin lock) on this
+- *   thread, it is parked and cannot touch its region until this thread finishes, so the call goes ahead without the
+- *   mark ("borrowed"). A wait longer than {@code bridge-wait-millis} also goes ahead and is counted.</li>
++ *   <li><b>Loans</b> - when the holder of a wanted region or plugin lock is itself waiting (directly or through others)
++ *   on this thread, it is parked, so it lends everything it holds: this thread goes ahead, and the lender stays parked
++ *   until the loan is given back, even if what it waited for becomes free. So only one of the threads of a cycle runs.
++ *   A wait longer than {@code bridge-wait-millis} goes ahead without a loan and is counted.</li>
+  *   <li><b>Stop the world</b> - plugin code running inside a region tick takes every other region before it touches
+  *   server-wide state, and gives them back when its handler returns: calls like dispatchCommand and World.getEntities
+  *   do it themselves ({@link #needWorld}), code with a GLOBAL plan (server internals, scoreboards) before it starts.</li>
+@@ -55,17 +56,31 @@ public final class ParallelTicks {
+     private static final Map<Object, Thread> OWNER = new ConcurrentHashMap<>();
+     private static final Map<Thread, State> STATES = new ConcurrentHashMap<>();
+ 
+-    /** Waiting is published and checked for cycles under this monitor, so of two threads waiting on each other only one goes ahead. */
++    /** Guards waitingFor and lentTo of every thread: a wait begins, ends and lends under it, so of the threads of a cycle only one goes ahead. */
+     private static final Object WAIT_LOCK = new Object();
+ 
+     private static final class State {
+-        volatile Object waitingFor; // a region or a plugin lock
++        Object waitingFor; // a region or a plugin lock; only set while parked in a wait loop
++        final ArrayList<Thread> lentTo = new ArrayList<>(); // threads using what this parked thread holds; it may not go on before they are done
++        final ArrayList<Loan> loans = new ArrayList<>(); // loans to give back at the end of a plugin call
+         int stopFrame; // PluginLocks depth of the call that stopped the world, 0 = not stopped by this thread
+         List<ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData>> stopped; // regions to give back
+         long tickStart;
+     }
+ 
+-    public enum Acquire { MARKED, OWNED, BORROWED, GONE }
++    /** How a region was taken: marked, already owned, not there any more, or taken without a mark after the maximum wait. */
++    public enum Acquire { MARKED, OWNED, TIMEOUT, GONE }
++
++    /** A parked thread's holdings used by the current thread; {@code frame} is the plugin call that gives it back, 0 = given back by the caller. */
++    public static final class Loan {
++        private final State lender;
++        private final int frame;
++
++        private Loan(final State lender, final int frame) {
++            this.lender = lender;
++            this.frame = frame;
++        }
++    }
+ 
+     private ParallelTicks() {
+     }
+@@ -215,26 +230,18 @@ public final class ParallelTicks {
+         OWNER.remove(region, Thread.currentThread());
+     }
+ 
+-    /** Called while waiting for a plugin lock, and with null when the wait ends. */
+-    static void waitingFor(final PluginLocks.OwnedLock lock) {
+-        final State st = state();
+-        synchronized (WAIT_LOCK) {
+-            st.waitingFor = lock;
+-        }
+-    }
+-
+-    /**
+-     * Whether {@code holder} waits (directly or through a chain) for something {@code me} holds. Then it stays parked
+-     * until this thread gives that back, which happens after the call asking here has returned (everything is nested).
+-     */
++    /** Whether {@code holder} is parked until this thread is done (directly or through a chain). Call with WAIT_LOCK held. */
+     private static boolean waitsOn(Thread holder, final Thread me) {
+-        for (int hop = 0; hop < 16 && holder != null; hop++) {
++        for (int hop = 0; hop < 32 && holder != null; hop++) {
+             final State s = STATES.get(holder);
+-            final Object w = s == null ? null : s.waitingFor;
+-            if (w == null) {
+-                return false;
++            if (s == null || s.waitingFor == null) {
++                return false; // running
++            }
++            if (!s.lentTo.isEmpty()) {
++                holder = s.lentTo.getLast();
++            } else {
++                holder = s.waitingFor instanceof PluginLocks.OwnedLock lock ? lock.holder() : OWNER.get(s.waitingFor);
+             }
+-            holder = w instanceof PluginLocks.OwnedLock lock ? lock.holder() : OWNER.get(w); // looked up now: a lock already passed on no longer counts
+             if (holder == me) {
+                 return true;
+             }
+@@ -242,8 +249,41 @@ public final class ParallelTicks {
+         return false;
+     }
+ 
+-    /** Takes a region for a cross-region call. MARKED must be released with {@link #release}. */
+-    public static Acquire acquire(final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> region) {
++    /** One step of a wait, with WAIT_LOCK held and nothing lent: borrow from the holder if it is parked on this thread. */
++    private static Loan tryBorrow(final State st, final Thread holder, final Thread me, final int frame) {
++        if (holder == null || !waitsOn(holder, me)) {
++            return null;
++        }
++        final State lender = STATES.get(holder);
++        lender.lentTo.add(me);
++        st.waitingFor = null;
++        BORROWS.increment();
++        final Loan loan = new Loan(lender, frame);
++        if (frame != 0) {
++            st.loans.add(loan);
++        }
++        return loan;
++    }
++
++    /** Gives a loan back; the lender goes on when nothing of it is lent any more. */
++    public static void giveBack(final Loan loan) {
++        synchronized (WAIT_LOCK) {
++            final int i = loan.lender.lentTo.lastIndexOf(Thread.currentThread());
++            if (i >= 0) {
++                loan.lender.lentTo.remove(i);
++            }
++        }
++    }
++
++    /**
++     * Takes a region for a cross-region call. MARKED must be released with {@link #release}, a {@link Loan} (frame 0)
++     * given back with {@link #giveBack}.
++     */
++    public static Object acquire(final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> region) {
++        return acquire(region, 0);
++    }
++
++    private static Object acquire(final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> region, final int frame) {
+         final Thread me = Thread.currentThread();
+         if (OWNER.get(region) == me) {
+             return Acquire.OWNED;
+@@ -257,43 +297,139 @@ public final class ParallelTicks {
+             return Acquire.GONE;
+         }
+         final State st = state();
+-        final long start = System.nanoTime();
++        final long begin = System.nanoTime();
++        final Patience patience = new Patience(bridgeWaitNanos);
+         BRIDGE_WAITS.increment();
+         try {
+             for (int spin = 0; ; spin++) {
+                 synchronized (WAIT_LOCK) {
+-                    final Thread holder = OWNER.get(region);
+-                    if (holder == me) {
+-                        return Acquire.OWNED;
+-                    }
+-                    if (holder != null && waitsOn(holder, me)) {
+-                        st.waitingFor = null;
+-                        BORROWS.increment();
+-                        return Acquire.BORROWED;
+-                    }
+                     st.waitingFor = region;
++                    if (!st.lentTo.isEmpty()) {
++                        patience.restart(); // another thread uses what this one holds: stay parked
++                    } else {
++                        if (region.tryMarkTicking(() -> false)) {
++                            st.waitingFor = null;
++                            OWNER.put(region, me);
++                            BRIDGES.increment();
++                            return Acquire.MARKED;
++                        }
++                        if (!region.foliage$isTicking()) {
++                            st.waitingFor = null;
++                            return Acquire.GONE;
++                        }
++                        final Thread holder = OWNER.get(region);
++                        final Loan loan = tryBorrow(st, holder, me, frame);
++                        if (loan != null) {
++                            return loan;
++                        }
++                        if (patience.over(holder)) {
++                            st.waitingFor = null;
++                            timedOut(holder);
++                            return Acquire.TIMEOUT;
++                        }
++                    }
+                 }
+                 LockSupport.parkNanos(spin < 50 ? 2_000L : 50_000L);
+-                if (region.tryMarkTicking(() -> false)) {
+-                    OWNER.put(region, me);
+-                    BRIDGES.increment();
+-                    return Acquire.MARKED;
+-                }
+-                if (!region.foliage$isTicking()) {
+-                    return Acquire.GONE;
+-                }
+-                if (System.nanoTime() - start > bridgeWaitNanos) {
+-                    TIMEOUTS.increment();
+-                    if (TIMEOUT_WARNED.compareAndSet(false, true)) {
+-                        LOGGER.warn("平行模式：跨區域呼叫等待超過 {} 毫秒，這次直接執行（之後不再提示，次數見 /foliage plugins）",
+-                            bridgeWaitNanos / 1_000_000L, new Throwable("跨區域呼叫位置"));
++            }
++        } finally {
++            BRIDGE_WAIT_NANOS.add(System.nanoTime() - begin);
++        }
++    }
++
++    private static void timedOut(final Thread holder) {
++        TIMEOUTS.increment();
++        if (TIMEOUT_WARNED.compareAndSet(false, true)) {
++            final Throwable where = new Throwable("跨區域呼叫位置");
++            if (holder != null) {
++                final Throwable other = new Throwable("佔用區域的執行緒 " + holder.getName() + "（" + holder.getState() + "）");
++                other.setStackTrace(holder.getStackTrace());
++                where.addSuppressed(other);
++            }
++            LOGGER.warn("平行模式：跨區域呼叫等待超過 {} 毫秒，這次直接執行（之後不再提示，次數見 /foliage plugins）",
++                bridgeWaitNanos / 1_000_000L, where);
++        }
++    }
++
++    /**
++     * When to give up a wait. A holder that is still executing (a slow handler) is waited for like Paper's main thread
++     * would, up to {@link #HARD_LIMIT_NANOS}; the limit is for a holder that is blocked on something unknown to us.
++     */
++    private static final class Patience {
++        private static final long HARD_LIMIT_NANOS = 15_000_000_000L;
++        private static final long RECHECK_NANOS = 20_000_000L;
++        private final long limit;
++        private long begin = System.nanoTime();
++        private long next;
++        private int blocked;
++
++        Patience(final long limit) {
++            this.limit = limit;
++        }
++
++        /** The waiting thread lent its holdings: that time does not count. */
++        void restart() {
++            this.begin = System.nanoTime();
++            this.next = 0L;
++            this.blocked = 0;
++        }
++
++        boolean over(final Thread holder) {
++            final long waited = System.nanoTime() - this.begin;
++            if (waited <= this.limit || waited < this.next) {
++                return false;
++            }
++            if (waited > Math.max(HARD_LIMIT_NANOS, this.limit)) {
++                return true;
++            }
++            this.next = waited + RECHECK_NANOS;
++            this.blocked = holder != null && holder.getState() == Thread.State.RUNNABLE ? 0 : this.blocked + 1;
++            return this.blocked >= 5;
++        }
++    }
++
++    enum LockResult { LOCKED, BORROWED, TIMEOUT }
++
++    private static final long LOCK_BORROW_DELAY_NANOS = 500_000L;
++
++    /** Already parked for this thread (it holds a loan of it): it cannot go on by itself, so no use in giving it time. */
++    private static boolean lentToMe(final Thread holder, final Thread me) {
++        final State s = holder == null ? null : STATES.get(holder);
++        return s != null && s.lentTo.contains(me);
++    }
++
++    /**
++     * Waits for a contended plugin lock for the plugin call that will run at {@code frame}. A borrowed lock is not held:
++     * its holder stays parked until the call ends. {@code limitNanos} counts only while the holder could go on.
++     * A holder parked on this thread first gets the chance to go on by borrowing from this thread, which is short (one
++     * cross-region call); borrowing the lock instead would keep it parked for the rest of this region's tick.
++     */
++    static LockResult acquireLock(final PluginLocks.OwnedLock lock, final int frame, final long limitNanos) {
++        final Thread me = Thread.currentThread();
++        final State st = state();
++        final Patience patience = new Patience(limitNanos);
++        long begin = System.nanoTime();
++        for (int spin = 0; ; spin++) {
++            synchronized (WAIT_LOCK) {
++                st.waitingFor = lock;
++                if (!st.lentTo.isEmpty()) {
++                    patience.restart();
++                    begin = System.nanoTime();
++                } else {
++                    if (lock.tryLock()) {
++                        st.waitingFor = null;
++                        return LockResult.LOCKED;
++                    }
++                    final Thread holder = lock.holder();
++                    if ((System.nanoTime() - begin > LOCK_BORROW_DELAY_NANOS || lentToMe(holder, me)) && tryBorrow(st, holder, me, frame) != null) {
++                        return LockResult.BORROWED;
++                    }
++                    if (patience.over(holder)) {
++                        st.waitingFor = null;
++                        return LockResult.TIMEOUT;
+                     }
+-                    return Acquire.BORROWED;
+                 }
+             }
+-        } finally {
+-            st.waitingFor = null;
+-            BRIDGE_WAIT_NANOS.add(System.nanoTime() - start);
++            LockSupport.parkNanos(spin < 50 ? 2_000L : 50_000L);
+         }
+     }
+ 
+@@ -323,6 +459,10 @@ public final class ParallelTicks {
+         }
+     }
+ 
++    static boolean isRegionThread() {
++        return TickRegionScheduler.foliage$isTickRunner();
++    }
++
+     /** Takes every region for the plugin call at {@code frame}, until {@link #endFrame}. */
+     static void stopWorld(final int frame) {
+         if (!TickRegionScheduler.foliage$isTickRunner() || isWorldStopped()) {
+@@ -342,19 +482,28 @@ public final class ParallelTicks {
+         st.stopped = new ArrayList<>(all.size());
+         st.stopFrame = frame;
+         for (final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> region : all) {
+-            if (acquire(region) == Acquire.MARKED) {
++            if (acquire(region, frame) == Acquire.MARKED) { // loans are given back at the end of the frame
+                 st.stopped.add(region);
+             }
+         }
+         STOP_NANOS.add(System.nanoTime() - start);
+     }
+ 
+-    /** End of the plugin call at {@code frame}: gives the regions back if this call stopped them. */
++    /** End of the plugin call at {@code frame}: gives back its loans and the regions it stopped. */
+     static void endFrame(final int frame) {
+         final State st = STATES.get(Thread.currentThread());
+-        if (st == null || st.stopFrame == 0 || st.stopFrame != frame) {
++        if (st == null) {
+             return;
+         }
++        if (st.stopFrame == frame && frame != 0) {
++            resume(st);
++        }
++        while (!st.loans.isEmpty() && st.loans.getLast().frame >= frame) {
++            giveBack(st.loans.removeLast());
++        }
++    }
++
++    private static void resume(final State st) {
+         final List<ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData>> held = st.stopped;
+         st.stopFrame = 0;
+         st.stopped = null;
+diff --git a/src/main/java/io/github/clre20/foliage/compat/PluginLocks.java b/src/main/java/io/github/clre20/foliage/compat/PluginLocks.java
+index 064102ae1e503919bfd1dbafcb9780ae03fd0ecc..70cc29944ab2b86bb30d9f7cc121bcdc370d40e1 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/PluginLocks.java
++++ b/src/main/java/io/github/clre20/foliage/compat/PluginLocks.java
+@@ -151,15 +151,7 @@ public final class PluginLocks {
+         if (!enabled || plugin == null || plugin.getPluginMeta().isFoliaSupported()) {
+             return null;
+         }
+-        final String name = plugin.getName();
+-        Resolved r = TASK_PLANS.get(name);
+-        if (r == null) {
+-            r = taskPlan(name);
+-            if (PluginAnalyzer.isFinished()) {
+-                TASK_PLANS.put(name, r);
+-            }
+-        }
+-        return take(name, r, "排程");
++        return enterPlugin(plugin, "排程", true);
+     }
+ 
+     /**
+@@ -170,22 +162,116 @@ public final class PluginLocks {
+         if (!enabled || !ca.spottedleaf.moonrise.common.util.TickThread.isTickThread()) {
+             return null; // placeholders resolved from async threads (chat, TAB) run unlocked, like on Paper
+         }
+-        final Plugin owner = type.getClassLoader() instanceof io.papermc.paper.plugin.provider.classloader.ConfiguredPluginClassLoader loader
+-            ? loader.getPlugin() : null;
++        final Plugin owner = pluginOf(type);
+         if (owner == null) {
+             return take("PlaceholderAPI 外部擴充", EXTERNAL, kind);
+         }
++        return enterPlugin(owner, kind, true);
++    }
++
++    /** Whole-jar locks of the plugin. Without {@code stop} its GLOBAL plan takes the global lock but does not stop the other regions up front. */
++    private static Object enterPlugin(final Plugin owner, final String kind, final boolean stop) {
+         if (owner.getPluginMeta().isFoliaSupported()) {
+             return null;
+         }
+-        Resolved r = TASK_PLANS.get(owner.getName());
++        return take(owner.getName(), jarPlan(owner.getName()), kind, stop);
++    }
++
++    private static Resolved jarPlan(final String name) {
++        Resolved r = TASK_PLANS.get(name);
+         if (r == null) {
+-            r = taskPlan(owner.getName());
++            r = taskPlan(name);
+             if (PluginAnalyzer.isFinished()) {
+-                TASK_PLANS.put(owner.getName(), r);
++                TASK_PLANS.put(name, r);
+             }
+         }
+-        return take(owner.getName(), r, kind);
++        return r;
++    }
++
++    // ---------------------------------------------------------------- commands and plugin messages (parallel mode)
++
++    /** Commands only need locks when several regions tick at once; on the global tick the world already stands still. */
++    private static boolean parallelRegionTick() {
++        return enabled && ParallelTicks.ENABLED && ca.spottedleaf.moonrise.common.util.TickThread.isTickThread()
++            && !ParallelTicks.isWorldStopped();
++    }
++
++    /**
++     * Around a whole command. Bukkit commands lock themselves when they run ({@link #enterCommand(Command)}); brigadier
++     * commands of a plugin take that plugin's locks; vanilla commands (selectors, scoreboards...) stop the other regions.
++     */
++    public static Object enterCommand(final com.mojang.brigadier.ParseResults<net.minecraft.commands.CommandSourceStack> parsed) {
++        if (!parallelRegionTick() || parsed.getContext().getNodes().isEmpty()) {
++            return null;
++        }
++        final com.mojang.brigadier.tree.CommandNode<net.minecraft.commands.CommandSourceStack> root = parsed.getContext().getNodes().getFirst().getNode();
++        // the node registered through the API (a Bukkit or plugin command), if this one mirrors it
++        final com.mojang.brigadier.tree.CommandNode<?> api = root.wrappedCached != null ? root.wrappedCached : root;
++        if (api instanceof io.papermc.paper.command.brigadier.bukkit.BukkitCommandNode) {
++            return null;
++        }
++        final io.papermc.paper.command.brigadier.APICommandMeta meta = api.apiCommandMeta != null ? api.apiCommandMeta : root.apiCommandMeta;
++        Plugin owner = null;
++        if (meta != null && meta.pluginMeta() != null) {
++            owner = org.bukkit.Bukkit.getPluginManager().getPlugin(meta.pluginMeta().getName());
++        }
++        if (owner == null) {
++            final com.mojang.brigadier.Command<?> code = parsed.getContext().getLastChild().getCommand();
++            // "execute ... run <plugin command>": the selectors before it are vanilla, so only a direct command counts
++            if (code != null && parsed.getContext().getChild() == null) {
++                owner = pluginOf(code.getClass());
++            }
++        }
++        return owner == null ? take("原版", EXTERNAL, "指令") : enterPlugin(owner, "指令", true);
++    }
++
++    /** Around the executor of a Bukkit command. */
++    public static Object enterCommand(final org.bukkit.command.Command command) {
++        if (!parallelRegionTick() || command instanceof org.bukkit.craftbukkit.command.VanillaCommandWrapper) {
++            return null; // the wrapped vanilla command comes back through Commands.performCommand
++        }
++        final Plugin owner = ownerOf(command);
++        return owner == null ? take("原版", EXTERNAL, "指令") : enterPlugin(owner, "指令", true);
++    }
++
++    /** Around the tab completer of a Bukkit command. Players trigger it on every key press: never stops the other regions up front. */
++    public static Object enterCompletion(final org.bukkit.command.Command command) {
++        if (!parallelRegionTick()) {
++            return null;
++        }
++        final Plugin owner = ownerOf(command);
++        return owner == null ? null : enterPlugin(owner, "補全", false);
++    }
++
++    /** Around the listeners of one incoming plugin message (sent by clients at will: never stops the other regions up front). */
++    public static Object enterMessage(final String channel) {
++        if (!parallelRegionTick()) {
++            return null;
++        }
++        final TreeSet<String> names = new TreeSet<>();
++        String first = null;
++        boolean global = false;
++        for (final org.bukkit.plugin.messaging.PluginMessageListenerRegistration reg : org.bukkit.Bukkit.getMessenger().getIncomingChannelRegistrations(channel)) {
++            final Plugin plugin = reg.getPlugin();
++            if (plugin.getPluginMeta().isFoliaSupported()) {
++                continue;
++            }
++            final Resolved r = jarPlan(plugin.getName());
++            global |= r.global();
++            names.addAll(java.util.Arrays.asList(r.names()));
++            if (first == null) {
++                first = plugin.getName();
++            }
++        }
++        return first == null ? null : take(first, build(global, names), "訊息", false);
++    }
++
++    private static Plugin ownerOf(final org.bukkit.command.Command command) {
++        return command instanceof org.bukkit.command.PluginIdentifiableCommand p ? p.getPlugin() : pluginOf(command.getClass());
++    }
++
++    private static Plugin pluginOf(final Class<?> type) {
++        return type.getClassLoader() instanceof io.papermc.paper.plugin.provider.classloader.ConfiguredPluginClassLoader loader ? loader.getPlugin() : null;
+     }
+ 
+     private static final Resolved EXTERNAL = new Resolved(true, new ReentrantLock[0], new String[0]);
+@@ -257,6 +343,10 @@ public final class PluginLocks {
+     }
+ 
+     private static Object take(final String plugin, final Resolved r, final String kind) {
++        return take(plugin, r, kind, true);
++    }
++
++    private static Object take(final String plugin, final Resolved r, final String kind, final boolean stop) {
+         CALLS.increment();
+         if (r.global()) {
+             GLOBAL_CALLS.increment();
+@@ -282,7 +372,7 @@ public final class PluginLocks {
+         depth[0]++;
+         LOCKED.increment();
+         // Foliage start - parallel mode: global plans inside a region tick stop every other region first
+-        if (r.global() && ParallelTicks.ENABLED) {
++        if (stop && r.global() && ParallelTicks.ENABLED) {
+             ParallelTicks.stopWorld(depth[0]);
+         }
+         // Foliage end - parallel mode
+@@ -290,7 +380,7 @@ public final class PluginLocks {
+         return all ? r : new Partial(r, globalTaken, mask);
+     }
+ 
+-    /** Locks of a call where a nested lock was skipped. */
++    /** Locks of a call where a lock was borrowed (parallel mode) or skipped. */
+     private record Partial(Resolved r, boolean global, long mask) {
+     }
+ 
+@@ -308,26 +398,15 @@ public final class PluginLocks {
+         }
+         CONTENDED.increment();
+         final long start = System.nanoTime();
+-        // Foliage start - parallel mode: wait in short steps and publish whom we wait for (cycle detection)
+-        if (ParallelTicks.ENABLED && lock instanceof OwnedLock owned) {
+-            final long limit = nested ? nestedWaitMillis * 1_000_000L : Long.MAX_VALUE;
+-            try {
+-                while (true) {
+-                    ParallelTicks.waitingFor(owned);
+-                    if (lock.tryLock(1L, TimeUnit.MILLISECONDS)) {
+-                        return true;
+-                    }
+-                    if (System.nanoTime() - start > limit) {
+-                        break;
+-                    }
+-                }
+-            } catch (final InterruptedException e) {
+-                Thread.currentThread().interrupt();
+-            } finally {
+-                ParallelTicks.waitingFor(null);
+-                WAIT_NANOS.add(System.nanoTime() - start);
++        // Foliage start - parallel mode: cycles with other threads are solved by loans, so a timeout is only the last resort
++        if (ParallelTicks.ENABLED && ParallelTicks.isRegionThread() && lock instanceof OwnedLock owned) {
++            final long limit = nested ? Math.max(nestedWaitMillis * 1_000_000L, ParallelTicks.bridgeWaitNanos) : Long.MAX_VALUE;
++            final ParallelTicks.LockResult got = ParallelTicks.acquireLock(owned, DEPTH.get()[0] + 1, limit);
++            WAIT_NANOS.add(System.nanoTime() - start);
++            if (got == ParallelTicks.LockResult.TIMEOUT) {
++                return skipped(plugin);
+             }
+-            return skipped(plugin);
++            return got == ParallelTicks.LockResult.LOCKED; // a borrowed lock is not unlocked at the end
+         }
+         // Foliage end - parallel mode
+         try {
+diff --git a/src/main/java/io/github/clre20/foliage/compat/RegionContext.java b/src/main/java/io/github/clre20/foliage/compat/RegionContext.java
+index 042fa929392927d0acefe6e7d37c6e3851abff4c..5fde82931a232a76b122152e7e9bd8f40aa165ae 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/RegionContext.java
++++ b/src/main/java/io/github/clre20/foliage/compat/RegionContext.java
+@@ -209,11 +209,13 @@ public final class RegionContext {
+         // Foliage start - parallel mode: take the region from its tick thread first
+         if (ParallelTicks.ENABLED && TickRegionScheduler.foliage$isTickRunner()) {
+             for (int attempt = 0; ; attempt++) {
+-                final ParallelTicks.Acquire got = ParallelTicks.acquire(target);
++                final Object got = ParallelTicks.acquire(target);
+                 if (got != ParallelTicks.Acquire.GONE) {
+                     final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> previous =
+                         TickRegionScheduler.swapTickingRegion(target);
+-                    return got == ParallelTicks.Acquire.MARKED ? new Held(previous, target) : (previous == null ? NO_REGION : previous);
++                    return got == ParallelTicks.Acquire.MARKED ? new Held(previous, target, null)
++                        : got instanceof ParallelTicks.Loan loan ? new Held(previous, null, loan)
++                        : (previous == null ? NO_REGION : previous);
+                 }
+                 // merged or split meanwhile: look the chunk up again
+                 target = level.regioniser.getRegionAtUnsynchronised(chunkX, chunkZ);
+@@ -229,9 +231,10 @@ public final class RegionContext {
+     }
+ 
+     // Foliage start - parallel mode
+-    /** A region marked for the call; given back on exit. */
++    /** A region marked for the call, or borrowed from the parked thread that holds it; given back on exit. */
+     private record Held(ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> previous,
+-                        ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> region) {
++                        ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> region,
++                        ParallelTicks.Loan loan) {
+     }
+ 
+     /** Enters a known region (chunk loads waiting on the region's task queue). */
+@@ -240,13 +243,15 @@ public final class RegionContext {
+             return NONE;
+         }
+         if (ParallelTicks.ENABLED && TickRegionScheduler.foliage$isTickRunner()) {
+-            final ParallelTicks.Acquire got = ParallelTicks.acquire(target);
++            final Object got = ParallelTicks.acquire(target);
+             if (got == ParallelTicks.Acquire.GONE) {
+                 return NONE;
+             }
+             final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> previous =
+                 TickRegionScheduler.swapTickingRegion(target);
+-            return got == ParallelTicks.Acquire.MARKED ? new Held(previous, target) : (previous == null ? NO_REGION : previous);
++            return got == ParallelTicks.Acquire.MARKED ? new Held(previous, target, null)
++                        : got instanceof ParallelTicks.Loan loan ? new Held(previous, null, loan)
++                        : (previous == null ? NO_REGION : previous);
+         }
+         final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> previous =
+             TickRegionScheduler.swapTickingRegion(target);
+@@ -262,7 +267,11 @@ public final class RegionContext {
+         // Foliage start - parallel mode
+         if (token instanceof Held held) {
+             TickRegionScheduler.swapTickingRegion(held.previous());
+-            ParallelTicks.release(held.region());
++            if (held.loan() != null) {
++                ParallelTicks.giveBack(held.loan());
++            } else {
++                ParallelTicks.release(held.region());
++            }
+             return;
+         }
+         // Foliage end - parallel mode
+diff --git a/src/main/java/io/papermc/paper/command/brigadier/bukkit/BukkitCommandNode.java b/src/main/java/io/papermc/paper/command/brigadier/bukkit/BukkitCommandNode.java
+index 5c52b1563d20d7e977a5bb958c18b19dec5c365a..d57596d84a15847d1dd557eeb3aaa74863a9393a 100644
+--- a/src/main/java/io/papermc/paper/command/brigadier/bukkit/BukkitCommandNode.java
++++ b/src/main/java/io/papermc/paper/command/brigadier/bukkit/BukkitCommandNode.java
+@@ -80,7 +80,14 @@ public class BukkitCommandNode extends LiteralCommandNode<CommandSourceStack> {
+             String[] args = org.apache.commons.lang3.StringUtils.split(content, ' '); // fix adjacent spaces (from console/plugins) causing empty array elements
+ 
+             // Note: we don't return the result of target.execute as thats success / failure, we return handled (true) or not handled (false)
+-            this.command.execute(sender, this.literal, Arrays.copyOfRange(args, 1, args.length));
++            // Foliage start - parallel mode: the plugin's locks around its command
++            final Object foliage$locks = io.github.clre20.foliage.compat.PluginLocks.enterCommand(this.command);
++            try {
++                this.command.execute(sender, this.literal, Arrays.copyOfRange(args, 1, args.length));
++            } finally {
++                io.github.clre20.foliage.compat.PluginLocks.exit(foliage$locks);
++            }
++            // Foliage end - parallel mode
+ 
+             // return true as command was handled
+             return 1;
+@@ -105,11 +112,14 @@ public class BukkitCommandNode extends LiteralCommandNode<CommandSourceStack> {
+ 
+             List<String> results = null;
+             Location pos = context.getSource().getLocation();
++            final Object foliage$locks = io.github.clre20.foliage.compat.PluginLocks.enterCompletion(this.command); // Foliage - parallel mode
+             try {
+                 results = this.command.tabComplete(sender, this.literal, args, pos.clone());
+             } catch (CommandException ex) {
+                 sender.sendMessage(Component.text("An internal error occurred while attempting to tab-complete this command", NamedTextColor.RED));
+                 Bukkit.getServer().getLogger().log(Level.SEVERE, "Exception when " + sender.getName() + " attempted to tab complete " + builder.getRemaining(), ex);
++            } finally {
++                io.github.clre20.foliage.compat.PluginLocks.exit(foliage$locks); // Foliage - parallel mode
+             }
+ 
+             if (sender instanceof final Player player) {

@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clre20 <167730039+clre20@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 19:59:18 +0800
+Subject: [PATCH] Plugin locks around commands and plugin messages
+
+
+diff --git a/net/minecraft/commands/Commands.java b/net/minecraft/commands/Commands.java
+index 9ef9139941ca55ac585ba2cc50a3af6fb63411c7..4a5200e09f174fd9eded35a3e2169caf37af3aeb 100644
+--- a/net/minecraft/commands/Commands.java
++++ b/net/minecraft/commands/Commands.java
+@@ -382,6 +382,7 @@ public class Commands {
+         CommandSourceStack sender = command.getContext().getSource();
+         Profiler.get().push(() -> "/" + commandString);
+         ContextChain<CommandSourceStack> commandChain = finishParsing(command, commandString, sender);
++        final Object foliage$locks = commandChain == null ? null : io.github.clre20.foliage.compat.PluginLocks.enterCommand(command); // Foliage - parallel mode
+ 
+         try {
+             if (commandChain != null) {
+@@ -416,6 +417,7 @@ public class Commands {
+                 LOGGER.error("'/{}' threw an exception", commandString, e);
+             }
+         } finally {
++            io.github.clre20.foliage.compat.PluginLocks.exit(foliage$locks); // Foliage - parallel mode
+             Profiler.get().pop();
+         }
+     }
+diff --git a/net/minecraft/server/network/ServerCommonPacketListenerImpl.java b/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
+index 010180899d69d0457dcc9feee4f1c062c5354995..54bed5f6eff657bb02b2ea214ee46e4669dd07d0 100644
+--- a/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
++++ b/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
+@@ -176,7 +176,14 @@ public abstract class ServerCommonPacketListenerImpl implements ServerCommonPack
+                 this.clientBrand = new net.minecraft.network.FriendlyByteBuf(io.netty.buffer.Unpooled.wrappedBuffer(data)).readUtf(256);
+             }
+ 
+-            this.cserver.getMessenger().dispatchIncomingMessage(paperConnection(), identifier.toString(), data);
++            // Foliage start - parallel mode: the listening plugins' locks
++            final Object foliage$locks = io.github.clre20.foliage.compat.PluginLocks.enterMessage(identifier.toString());
++            try {
++                this.cserver.getMessenger().dispatchIncomingMessage(paperConnection(), identifier.toString(), data);
++            } finally {
++                io.github.clre20.foliage.compat.PluginLocks.exit(foliage$locks);
++            }
++            // Foliage end - parallel mode
+         } catch (final Exception e) {
+             LOGGER.error("Couldn't handle custom payload on channel {}", identifier, e);
+             this.disconnect(Component.literal("Invalid custom payload payload!"), io.papermc.paper.connection.DisconnectionReason.INVALID_PAYLOAD); // Paper - kick event cause
