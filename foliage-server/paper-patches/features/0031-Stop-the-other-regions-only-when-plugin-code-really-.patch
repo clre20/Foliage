@@ -1,0 +1,584 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clre20 <167730039+clre20@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:41:16 +0800
+Subject: [PATCH] Stop the other regions only when plugin code really makes a
+ server-wide call; atomic wait cycle check
+
+
+diff --git a/src/main/java/io/github/clre20/foliage/compat/ParallelTicks.java b/src/main/java/io/github/clre20/foliage/compat/ParallelTicks.java
+index ae817e7b4ec59f3da9e6580c7d4e1601e679e601..816f23236b793855f8b7133e192c07db4006ceeb 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/ParallelTicks.java
++++ b/src/main/java/io/github/clre20/foliage/compat/ParallelTicks.java
+@@ -26,8 +26,9 @@ import org.slf4j.Logger;
+  *   <li><b>Cycles</b> - when the holder of the wanted region is itself waiting (for a region or a plugin lock) on this
+  *   thread, it is parked and cannot touch its region until this thread finishes, so the call goes ahead without the
+  *   mark ("borrowed"). A wait longer than {@code bridge-wait-millis} also goes ahead and is counted.</li>
+- *   <li><b>Stop the world</b> - plugin code whose plan is GLOBAL (walks every entity, global data) running inside a
+- *   region tick first takes every other region.</li>
++ *   <li><b>Stop the world</b> - plugin code running inside a region tick takes every other region before it touches
++ *   server-wide state, and gives them back when its handler returns: calls like dispatchCommand and World.getEntities
++ *   do it themselves ({@link #needWorld}), code with a GLOBAL plan (server internals, scoreboards) before it starts.</li>
+  * </ul>
+  */
+ public final class ParallelTicks {
+@@ -54,10 +55,13 @@ public final class ParallelTicks {
+     private static final Map<Object, Thread> OWNER = new ConcurrentHashMap<>();
+     private static final Map<Thread, State> STATES = new ConcurrentHashMap<>();
+ 
+-    /** What a thread waits for: a region or a thread (the holder of a plugin lock). */
++    /** Waiting is published and checked for cycles under this monitor, so of two threads waiting on each other only one goes ahead. */
++    private static final Object WAIT_LOCK = new Object();
++
+     private static final class State {
+-        volatile Object waitingFor;
+-        int stopDepth;
++        volatile Object waitingFor; // a region or a plugin lock
++        int stopFrame; // PluginLocks depth of the call that stopped the world, 0 = not stopped by this thread
++        List<ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData>> stopped; // regions to give back
+         long tickStart;
+     }
+ 
+@@ -211,12 +215,18 @@ public final class ParallelTicks {
+         OWNER.remove(region, Thread.currentThread());
+     }
+ 
+-    /** Called while waiting for a plugin lock: the lock's holder, or null when the wait ends. */
+-    public static void waitingFor(final Thread holder) {
+-        state().waitingFor = holder;
++    /** Called while waiting for a plugin lock, and with null when the wait ends. */
++    static void waitingFor(final PluginLocks.OwnedLock lock) {
++        final State st = state();
++        synchronized (WAIT_LOCK) {
++            st.waitingFor = lock;
++        }
+     }
+ 
+-    /** Whether {@code holder} waits (directly or through a chain) for something {@code me} holds. */
++    /**
++     * Whether {@code holder} waits (directly or through a chain) for something {@code me} holds. Then it stays parked
++     * until this thread gives that back, which happens after the call asking here has returned (everything is nested).
++     */
+     private static boolean waitsOn(Thread holder, final Thread me) {
+         for (int hop = 0; hop < 16 && holder != null; hop++) {
+             final State s = STATES.get(holder);
+@@ -224,7 +234,7 @@ public final class ParallelTicks {
+             if (w == null) {
+                 return false;
+             }
+-            holder = w instanceof Thread t ? t : OWNER.get(w);
++            holder = w instanceof PluginLocks.OwnedLock lock ? lock.holder() : OWNER.get(w); // looked up now: a lock already passed on no longer counts
+             if (holder == me) {
+                 return true;
+             }
+@@ -251,15 +261,18 @@ public final class ParallelTicks {
+         BRIDGE_WAITS.increment();
+         try {
+             for (int spin = 0; ; spin++) {
+-                final Thread holder = OWNER.get(region);
+-                if (holder == me) {
+-                    return Acquire.OWNED;
+-                }
+-                if (holder != null && waitsOn(holder, me)) {
+-                    BORROWS.increment();
+-                    return Acquire.BORROWED;
++                synchronized (WAIT_LOCK) {
++                    final Thread holder = OWNER.get(region);
++                    if (holder == me) {
++                        return Acquire.OWNED;
++                    }
++                    if (holder != null && waitsOn(holder, me)) {
++                        st.waitingFor = null;
++                        BORROWS.increment();
++                        return Acquire.BORROWED;
++                    }
++                    st.waitingFor = region;
+                 }
+-                st.waitingFor = region;
+                 LockSupport.parkNanos(spin < 50 ? 2_000L : 50_000L);
+                 if (region.tryMarkTicking(() -> false)) {
+                     OWNER.put(region, me);
+@@ -285,6 +298,11 @@ public final class ParallelTicks {
+     }
+ 
+     public static void release(final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> region) {
++        final State st = state();
++        if (st.stopFrame != 0) {
++            st.stopped.add(region); // the world was stopped during this call: the region stays stopped with the others
++            return;
++        }
+         OWNER.remove(region);
+         region.markNotTicking();
+     }
+@@ -292,17 +310,27 @@ public final class ParallelTicks {
+     // ---------------------------------------------------------------- stop the world
+ 
+     /**
+-     * Takes every region for plugin code with a GLOBAL plan running inside a region tick. Returns the regions to give
+-     * back with {@link #resume}, or null when nothing was taken.
++     * Start of a server-wide Bukkit call (dispatchCommand, World.getEntities, world time...). Called by plugin code
++     * inside a region tick it stops the other regions until the plugin's handler returns; does nothing anywhere else.
+      */
+-    public static Object stopWorld() {
+-        if (!ENABLED || !TickRegionScheduler.foliage$isTickRunner() || isWorldStopped()) {
+-            return null;
++    public static void needWorld() {
++        if (!ENABLED) {
++            return;
++        }
++        final int frame = PluginLocks.depth();
++        if (frame != 0) {
++            stopWorld(frame);
++        }
++    }
++
++    /** Takes every region for the plugin call at {@code frame}, until {@link #endFrame}. */
++    static void stopWorld(final int frame) {
++        if (!TickRegionScheduler.foliage$isTickRunner() || isWorldStopped()) {
++            return;
+         }
+         final State st = state();
+-        if (st.stopDepth > 0) {
+-            st.stopDepth++;
+-            return st; // nested: already stopped
++        if (st.stopFrame != 0) {
++            return; // an outer call already stopped it
+         }
+         final long start = System.nanoTime();
+         STOPS.increment();
+@@ -311,29 +339,25 @@ public final class ParallelTicks {
+             level.regioniser.computeForAllRegionsUnsynchronised(all::add);
+         }
+         all.sort((a, b) -> Long.compare(a.id, b.id));
+-        final List<ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData>> held = new ArrayList<>(all.size());
++        st.stopped = new ArrayList<>(all.size());
++        st.stopFrame = frame;
+         for (final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> region : all) {
+             if (acquire(region) == Acquire.MARKED) {
+-                held.add(region);
++                st.stopped.add(region);
+             }
+         }
+-        st.stopDepth = 1;
+         STOP_NANOS.add(System.nanoTime() - start);
+-        return held;
+     }
+ 
+-    @SuppressWarnings("unchecked")
+-    public static void resume(final Object token) {
+-        if (token == null) {
+-            return;
+-        }
+-        final State st = state();
+-        if (--st.stopDepth > 0 || token instanceof State) {
++    /** End of the plugin call at {@code frame}: gives the regions back if this call stopped them. */
++    static void endFrame(final int frame) {
++        final State st = STATES.get(Thread.currentThread());
++        if (st == null || st.stopFrame == 0 || st.stopFrame != frame) {
+             return;
+         }
+-        st.stopDepth = 0;
+-        final List<ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData>> held =
+-            (List<ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData>>) token;
++        final List<ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData>> held = st.stopped;
++        st.stopFrame = 0;
++        st.stopped = null;
+         for (int i = held.size() - 1; i >= 0; i--) {
+             release(held.get(i));
+         }
+diff --git a/src/main/java/io/github/clre20/foliage/compat/PluginAnalyzer.java b/src/main/java/io/github/clre20/foliage/compat/PluginAnalyzer.java
+index 5cefe36f56a03052515ff31745b71c522ca2543a..3fdff67c7d76c481d6de2bb1ce76ca38b2271be9 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/PluginAnalyzer.java
++++ b/src/main/java/io/github/clre20/foliage/compat/PluginAnalyzer.java
+@@ -46,7 +46,7 @@ import org.slf4j.Logger;
+ public final class PluginAnalyzer {
+ 
+     private static final Logger LOGGER = LogUtils.getClassLogger();
+-    private static final int FORMAT = 6;
++    private static final int FORMAT = 7;
+     public static final Path DIR = Path.of("foliage", "analysis");
+ 
+     public enum Kind {
+@@ -66,6 +66,8 @@ public final class PluginAnalyzer {
+         NONE("不需鎖（插件已支援 Folia）"),
+         PLUGIN("自己的插件鎖"),
+         MULTI("自己＋被呼叫插件的鎖"),
++        /** Reaches server-wide calls (dispatchCommand, World.getEntities...) that stop the other regions themselves when really called. */
++        LAZY("用到才停其他區域"),
+         GLOBAL("全域鎖");
+ 
+         public final String label;
+@@ -111,6 +113,8 @@ public final class PluginAnalyzer {
+          * plus every plugin the jar calls into.
+          */
+         public boolean taskGlobal = true;
++        /** The jar reaches calls that stop the other regions when really used. */
++        public boolean taskLazy;
+         public String taskReason = "";
+         public final TreeSet<String> taskPlugins = new TreeSet<>();
+ 
+@@ -147,6 +151,7 @@ public final class PluginAnalyzer {
+             }
+             final Map<Plan, Integer> c = this.planCounts();
+             out.add("事件處理：" + Plan.PLUGIN.label + " " + c.get(Plan.PLUGIN) + "｜" + Plan.MULTI.label + " " + c.get(Plan.MULTI)
++                + "｜" + Plan.LAZY.label + " " + c.get(Plan.LAZY)
+                 + "｜" + Plan.GLOBAL.label + " " + c.get(Plan.GLOBAL));
+             final TreeMap<String, Integer> why = new TreeMap<>();
+             for (final Handler h : this.handlers) {
+@@ -468,9 +473,14 @@ public final class PluginAnalyzer {
+         "setWeatherDuration", "setThunderDuration", "setClearWeatherDuration", "setGameRule", "setGameRuleValue", "setDifficulty"
+     );
+ 
+-    private static boolean globalData(final String owner, final String name) {
+-        return owner.startsWith("org/bukkit/scoreboard/") || owner.startsWith("org/bukkit/boss/")
+-            || (GLOBAL_OWNERS.contains(owner) && GLOBAL_DATA_METHODS.contains(name));
++    /** Methods on objects that belong to no region and cannot stop the world themselves. */
++    private static boolean globalObject(final String owner) {
++        return owner.startsWith("org/bukkit/scoreboard/") || owner.startsWith("org/bukkit/boss/");
++    }
++
++    /** Calls whose implementation starts with {@link ParallelTicks#needWorld()}. */
++    private static boolean lazyCall(final String owner, final String name) {
++        return GLOBAL_OWNERS.contains(owner) && (GLOBAL_METHODS.contains(name) || GLOBAL_DATA_METHODS.contains(name));
+     }
+ 
+     private static final Set<String> SNAPSHOT_METHODS = Set.of("getOnlinePlayers", "getWorlds", "getOfflinePlayers", "getPlayers");
+@@ -492,7 +502,8 @@ public final class PluginAnalyzer {
+     /** One method of the jar being analysed: what it calls and what it touches directly. */
+     private static final class MethodInfo {
+         final List<String[]> calls = new ArrayList<>(); // {owner, name, desc}
+-        String global; // first global call (e.g. "Bukkit.getOnlinePlayers"), null if none
++        String global; // first call into scoreboard or boss bar objects, null if none
++        String lazy; // first server-wide call that stops the world on its own (e.g. "Bukkit.dispatchCommand"), null if none
+         String internal; // first server-internal class used, null if none
+         String snapshot; // first snapshot read (e.g. "Bukkit.getOnlinePlayers"), null if none
+         final TreeSet<String> foreign = new TreeSet<>(); // other plugins whose classes are called
+@@ -584,7 +595,13 @@ public final class PluginAnalyzer {
+ 
+                     @Override
+                     public void visitMethodInsn(final int opcode, final String mOwner, final String mName, final String mDesc, final boolean itf) {
+-                        if ((GLOBAL_OWNERS.contains(mOwner) && GLOBAL_METHODS.contains(mName)) || globalData(mOwner, mName)) {
++                        if (lazyCall(mOwner, mName)) {
++                            r.globalWorldCalls++;
++                            add(r.globalExamples, simple(mOwner) + "." + mName);
++                            if (info.lazy == null) {
++                                info.lazy = simple(mOwner) + "." + mName;
++                            }
++                        } else if (globalObject(mOwner)) {
+                             r.globalWorldCalls++;
+                             add(r.globalExamples, simple(mOwner) + "." + mName);
+                             if (info.global == null) {
+@@ -696,13 +713,20 @@ public final class PluginAnalyzer {
+         // whole-jar plan for scheduler tasks and executor-registered listeners
+         r.taskPlugins.clear();
+         r.taskGlobal = false;
++        r.taskLazy = false;
+         r.taskReason = "";
+         if (!r.foliaSupported) {
+             final Set<String> foreignClasses = new java.util.HashSet<>();
+             for (final MethodInfo m : model.methods.values()) {
+                 if (!r.taskGlobal && (m.global != null || m.internal != null)) {
+                     r.taskGlobal = true;
+-                    r.taskReason = m.global != null ? "走訪整台伺服器（" + m.global + "）" : "使用伺服器內部（" + m.internal + "）";
++                    r.taskReason = m.global != null ? "使用全域物件（" + m.global + "）" : "使用伺服器內部（" + m.internal + "）";
++                }
++                if (!r.taskLazy && m.lazy != null) {
++                    r.taskLazy = true;
++                    if (!r.taskGlobal) {
++                        r.taskReason = "用到才停其他區域（" + m.lazy + "）";
++                    }
+                 }
+                 r.taskPlugins.addAll(m.foreign);
+                 foreignClasses.addAll(m.foreignClasses);
+@@ -801,6 +825,7 @@ public final class PluginAnalyzer {
+             }
+         }
+         String global = null;
++        String lazy = null;
+         String internal = null;
+         String snapshot = null;
+         boolean capped = false;
+@@ -813,6 +838,9 @@ public final class PluginAnalyzer {
+             if (global == null && m.global != null) {
+                 global = m.global;
+             }
++            if (lazy == null && m.lazy != null) {
++                lazy = m.lazy;
++            }
+             if (internal == null && m.internal != null) {
+                 internal = m.internal;
+             }
+@@ -851,7 +879,10 @@ public final class PluginAnalyzer {
+             out.reason = "呼叫範圍超過 " + MAX_REACH + " 個方法";
+         } else if (global != null || internal != null) {
+             out.plan = Plan.GLOBAL;
+-            out.reason = global != null ? "走訪整台伺服器（" + global + "）" : "使用伺服器內部（" + internal + "）";
++            out.reason = global != null ? "使用全域物件（" + global + "）" : "使用伺服器內部（" + internal + "）";
++        } else if (lazy != null) {
++            out.plan = Plan.LAZY;
++            out.reason = "用到才停其他區域（" + lazy + "）" + (out.plugins.isEmpty() ? "" : "；呼叫其他插件（" + String.join("、", out.plugins) + "）");
+         } else if (!out.plugins.isEmpty()) {
+             out.plan = Plan.MULTI;
+             out.reason = "呼叫其他插件（" + String.join("、", out.plugins) + "）" + (snapshot != null ? "；讀取 " + snapshot : "");
+@@ -955,7 +986,7 @@ public final class PluginAnalyzer {
+             ev.append(e.getKey()).append(':').append(e.getValue());
+         }
+         sb.append("events=").append(ev).append('\n');
+-        sb.append("task=").append(r.taskGlobal ? "GLOBAL" : "PLUGIN").append('|').append(field(String.join(",", r.taskPlugins)))
++        sb.append("task=").append(r.taskGlobal ? "GLOBAL" : r.taskLazy ? "LAZY" : "PLUGIN").append('|').append(field(String.join(",", r.taskPlugins)))
+             .append('|').append(field(r.taskReason)).append('\n');
+         for (final Handler h : r.handlers) {
+             sb.append("handler=").append(h.plan.name()).append('|').append(field(h.listener)).append('|').append(field(h.method)).append('|')
+@@ -1040,6 +1071,7 @@ public final class PluginAnalyzer {
+                 return null; // older cache without the task plan: analyse again
+             }
+             r.taskGlobal = "GLOBAL".equals(taskLine[0][0]);
++            r.taskLazy = "LAZY".equals(taskLine[0][0]);
+             split(taskLine[0][1], r.taskPlugins);
+             r.taskReason = taskLine[0][2];
+             final String ev = m.get("events");
+diff --git a/src/main/java/io/github/clre20/foliage/compat/PluginLocks.java b/src/main/java/io/github/clre20/foliage/compat/PluginLocks.java
+index f6796c4eb0a8d03dfde542d3d20078e82e48a212..064102ae1e503919bfd1dbafcb9780ae03fd0ecc 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/PluginLocks.java
++++ b/src/main/java/io/github/clre20/foliage/compat/PluginLocks.java
+@@ -100,8 +100,13 @@ public final class PluginLocks {
+     private PluginLocks() {
+     }
+ 
++    /** How deep the current thread is inside locked plugin code; 0 outside of it. */
++    static int depth() {
++        return DEPTH.get()[0];
++    }
++
+     /** ReentrantLock that tells who holds it (parallel mode: cycle detection, see {@link ParallelTicks}). */
+-    private static final class OwnedLock extends ReentrantLock {
++    static final class OwnedLock extends ReentrantLock {
+         Thread holder() {
+             return this.getOwner();
+         }
+@@ -278,20 +283,13 @@ public final class PluginLocks {
+         LOCKED.increment();
+         // Foliage start - parallel mode: global plans inside a region tick stop every other region first
+         if (r.global() && ParallelTicks.ENABLED) {
+-            final Object stopped = ParallelTicks.stopWorld();
+-            if (stopped != null) {
+-                return new Stopped(all ? r : new Partial(r, globalTaken, mask), stopped);
+-            }
++            ParallelTicks.stopWorld(depth[0]);
+         }
+         // Foliage end - parallel mode
+         // the common case returns the shared plan itself: no allocation per call
+         return all ? r : new Partial(r, globalTaken, mask);
+     }
+ 
+-    /** Locks of a call that also stopped the other regions (parallel mode). */
+-    private record Stopped(Object locks, Object regions) {
+-    }
+-
+     /** Locks of a call where a nested lock was skipped. */
+     private record Partial(Resolved r, boolean global, long mask) {
+     }
+@@ -315,7 +313,7 @@ public final class PluginLocks {
+             final long limit = nested ? nestedWaitMillis * 1_000_000L : Long.MAX_VALUE;
+             try {
+                 while (true) {
+-                    ParallelTicks.waitingFor(owned.holder());
++                    ParallelTicks.waitingFor(owned);
+                     if (lock.tryLock(1L, TimeUnit.MILLISECONDS)) {
+                         return true;
+                     }
+@@ -356,14 +354,13 @@ public final class PluginLocks {
+         return false;
+     }
+ 
+-    public static void exit(Object token) {
++    public static void exit(final Object token) {
+         if (token == null) {
+             return;
+         }
+         // Foliage start - parallel mode
+-        if (token instanceof Stopped stopped) {
+-            ParallelTicks.resume(stopped.regions());
+-            token = stopped.locks();
++        if (ParallelTicks.ENABLED) {
++            ParallelTicks.endFrame(DEPTH.get()[0]); // gives back the regions this call stopped
+         }
+         // Foliage end - parallel mode
+         final Resolved r;
+diff --git a/src/main/java/org/bukkit/craftbukkit/CraftRegionAccessor.java b/src/main/java/org/bukkit/craftbukkit/CraftRegionAccessor.java
+index 124420f4adf0bd27e9b84b81f9d5e10eeab2d7e0..90ebb391f7fc4dd5499ac58567b0a587b3b5b9ba 100644
+--- a/src/main/java/org/bukkit/craftbukkit/CraftRegionAccessor.java
++++ b/src/main/java/org/bukkit/craftbukkit/CraftRegionAccessor.java
+@@ -178,6 +178,7 @@ public abstract class CraftRegionAccessor implements RegionAccessor {
+ 
+     @Override
+     public List<Entity> getEntities() {
++        io.github.clre20.foliage.compat.ParallelTicks.needWorld(); // Foliage - parallel mode
+         List<Entity> list = new ArrayList<>();
+ 
+         this.getNMSEntities().forEach(entity -> {
+@@ -194,6 +195,7 @@ public abstract class CraftRegionAccessor implements RegionAccessor {
+ 
+     @Override
+     public List<LivingEntity> getLivingEntities() {
++        io.github.clre20.foliage.compat.ParallelTicks.needWorld(); // Foliage - parallel mode
+         List<LivingEntity> list = new ArrayList<>();
+ 
+         this.getNMSEntities().forEach(entity -> {
+@@ -211,6 +213,7 @@ public abstract class CraftRegionAccessor implements RegionAccessor {
+     @Override
+     @SuppressWarnings("unchecked")
+     public <T extends Entity> Collection<T> getEntitiesByClass(Class<T> clazz) {
++        io.github.clre20.foliage.compat.ParallelTicks.needWorld(); // Foliage - parallel mode
+         Collection<T> list = new ArrayList<T>();
+ 
+         this.getNMSEntities().forEach(entity -> {
+@@ -232,6 +235,7 @@ public abstract class CraftRegionAccessor implements RegionAccessor {
+ 
+     @Override
+     public Collection<Entity> getEntitiesByClasses(Class<?>... classes) {
++        io.github.clre20.foliage.compat.ParallelTicks.needWorld(); // Foliage - parallel mode
+         Collection<Entity> list = new ArrayList<>();
+ 
+         this.getNMSEntities().forEach(entity -> {
+diff --git a/src/main/java/org/bukkit/craftbukkit/CraftServer.java b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
+index 3aa19bfc085215196edd03b112c25fad0a05dd23..02d87a94fcff2e485346fb15e08cf6a749fc153a 100644
+--- a/src/main/java/org/bukkit/craftbukkit/CraftServer.java
++++ b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
+@@ -919,6 +919,7 @@ public final class CraftServer implements Server {
+ 
+     @Override
+     public boolean dispatchCommand(CommandSender rawSender, String commandLine) {
++        io.github.clre20.foliage.compat.ParallelTicks.needWorld(); // Foliage - parallel mode
+         Preconditions.checkArgument(rawSender != null, "sender cannot be null");
+         Preconditions.checkArgument(commandLine != null, "commandLine cannot be null");
+         org.spigotmc.AsyncCatcher.catchOp("Command Dispatched Async: " + commandLine); // Spigot // Paper - Include command in error message
+@@ -2399,6 +2400,7 @@ public final class CraftServer implements Server {
+ 
+     @Override
+     public CraftScoreboardManager getScoreboardManager() {
++        io.github.clre20.foliage.compat.ParallelTicks.needWorld(); // Foliage - parallel mode
+         return this.scoreboardManager;
+     }
+ 
+@@ -2476,11 +2478,13 @@ public final class CraftServer implements Server {
+ 
+     @Override
+     public BossBar createBossBar(String title, BarColor color, BarStyle style, BarFlag... flags) {
++        io.github.clre20.foliage.compat.ParallelTicks.needWorld(); // Foliage - parallel mode
+         return new CraftBossBar(title, color, style, flags);
+     }
+ 
+     @Override
+     public KeyedBossBar createBossBar(NamespacedKey key, String title, BarColor barColor, BarStyle barStyle, BarFlag... barFlags) {
++        io.github.clre20.foliage.compat.ParallelTicks.needWorld(); // Foliage - parallel mode
+         Preconditions.checkArgument(key != null, "NamespacedKey key cannot be null");
+         Preconditions.checkArgument(barColor != null, "BarColor key cannot be null");
+         Preconditions.checkArgument(barStyle != null, "BarStyle key cannot be null");
+diff --git a/src/main/java/org/bukkit/craftbukkit/CraftWorld.java b/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
+index c73d68bce6d2bfcde8bd21ae5cb276ecb0441a69..e2a49dc89388feec71452efb829c5789e7fef2e1 100644
+--- a/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
++++ b/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
+@@ -455,6 +455,7 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+ 
+     @Override
+     public Chunk[] getLoadedChunks() {
++        io.github.clre20.foliage.compat.ParallelTicks.needWorld(); // Foliage - parallel mode
+         ServerChunkCache serverChunkCache = this.getHandle().getChunkSource();
+         ReferenceList<Chunk> chunks = new ReferenceList<>(new Chunk[serverChunkCache.fullChunks.size()]);
+ 
+@@ -830,6 +831,7 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+ 
+     @Override
+     public void setTime(long time) {
++        io.github.clre20.foliage.compat.ParallelTicks.needWorld(); // Foliage - parallel mode
+         io.papermc.paper.threadedregions.RegionizedServer.ensureGlobalTickThread("Cannot modify time off of the global region"); // Folia - region threading
+         long margin = (time - this.getFullTime()) % SharedConstants.TICKS_PER_GAME_DAY;
+         if (margin < 0) margin += SharedConstants.TICKS_PER_GAME_DAY;
+@@ -843,6 +845,7 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+ 
+     @Override
+     public void setFullTime(long time) {
++        io.github.clre20.foliage.compat.ParallelTicks.needWorld(); // Foliage - parallel mode
+         final Holder<net.minecraft.world.clock.WorldClock> clock = this.world.dimensionType().defaultClock()
+             .orElseThrow(() -> new IllegalArgumentException("Cannot set time in world without world clock"));
+         this.setFullTime(clock, time);
+@@ -861,6 +864,7 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+ 
+     @Override
+     public void setFullTime(final WorldClock clock, final long time) {
++        io.github.clre20.foliage.compat.ParallelTicks.needWorld(); // Foliage - parallel mode
+         Preconditions.checkArgument(clock != null, "clock cannot be null");
+         this.setFullTime(PaperWorldClock.bukkitToMinecraftHolder(clock), time);
+     }
+@@ -1021,6 +1025,7 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+     @SuppressWarnings("unchecked")
+     @Deprecated
+     public <T extends Entity> Collection<T> getEntitiesByClass(Class<T>... classes) {
++        io.github.clre20.foliage.compat.ParallelTicks.needWorld(); // Foliage - parallel mode
+         return (Collection<T>) this.getEntitiesByClasses(classes);
+     }
+ 
+@@ -1239,6 +1244,7 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+ 
+     @Override
+     public void setDifficulty(Difficulty difficulty) {
++        io.github.clre20.foliage.compat.ParallelTicks.needWorld(); // Foliage - parallel mode
+         this.getHandle().getServer().setDifficulty(this.getHandle(), CraftDifficulty.toMinecraft(difficulty), null, true);
+     }
+ 
+@@ -1268,6 +1274,7 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+ 
+     @Override
+     public void setStorm(boolean hasStorm) {
++        io.github.clre20.foliage.compat.ParallelTicks.needWorld(); // Foliage - parallel mode
+         io.papermc.paper.threadedregions.RegionizedServer.ensureGlobalTickThread("Cannot modify weather off of the global region"); // Folia - region threading
+         this.world.getWeatherData().setRaining(hasStorm, WeatherChangeEvent.Cause.PLUGIN);
+         this.setWeatherDuration(0); // Reset weather duration (legacy behaviour)
+@@ -1281,6 +1288,7 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+ 
+     @Override
+     public void setWeatherDuration(int duration) {
++        io.github.clre20.foliage.compat.ParallelTicks.needWorld(); // Foliage - parallel mode
+         io.papermc.paper.threadedregions.RegionizedServer.ensureGlobalTickThread("Cannot modify weather off of the global region"); // Folia - region threading
+         this.world.getWeatherData().setRainTime(duration);
+     }
+@@ -1292,6 +1300,7 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+ 
+     @Override
+     public void setThundering(boolean thundering) {
++        io.github.clre20.foliage.compat.ParallelTicks.needWorld(); // Foliage - parallel mode
+         io.papermc.paper.threadedregions.RegionizedServer.ensureGlobalTickThread("Cannot modify weather off of the global region"); // Folia - region threading
+         this.world.getWeatherData().setThundering(thundering, ThunderChangeEvent.Cause.PLUGIN);
+         this.setThunderDuration(0); // Reset weather duration (legacy behaviour)
+@@ -1305,6 +1314,7 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+ 
+     @Override
+     public void setThunderDuration(int duration) {
++        io.github.clre20.foliage.compat.ParallelTicks.needWorld(); // Foliage - parallel mode
+         io.papermc.paper.threadedregions.RegionizedServer.ensureGlobalTickThread("Cannot modify weather off of the global region"); // Folia - region threading
+         this.world.getWeatherData().setThunderTime(duration);
+     }
+@@ -1316,6 +1326,7 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+ 
+     @Override
+     public void setClearWeatherDuration(int duration) {
++        io.github.clre20.foliage.compat.ParallelTicks.needWorld(); // Foliage - parallel mode
+         io.papermc.paper.threadedregions.RegionizedServer.ensureGlobalTickThread("Cannot modify weather off of the global region"); // Folia - region threading
+         this.world.getWeatherData().setClearWeatherTime(duration);
+     }
+@@ -1762,6 +1773,7 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+     @SuppressWarnings({"unchecked", "rawtypes"})
+     @Override
+     public boolean setGameRuleValue(String rule, String value) {
++        io.github.clre20.foliage.compat.ParallelTicks.needWorld(); // Foliage - parallel mode
+         io.papermc.paper.threadedregions.RegionizedServer.ensureGlobalTickThread("Cannot modify server settings off of the global region"); // Folia - region threading
+         // No null values allowed
+         if (rule == null || value == null) return false;
+@@ -1808,6 +1820,7 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+ 
+     @Override
+     public <T> boolean setGameRule(org.bukkit.@NotNull GameRule<T> rule, @NotNull T newValue) {
++        io.github.clre20.foliage.compat.ParallelTicks.needWorld(); // Foliage - parallel mode
+         io.papermc.paper.threadedregions.RegionizedServer.ensureGlobalTickThread("Cannot modify server settings off of the global region"); // Folia - region threading
+         Preconditions.checkArgument(rule != null, "GameRule cannot be null");
+         Preconditions.checkArgument(newValue != null, "GameRule value cannot be null");
