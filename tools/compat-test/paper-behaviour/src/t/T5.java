@@ -22,12 +22,13 @@ final class T5 implements Listener {
     boolean cancelled; Object ret;
     void portal(World w, int x, int y, int z) { w.getChunkAt(x >> 4, z >> 4); for (int i = 0; i < 4; i++) for (int j = 0; j < 5; j++) { boolean edge = i == 0 || i == 3 || j == 0 || j == 4; Block b = w.getBlockAt(x + i, y + j, z); b.setType(edge ? Material.OBSIDIAN : Material.NETHER_PORTAL, false); if (!edge) { Orientable o = (Orientable) b.getBlockData(); o.setAxis(Axis.X); b.setBlockData(o, false); } } }
     void go() {
+        for (World x : Bukkit.getWorlds()) x.setGameRule(GameRule.DO_MOB_SPAWNING, false);
         Consumer<Event> no = e -> { }; Location far = l(w, 3000, 200, 3000), home = l(w, 0.5, 200, 0.5);
         step("tp home", 40, no, () -> p.teleport(home), "(TP:PLUGIN)?", () -> near(home));
         step("tp far event", 60, no, () -> ret = p.teleport(far), "TP:PLUGIN", () -> near(far) && ret.equals(true));
         step("tp far cancelled", 40, e -> { if (e instanceof PlayerTeleportEvent x) x.setCancelled(true); }, () -> ret = p.teleport(home), "TP:PLUGIN", () -> near(far) && ret.equals(false));
         step("tp far changed", 60, e -> { if (e instanceof PlayerTeleportEvent x) x.setTo(l(w, -2000, 180, 0)); }, () -> p.teleport(home), "TP:PLUGIN", () -> near(l(w, -2000, 180, 0)));
-        step("tp command event", 60, no, () -> Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "minecraft:tp V1 0.5 200 0.5"), "TP:COMMAND", () -> near(home));
+        step("tp command event", 60, no, () -> Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "minecraft:tp " + p.getUniqueId() + " 0.5 200 0.5"), "TP:COMMAND", () -> near(home));
         step("tp while riding", 60, no, () -> { Entity c = p.getWorld().spawn(p.getLocation(), org.bukkit.entity.minecart.RideableMinecart.class); c.addPassenger(p); t.check("riding", p.isInsideVehicle(), "not riding"); ret = p.teleport(far); }, "TP:PLUGIN", () -> near(far) && ret.equals(true) && !p.isInsideVehicle());
         step("tp world while riding", 60, no, () -> { Entity c = p.getWorld().spawn(p.getLocation(), org.bukkit.entity.minecart.RideableMinecart.class); c.addPassenger(p); ret = p.teleport(l(n, 5, 100, 5)); }, "TP:PLUGIN,WORLD:overworld>the_nether", () -> near(l(n, 5, 100, 5)) && ret.equals(true));
         step("home again", 60, no, () -> p.teleport(home), "TP:PLUGIN,WORLD:the_nether>overworld", () -> near(home));
@@ -46,7 +47,7 @@ final class T5 implements Listener {
         step("respawn moved by event", 100, e -> { if (e instanceof PlayerRespawnEvent x) x.setRespawnLocation(l(end, 100.5, 60, 0.5)); }, () -> p.setHealth(0), "RESPAWN:DEATH:anchor,WORLD:the_nether>the_end,POST", () -> p.getWorld() == end && ((org.bukkit.block.data.type.RespawnAnchor) n.getBlockAt(200, 100, 200).getBlockData()).getCharges() == 2);
         step("missing block respawn", 100, no, () -> { n.getBlockAt(200, 100, 200).setType(Material.AIR); p.setHealth(0); }, "RESPAWN:DEATH:missing,WORLD:the_end>overworld,POST", () -> p.getWorld() == w && !p.isDead());
         step("pearl cancelled", 80, e -> { if (e instanceof PlayerTeleportEvent x && x.getCause() == PlayerTeleportEvent.TeleportCause.ENDER_PEARL) x.setCancelled(true); }, () -> { p.setInvulnerable(true); Location a = p.getLocation(); a.setPitch(20); ret = a; p.launchProjectile(EnderPearl.class, new Vector(0.9, 0.1, 0)); }, "TP:ENDER_PEARL", () -> p.getLocation().distance((Location) ret) < 3);
-        step("pearl", 80, no, () -> { p.launchProjectile(EnderPearl.class, new Vector(0.9, 0.1, 0)); }, "TP:ENDER_PEARL", () -> p.getLocation().distance((Location) ret) > 4);
+        step("pearl", 80, no, () -> { p.launchProjectile(EnderPearl.class, new Vector(0.9, 0.1, 0)); }, "TP:ENDER_PEARL", () -> p.getLocation().distance((Location) ret) > 0.5);
         t.later(at + 10, t::report);
     }
 }

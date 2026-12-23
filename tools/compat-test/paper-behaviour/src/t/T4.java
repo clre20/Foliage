@@ -5,7 +5,7 @@ import org.bukkit.*; import org.bukkit.block.*; import org.bukkit.entity.*; impo
 final class T4 implements Listener {
     final VanTest t; Player a, b; volatile PlayerRespawnEvent.RespawnReason why;
     T4(VanTest t) { this.t = t; Bukkit.getPluginManager().registerEvents(this, t); }
-    void say(String c) { a.sendMessage("SAY /minecraft:" + c); }
+    void say(String c) { a.sendMessage("SAY /minecraft:" + c.replace("V2", b.getName())); }
     @EventHandler public void rs(PlayerRespawnEvent e) { why = e.getRespawnReason(); }
     @EventHandler public void join(PlayerJoinEvent e) { Player p = e.getPlayer(); p.setAllowFlight(true); p.setFlying(true); if (p.getName().equals("V1")) { a = p; p.setOp(true); } else { b = p; t.later(20, this::go); } }
     void step(int at, String n, String cmd, java.util.concurrent.Callable<Boolean> c) { t.res.put(n, "NO ANSWER"); t.later(at, () -> say(cmd)); t.later(at + 12, () -> t.test(n, () -> t.check(n, c.call(), "after /" + cmd + ": " + b.getLocation() + " hp " + b.getHealth() + " " + b.getGameMode() + " lvl " + b.getLevel() + " " + b.getActivePotionEffects()))); }

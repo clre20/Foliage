@@ -1,0 +1,4 @@
+name: Slow
+version: 1
+main: s.Slow
+api-version: "26.1"

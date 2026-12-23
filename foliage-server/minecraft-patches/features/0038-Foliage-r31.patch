@@ -1,0 +1,447 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clre20 <167730039+clre20@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 10:27:07 +0800
+Subject: [PATCH] Foliage r31
+
+
+diff --git a/io/papermc/paper/threadedregions/RegionizedServer.java b/io/papermc/paper/threadedregions/RegionizedServer.java
+index 3ed82113447a3fd4a6e8638ee0d80387b1c61762..e2e0b6ec8dd7c1b718489884b2ea7de72d75058f 100644
+--- a/io/papermc/paper/threadedregions/RegionizedServer.java
++++ b/io/papermc/paper/threadedregions/RegionizedServer.java
+@@ -82,6 +82,39 @@ public final class RegionizedServer {
+         this.globalTickQueue.add(run);
+     }
+ 
++    // Foliage start - parallel mode: tasks of Folia's own code, which expects the regions to tick meanwhile
++    private record BesideRegions(Runnable task) implements Runnable {
++        @Override
++        public void run() {
++            this.task.run();
++        }
++    }
++
++    public void foliage$addTaskBesideRegions(final Runnable run) {
++        this.addTask(new BesideRegions(run));
++    }
++
++    /** Runs one queued task; one that expects "the main thread" gets the server to itself, with all queued behind it. */
++    private boolean foliage$runQueued() {
++        final Runnable run = this.globalTickQueue.poll();
++        if (run == null) {
++            return false;
++        }
++        if (run instanceof BesideRegions) {
++            run.run();
++        } else {
++            io.github.clre20.foliage.compat.ParallelTicks.exclusive("主執行緒工作", () -> {
++                Runnable next = run;
++                for (int i = 0; i < 1000 && next != null; ++i) {
++                    next.run();
++                    next = i < 999 ? this.globalTickQueue.poll() : null;
++                }
++            });
++        }
++        return true;
++    }
++    // Foliage end - parallel mode
++
+     public void addTask(final Runnable run) {
+         this.addTaskWithoutNotify(run);
+         this.notifyTasks();
+@@ -220,6 +253,7 @@ public final class RegionizedServer {
+         }
+ 
+         private boolean runOneTask() {
++            if (io.github.clre20.foliage.compat.ParallelTicks.ENABLED) return this.server.foliage$runQueued(); // Foliage - parallel mode
+             final Runnable run = this.server.globalTickQueue.poll();
+             if (run == null) {
+                 return false;
+@@ -258,7 +292,7 @@ public final class RegionizedServer {
+         }
+     }
+ 
+-    private long lastServerStatus;
++    private volatile long lastServerStatus; // Foliage - set from any thread
+     private volatile long tickCount; // Foliage - serial mode: read by async plugin threads
+ 
+     private void globalTick(final long tickCount) {
+@@ -282,9 +316,13 @@ public final class RegionizedServer {
+         if (io.github.clre20.foliage.compat.SerialMode.ENABLED) {
+             ((org.bukkit.craftbukkit.scheduler.CraftScheduler)Bukkit.getScheduler()).mainThreadHeartbeat();
+             // chat threads (legacy chat events, conversations), logins and MCUtil.ensureMain hand work to "the main thread" here
+-            Runnable queued;
+-            while ((queued = foliage$server.processQueue.poll()) != null) {
+-                queued.run();
++            if (!foliage$server.processQueue.isEmpty()) {
++                io.github.clre20.foliage.compat.ParallelTicks.exclusive("聊天／登入事件", () -> {
++                    Runnable queued;
++                    while ((queued = foliage$server.processQueue.poll()) != null) {
++                        queued.run();
++                    }
++                });
+             }
+         }
+         // Foliage end - serial mode
+@@ -294,10 +332,15 @@ public final class RegionizedServer {
+         this.tickClocks();
+ 
+         // commands
+-        ((DedicatedServer)MinecraftServer.getServer()).handleConsoleInputs();
++        // Foliage start - parallel mode
++        final DedicatedServer foliage$dedicated = (DedicatedServer) foliage$server;
++        if (foliage$dedicated.foliage$hasConsoleInput()) {
++            io.github.clre20.foliage.compat.ParallelTicks.exclusive("後台指令", foliage$dedicated::handleConsoleInputs);
++        }
++        // Foliage end - parallel mode
+         // Foliage start - serial mode: datapack #tick / #load functions and /schedule run on the global tick, like Paper's main thread
+-        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) {
+-            MinecraftServer.getServer().getFunctions().tick();
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED && foliage$server.getFunctions().foliage$hasWork()) {
++            io.github.clre20.foliage.compat.ParallelTicks.exclusive("資料包函式", foliage$server.getFunctions()::tick);
+         }
+         // Foliage end - serial mode
+ 
+@@ -326,12 +369,14 @@ public final class RegionizedServer {
+             net.minecraft.server.waypoints.ServerWaypointManager.foliage$tick(this.worlds); // locator bar
+             // Folia only saves scoreboards, level.dat (time, weather, game rules) and other world data at shutdown
+             if (foliage$server.autosavePeriod > 0 && this.tickCount % foliage$server.autosavePeriod == 0L) {
+-                foliage$server.saveGlobalData(false);
+-                for (final ServerLevel world : this.worlds) {
+-                    if (!world.noSave) {
+-                        world.saveIncrementally(true); // WorldSaveEvent + level data, like Paper
++                io.github.clre20.foliage.compat.ParallelTicks.exclusive("自動存檔", () -> {
++                    foliage$server.saveGlobalData(false);
++                    for (final ServerLevel world : this.worlds) {
++                        if (!world.noSave) {
++                            world.saveIncrementally(true); // WorldSaveEvent + level data, like Paper
++                        }
+                     }
+-                }
++                });
+             }
+             if (foliage$sprinting) {
+                 foliage$server.tickRateManager().endTickWork();
+@@ -490,8 +535,9 @@ public final class RegionizedServer {
+         if (world.tickTime) {
+             world.serverLevelData.setGameTime(world.serverLevelData.getGameTime() + tickCount);
+             // Foliage start - serial mode: /schedule timers per level, like Paper (Folia leaves them unticked)
+-            if (io.github.clre20.foliage.compat.SerialMode.ENABLED) {
+-                world.scheduledEvents.tick(MinecraftServer.getServer(), world.serverLevelData.getGameTime());
++            if (io.github.clre20.foliage.compat.SerialMode.ENABLED && world.scheduledEvents.foliage$isDue(world.serverLevelData.getGameTime())) {
++                io.github.clre20.foliage.compat.ParallelTicks.exclusive("資料包函式",
++                    () -> world.scheduledEvents.tick(MinecraftServer.getServer(), world.serverLevelData.getGameTime()));
+             }
+             // Foliage end - serial mode
+         }
+diff --git a/io/papermc/paper/threadedregions/RegionizedTaskQueue.java b/io/papermc/paper/threadedregions/RegionizedTaskQueue.java
+index d94743af5274437d382e18c460efa01e0e2d8f26..781f61a11c575f5e806bd47ca2a443e2d987dbf5 100644
+--- a/io/papermc/paper/threadedregions/RegionizedTaskQueue.java
++++ b/io/papermc/paper/threadedregions/RegionizedTaskQueue.java
+@@ -294,6 +294,7 @@ public final class RegionizedTaskQueue {
+                 executeTickTasks = executeTickTasks && allowedTickTasks-- > 0 && tickTaskQueue.executeTask();
+                 executeChunkTasks = executeChunkTasks && allowedChunkTasks-- > 0 && chunkTaskQueue.executeTask();
+                 executeGlobalTasks = executeGlobalTasks && this.worldRegionTaskData.executeGlobalChunkTask();
++                io.github.clre20.foliage.compat.ParallelTicks.safePoint(); // Foliage - parallel mode
+             } while (executeTickTasks | executeChunkTasks | executeGlobalTasks);
+ 
+             if (allowedChunkTasks > 0) {
+diff --git a/io/papermc/paper/threadedregions/RegionizedWorldData.java b/io/papermc/paper/threadedregions/RegionizedWorldData.java
+index 933fe276ec3e4d1b37280459bb7de4f1f71cefb4..db1aa6b6e5750a833c7f2728e6aa6d6360a24868 100644
+--- a/io/papermc/paper/threadedregions/RegionizedWorldData.java
++++ b/io/papermc/paper/threadedregions/RegionizedWorldData.java
+@@ -554,6 +554,7 @@ public final class RegionizedWorldData {
+         final List<Connection> connections = new ArrayList<>(Arrays.asList(Arrays.copyOf(this.connections.getRawDataUnchecked(), this.connections.size())));
+         Collections.shuffle(connections);
+         for (final Connection conn : connections) {
++            io.github.clre20.foliage.compat.ParallelTicks.safePoint(); // Foliage - parallel mode
+             if (!conn.isConnected()) {
+                 conn.handleDisconnection();
+                 // global tick thread will not remove connections not owned by it, so we need to
+@@ -648,6 +649,7 @@ public final class RegionizedWorldData {
+         try {
+             while (iterator.hasNext()) {
+                 action.accept(iterator.next());
++                io.github.clre20.foliage.compat.ParallelTicks.safePoint(); // Foliage - parallel mode
+             }
+         } finally {
+             iterator.finishedIterating();
+diff --git a/io/papermc/paper/threadedregions/ThreadedRegionizer.java b/io/papermc/paper/threadedregions/ThreadedRegionizer.java
+index 848b0244e6c8a56faa761e09b907920c4a6751d5..0ff5703bfcf5e04120a4663d36e471f86368227c 100644
+--- a/io/papermc/paper/threadedregions/ThreadedRegionizer.java
++++ b/io/papermc/paper/threadedregions/ThreadedRegionizer.java
+@@ -1079,6 +1079,33 @@ public final class ThreadedRegionizer<R extends ThreadedRegionizer.ThreadedRegio
+         public boolean foliage$isTicking() {
+             return this.state == STATE_TICKING;
+         }
++
++        /** The ticking region this one has to wait for before it can be merged and tick (directly or through others), or null. */
++        public ThreadedRegion<R, S> foliage$waitsForMerge() {
++            this.regioniser.acquireWriteLock();
++            try {
++                if (this.state != STATE_TRANSIENT) {
++                    return null;
++                }
++                final ReferenceOpenHashSet<ThreadedRegion<R, S>> seen = new ReferenceOpenHashSet<>();
++                final java.util.ArrayDeque<ThreadedRegion<R, S>> todo = new java.util.ArrayDeque<>();
++                todo.add(this);
++                while (!todo.isEmpty()) {
++                    final ThreadedRegion<R, S> region = todo.poll();
++                    if (!seen.add(region)) {
++                        continue;
++                    }
++                    if (region.state == STATE_TICKING) {
++                        return region;
++                    }
++                    todo.addAll(region.mergeIntoLater);
++                    todo.addAll(region.expectingMergeFrom);
++                }
++                return null;
++            } finally {
++                this.regioniser.releaseWriteLock();
++            }
++        }
+         // Foliage end - parallel mode
+ 
+         private void removeDeadSection(final ThreadedRegionSection<R, S> section) {
+diff --git a/io/papermc/paper/threadedregions/TickRegionScheduler.java b/io/papermc/paper/threadedregions/TickRegionScheduler.java
+index 16cb2f5eaeebcc7b2bd67f4abada96ea688855de..0b3cdbca1de11a7f935cee4b76e4c99cfd12cdbe 100644
+--- a/io/papermc/paper/threadedregions/TickRegionScheduler.java
++++ b/io/papermc/paper/threadedregions/TickRegionScheduler.java
+@@ -438,7 +438,7 @@ public final class TickRegionScheduler {
+ 
+         @Override
+         public final boolean runTasks(final BooleanSupplier canContinue) {
+-            // Foliage start - parallel mode: region work runs under the shared gate, the global region exclusively
++            // Foliage start - parallel mode: ticks run under the shared gate
+             if (!io.github.clre20.foliage.compat.ParallelTicks.ENABLED) {
+                 return this.foliage$runTasks(canContinue);
+             }
+@@ -452,6 +452,7 @@ public final class TickRegionScheduler {
+ 
+         // Foliage start - parallel mode: another thread may hold this region for a cross-region call, wait for it
+         private boolean foliage$tryMarkTicking() {
++            if (this.region != null && io.github.clre20.foliage.compat.ParallelTicks.ENABLED) io.github.clre20.foliage.compat.ParallelTicks.handOver(this.region.region);
+             if (this.tryMarkTicking()) {
+                 return true;
+             }
+@@ -635,7 +636,7 @@ public final class TickRegionScheduler {
+             } finally {
+                 WATCHDOG_THREAD.removeTick(runningTick); // Folia - region threading
+                 final long tickEnd = System.nanoTime();
+-                if (io.github.clre20.foliage.compat.SerialMode.ENABLED) io.github.clre20.foliage.compat.SerialTickFrame.afterTick(tickStart, tickEnd); // Foliage - serial mode
++                if (io.github.clre20.foliage.compat.SerialMode.ENABLED) io.github.clre20.foliage.compat.SerialTickFrame.afterTick(this.region == null, tickStart, tickEnd); // Foliage - serial mode
+                 final long cpuEnd = MEASURE_CPU_TIME ? THREAD_MX_BEAN.getCurrentThreadCpuTime() : 0L;
+ 
+                 // in order to ensure all regions get their chance at scheduling, we have to ensure that regions
+diff --git a/io/papermc/paper/threadedregions/TickRegions.java b/io/papermc/paper/threadedregions/TickRegions.java
+index 65556395772ad708c73ab6ff7197bf684976e222..c80e9185abd75a57ddd524dd87199d5ee3590d7c 100644
+--- a/io/papermc/paper/threadedregions/TickRegions.java
++++ b/io/papermc/paper/threadedregions/TickRegions.java
+@@ -529,6 +529,7 @@ public final class TickRegions implements ThreadedRegionizer.RegionCallbacks<Tic
+                 executePacketTask = this.region.drainOnePacket();
+ 
+                 processedChunkTask |= executeChunkTask;
++                io.github.clre20.foliage.compat.ParallelTicks.safePoint(); // Foliage - parallel mode
+             } while ((executeChunkTask | executeTickTask | executePacketTask) && canContinue.getAsBoolean());
+ 
+             if (processedChunkTask) {
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index 165a144ef6f6fa93c810ad779816e7ebe720b216..a416cd8cc5c016d50c4b5bef1703ee20ea449179 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -1942,6 +1942,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             profiler.push(() -> level + " " + level.dimension().identifier());
+             profiler.push("tick");
+ 
++            io.github.clre20.foliage.compat.ParallelTicks.safePoint(); // Foliage - parallel mode
+             try {
+                 foliaProfiler.startTimer(level.tickTimerId); try { // Folia - profiler
+                 level.tick(haveTime, region); // Folia - region threading
+@@ -2371,6 +2372,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+ 
+     public void invalidateStatus() {
+         // Folia start - region threading
++        if (io.github.clre20.foliage.compat.ParallelTicks.ENABLED) { io.papermc.paper.threadedregions.RegionizedServer.getInstance().invalidateStatus(); return; } // Foliage - parallel mode
+         if (true) {
+             // we don't need this to notify the global tick region
+             io.papermc.paper.threadedregions.RegionizedServer.getInstance().addTaskWithoutNotify(() -> {
+diff --git a/net/minecraft/server/ServerFunctionManager.java b/net/minecraft/server/ServerFunctionManager.java
+index d4d2947a57ec8ae12b796da9b2ef7f73ec92534f..d213e88a0416f21c606a32b89b58a96c306d09ef 100644
+--- a/net/minecraft/server/ServerFunctionManager.java
++++ b/net/minecraft/server/ServerFunctionManager.java
+@@ -38,6 +38,12 @@ public class ServerFunctionManager {
+         return this.server.getCommands().getDispatcher();
+     }
+ 
++    // Foliage start - parallel mode
++    public boolean foliage$hasWork() {
++        return this.server.tickRateManager().runsNormally() && (this.postReload || !this.ticking.isEmpty());
++    }
++    // Foliage end - parallel mode
++
+     public void tick() {
+         if (this.server.tickRateManager().runsNormally()) {
+             if (this.postReload) {
+diff --git a/net/minecraft/server/dedicated/DedicatedServer.java b/net/minecraft/server/dedicated/DedicatedServer.java
+index e8eb747855ceb3dcfd2a29a5c784fb474f166cf4..f14c621f2b98f3cfc7b0bad9bb20691fea66721f 100644
+--- a/net/minecraft/server/dedicated/DedicatedServer.java
++++ b/net/minecraft/server/dedicated/DedicatedServer.java
+@@ -563,6 +563,12 @@ public class DedicatedServer extends MinecraftServer implements ServerInterface
+         this.serverCommandQueue.add(new ConsoleInput(msg, source)); // Paper - Perf: use proper queue
+     }
+ 
++    // Foliage start - parallel mode
++    public boolean foliage$hasConsoleInput() {
++        return !this.serverCommandQueue.isEmpty();
++    }
++    // Foliage end - parallel mode
++
+     public void handleConsoleInputs() {
+         // Paper start - Perf: use proper queue
+         ConsoleInput input;
+diff --git a/net/minecraft/server/level/ServerChunkCache.java b/net/minecraft/server/level/ServerChunkCache.java
+index 8a33d03a4d2c5a0a5a1103066c1667eaa9a9c8e5..ca0964cf532d1290cd2a3bde2ee5ed71b92e5b18 100644
+--- a/net/minecraft/server/level/ServerChunkCache.java
++++ b/net/minecraft/server/level/ServerChunkCache.java
+@@ -103,9 +103,8 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+     private ChunkAccess syncLoad(final int chunkX, final int chunkZ, final ChunkStatus toStatus) {
+         // Folia start - region threading
+         if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThread()
+-            // Foliage - serial mode: chunks that belong to no region yet are not ticked by anyone, the single tick thread may load them
+-            && !(io.github.clre20.foliage.compat.SerialMode.ENABLED && io.papermc.paper.threadedregions.TickRegionScheduler.canSwapTickingRegion()
+-                && this.level.regioniser.getRegionAtUnsynchronised(chunkX, chunkZ) == null)) {
++            // Foliage - serial mode: the wait below takes the region the chunk belongs to, which may only come into being meanwhile
++            && !(io.github.clre20.foliage.compat.SerialMode.ENABLED && io.papermc.paper.threadedregions.TickRegionScheduler.canSwapTickingRegion())) {
+             ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this.level, chunkX, chunkZ, "Cannot asynchronously load chunks");
+         }
+         // Folia end - region threading
+@@ -136,7 +135,8 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+                     if (target != null) {
+                         final Object foliage$token = io.github.clre20.foliage.compat.RegionContext.enterRegion(target); // Foliage - parallel mode: takes the region from its tick thread
+                         try {
+-                            ran = this.mainThreadProcessor.pollTask();
++                            // not entered: merged into another region meanwhile, look it up again
++                            ran = io.papermc.paper.threadedregions.TickRegionScheduler.getCurrentRegion() == target && this.mainThreadProcessor.pollTask();
+                         } finally {
+                             io.github.clre20.foliage.compat.RegionContext.exit(foliage$token);
+                         }
+diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
+index 5e2937451a74d4313531a2d704a3594382a32248..f89d7c0effd6d7422ca724fb51d9019b548d0b66 100644
+--- a/net/minecraft/server/level/ServerLevel.java
++++ b/net/minecraft/server/level/ServerLevel.java
+@@ -1266,7 +1266,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+     public void updateSleepingPlayerList() {
+         // Folia start - region threading
+         if (!io.papermc.paper.threadedregions.RegionizedServer.isGlobalTickThread()) {
+-            io.papermc.paper.threadedregions.RegionizedServer.getInstance().addTask(() -> {
++            io.papermc.paper.threadedregions.RegionizedServer.getInstance().foliage$addTaskBesideRegions(() -> { // Foliage - parallel mode
+                 ServerLevel.this.updateSleepingPlayerList();
+             });
+             return;
+diff --git a/net/minecraft/server/network/ServerConfigurationPacketListenerImpl.java b/net/minecraft/server/network/ServerConfigurationPacketListenerImpl.java
+index 5ebd8a4df92f06e021c970d01ceaabc3e78df76f..c9886caba75253995154d1d47613707e17b3df71 100644
+--- a/net/minecraft/server/network/ServerConfigurationPacketListenerImpl.java
++++ b/net/minecraft/server/network/ServerConfigurationPacketListenerImpl.java
+@@ -311,7 +311,7 @@ public class ServerConfigurationPacketListenerImpl extends ServerCommonPacketLis
+             this.disconnect(disconnectionInfo);
+             return;
+         }
+-        io.papermc.paper.threadedregions.RegionizedServer.getInstance().addTask(() -> {
++        io.papermc.paper.threadedregions.RegionizedServer.getInstance().foliage$addTaskBesideRegions(() -> {
+             this.disconnect(disconnectionInfo); // Currently you cannot cancel disconnect during the config stage
+         });
+         // Foliage end
+diff --git a/net/minecraft/server/waypoints/ServerWaypointManager.java b/net/minecraft/server/waypoints/ServerWaypointManager.java
+index 78d799c9372d882ef8331fe7542a413e929f6312..b2cae8848f9d9251bacb5af1f6e4f1c21718560a 100644
+--- a/net/minecraft/server/waypoints/ServerWaypointManager.java
++++ b/net/minecraft/server/waypoints/ServerWaypointManager.java
+@@ -22,7 +22,7 @@ public class ServerWaypointManager implements WaypointManager<WaypointTransmitte
+     // Paper end - optimize ServerWaypointManager with locator bar disabled
+ 
+     // Foliage start - serial mode: Folia turned the locator bar off because it links players of different regions.
+-    // Entities report here from their region ticks; the global tick (no region is ticking then) does the work, for all
++    // Entities report here from their region ticks; the global tick does the work, for all
+     // worlds in the order it was reported: a player and a team mate changing worlds together are removed from the old
+     // world before they are linked in the new one.
+     private static final java.util.concurrent.ConcurrentLinkedQueue<Runnable> FOLIAGE_QUEUE = new java.util.concurrent.ConcurrentLinkedQueue<>();
+@@ -68,15 +68,28 @@ public class ServerWaypointManager implements WaypointManager<WaypointTransmitte
+         for (final ServerPlayer player : this.players) {
+             for (final WaypointTransmitter waypoint : moved.contains(player) ? this.waypoints : movedWaypoints) {
+                 final WaypointTransmitter.Connection connection = this.connections.get(player, waypoint);
+-                if (connection != null) {
+-                    this.updateConnection(player, waypoint, connection);
+-                } else {
+-                    this.createConnection(player, waypoint);
++                // both may be ticking in their regions now: if that gets in the way, look at this waypoint again next tick
++                try {
++                    if (connection != null) {
++                        this.updateConnection(player, waypoint, connection);
++                    } else {
++                        this.createConnection(player, waypoint);
++                    }
++                } catch (final RuntimeException changing) {
++                    this.foliage$moved.add(waypoint);
+                 }
+             }
+         }
+     }
+ 
++    private void foliage$create(final ServerPlayer player, final WaypointTransmitter waypoint) {
++        try {
++            this.createConnection(player, waypoint);
++        } catch (final RuntimeException changing) {
++            this.foliage$moved.add(waypoint);
++        }
++    }
++
+     @Override
+     public void trackWaypoint(final WaypointTransmitter waypoint) {
+         foliage$later(() -> this.foliage$trackWaypoint(waypoint));
+@@ -116,7 +129,7 @@ public class ServerWaypointManager implements WaypointManager<WaypointTransmitte
+             this.players.add(player);
+ 
+             for (WaypointTransmitter waypoint : this.waypoints) {
+-                this.createConnection(player, waypoint);
++                this.foliage$create(player, waypoint);
+             }
+ 
+             if (player.isTransmittingWaypoint()) {
+@@ -156,7 +169,7 @@ public class ServerWaypointManager implements WaypointManager<WaypointTransmitte
+     private void foliage$remakeConnections(final WaypointTransmitter waypoint) {
+         if (!this.locatorBarEnabled) return; // Paper - optimize ServerWaypointManager with locator bar disabled
+         for (ServerPlayer player : this.players) {
+-            this.createConnection(player, waypoint);
++            this.foliage$create(player, waypoint);
+         }
+     }
+ 
+diff --git a/net/minecraft/world/level/Level.java b/net/minecraft/world/level/Level.java
+index 25cb51d0f2da88a43dcf4f377f1cd417d7245332..8c85260160378cf0f2baf4b1e3ba40ab79baa3f0 100644
+--- a/net/minecraft/world/level/Level.java
++++ b/net/minecraft/world/level/Level.java
+@@ -1591,6 +1591,7 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+                     ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemLevel)(Level)(Object)this).moonrise$midTickTasks();
+                 }
+                 // Paper end - rewrite chunk system
++                io.github.clre20.foliage.compat.ParallelTicks.safePoint(); // Foliage - parallel mode
+             }
+         }
+ 
+diff --git a/net/minecraft/world/level/timers/TimerQueue.java b/net/minecraft/world/level/timers/TimerQueue.java
+index a30a348d359c3e6342330b605467192350bd986f..3a7d9bd5294ede3a4e68f2ab44b7ae709ef48fa0 100644
+--- a/net/minecraft/world/level/timers/TimerQueue.java
++++ b/net/minecraft/world/level/timers/TimerQueue.java
+@@ -48,6 +48,13 @@ public class TimerQueue<T> extends SavedData {
+     public TimerQueue() {
+     }
+ 
++    // Foliage start - parallel mode
++    public boolean foliage$isDue(final long currentTick) {
++        final TimerQueue.Event<T> event = this.queue.peek();
++        return event != null && event.triggerTime <= currentTick;
++    }
++    // Foliage end - parallel mode
++
+     public void tick(final T context, final long currentTick) {
+         while (true) {
+             TimerQueue.Event<T> event = this.queue.peek();
