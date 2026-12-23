@@ -1,0 +1,945 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clre20 <167730039+clre20@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 19:22:47 +0800
+Subject: [PATCH] Foliage r32
+
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/EntityLookup.java b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/EntityLookup.java
+index ff6d0b83db376e7cfe0d2a5e61270b76a4c73c49..e0408e369c2a628dc9a868c1ddffd9f1de63ee35 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/EntityLookup.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/EntityLookup.java
+@@ -252,6 +252,7 @@ public abstract class EntityLookup implements LevelEntityGetter<Entity> {
+             return;
+         }
+ 
++        final boolean foliage$change = io.github.clre20.foliage.compat.ParallelTicks.beginChange(); // Foliage - parallel mode
+         try {
+             final Boolean ticketBlockBefore = this.blockTicketUpdates();
+             try {
+@@ -328,6 +329,7 @@ public abstract class EntityLookup implements LevelEntityGetter<Entity> {
+                 this.setBlockTicketUpdates(ticketBlockBefore);
+             }
+         } finally {
++            if (foliage$change) io.github.clre20.foliage.compat.ParallelTicks.endChange(); // Foliage - parallel mode
+             if (slices != null) {
+                 slices.stopPreventingStatusUpdates(false);
+             }
+@@ -609,7 +611,7 @@ public abstract class EntityLookup implements LevelEntityGetter<Entity> {
+                 for (int currZ = minZ; currZ <= maxZ; ++currZ) {
+                     for (int currX = minX; currX <= maxX; ++currX) {
+                         final ChunkEntitySlices chunk = region.get(currX | (currZ << REGION_SHIFT));
+-                        if (chunk == null || !chunk.status.isOrAfter(FullChunkStatus.FULL)) {
++                        if (chunk == null || !chunk.status.isOrAfter(FullChunkStatus.FULL) || (io.github.clre20.foliage.compat.LightCone.PARTLY.get() != 0 && io.github.clre20.foliage.compat.LightCone.skips(chunk))) { // Foliage - light cone
+                             continue;
+                         }
+ 
+@@ -648,7 +650,7 @@ public abstract class EntityLookup implements LevelEntityGetter<Entity> {
+                 for (int currZ = minZ; currZ <= maxZ; ++currZ) {
+                     for (int currX = minX; currX <= maxX; ++currX) {
+                         final ChunkEntitySlices chunk = region.get(currX | (currZ << REGION_SHIFT));
+-                        if (chunk == null || !chunk.status.isOrAfter(FullChunkStatus.FULL)) {
++                        if (chunk == null || !chunk.status.isOrAfter(FullChunkStatus.FULL) || (io.github.clre20.foliage.compat.LightCone.PARTLY.get() != 0 && io.github.clre20.foliage.compat.LightCone.skips(chunk))) { // Foliage - light cone
+                             continue;
+                         }
+ 
+@@ -688,7 +690,7 @@ public abstract class EntityLookup implements LevelEntityGetter<Entity> {
+                 for (int currZ = minZ; currZ <= maxZ; ++currZ) {
+                     for (int currX = minX; currX <= maxX; ++currX) {
+                         final ChunkEntitySlices chunk = region.get(currX | (currZ << REGION_SHIFT));
+-                        if (chunk == null || !chunk.status.isOrAfter(FullChunkStatus.FULL)) {
++                        if (chunk == null || !chunk.status.isOrAfter(FullChunkStatus.FULL) || (io.github.clre20.foliage.compat.LightCone.PARTLY.get() != 0 && io.github.clre20.foliage.compat.LightCone.skips(chunk))) { // Foliage - light cone
+                             continue;
+                         }
+ 
+@@ -728,7 +730,7 @@ public abstract class EntityLookup implements LevelEntityGetter<Entity> {
+                 for (int currZ = minZ; currZ <= maxZ; ++currZ) {
+                     for (int currX = minX; currX <= maxX; ++currX) {
+                         final ChunkEntitySlices chunk = region.get(currX | (currZ << REGION_SHIFT));
+-                        if (chunk == null || !chunk.status.isOrAfter(FullChunkStatus.FULL)) {
++                        if (chunk == null || !chunk.status.isOrAfter(FullChunkStatus.FULL) || (io.github.clre20.foliage.compat.LightCone.PARTLY.get() != 0 && io.github.clre20.foliage.compat.LightCone.skips(chunk))) { // Foliage - light cone
+                             continue;
+                         }
+ 
+@@ -770,7 +772,7 @@ public abstract class EntityLookup implements LevelEntityGetter<Entity> {
+                 for (int currZ = minZ; currZ <= maxZ; ++currZ) {
+                     for (int currX = minX; currX <= maxX; ++currX) {
+                         final ChunkEntitySlices chunk = region.get(currX | (currZ << REGION_SHIFT));
+-                        if (chunk == null || !chunk.status.isOrAfter(FullChunkStatus.FULL)) {
++                        if (chunk == null || !chunk.status.isOrAfter(FullChunkStatus.FULL) || (io.github.clre20.foliage.compat.LightCone.PARTLY.get() != 0 && io.github.clre20.foliage.compat.LightCone.skips(chunk))) { // Foliage - light cone
+                             continue;
+                         }
+ 
+@@ -812,7 +814,7 @@ public abstract class EntityLookup implements LevelEntityGetter<Entity> {
+                 for (int currZ = minZ; currZ <= maxZ; ++currZ) {
+                     for (int currX = minX; currX <= maxX; ++currX) {
+                         final ChunkEntitySlices chunk = region.get(currX | (currZ << REGION_SHIFT));
+-                        if (chunk == null || !chunk.status.isOrAfter(FullChunkStatus.FULL)) {
++                        if (chunk == null || !chunk.status.isOrAfter(FullChunkStatus.FULL) || (io.github.clre20.foliage.compat.LightCone.PARTLY.get() != 0 && io.github.clre20.foliage.compat.LightCone.skips(chunk))) { // Foliage - light cone
+                             continue;
+                         }
+ 
+@@ -854,7 +856,7 @@ public abstract class EntityLookup implements LevelEntityGetter<Entity> {
+                 for (int currZ = minZ; currZ <= maxZ; ++currZ) {
+                     for (int currX = minX; currX <= maxX; ++currX) {
+                         final ChunkEntitySlices chunk = region.get(currX | (currZ << REGION_SHIFT));
+-                        if (chunk == null || !chunk.status.isOrAfter(FullChunkStatus.FULL)) {
++                        if (chunk == null || !chunk.status.isOrAfter(FullChunkStatus.FULL) || (io.github.clre20.foliage.compat.LightCone.PARTLY.get() != 0 && io.github.clre20.foliage.compat.LightCone.skips(chunk))) { // Foliage - light cone
+                             continue;
+                         }
+ 
+@@ -913,6 +915,33 @@ public abstract class EntityLookup implements LevelEntityGetter<Entity> {
+         return this.regions.get(key);
+     }
+ 
++    // Foliage start - light cone: whether another region has loaded chunks in this box
++    public boolean foliage$reachesOthers(final AABB box) {
++        final int minChunkX = (Mth.floor(box.minX) - 2) >> 4;
++        final int minChunkZ = (Mth.floor(box.minZ) - 2) >> 4;
++        final int maxChunkX = (Mth.floor(box.maxX) + 2) >> 4;
++        final int maxChunkZ = (Mth.floor(box.maxZ) + 2) >> 4;
++        for (int regionZ = minChunkZ >> REGION_SHIFT; regionZ <= maxChunkZ >> REGION_SHIFT; ++regionZ) {
++            for (int regionX = minChunkX >> REGION_SHIFT; regionX <= maxChunkX >> REGION_SHIFT; ++regionX) {
++                final ChunkSlicesRegion region = this.getRegion(regionX, regionZ);
++                if (region == null) {
++                    continue;
++                }
++                for (int z = Math.max(minChunkZ, regionZ << REGION_SHIFT); z <= Math.min(maxChunkZ, (regionZ << REGION_SHIFT) + REGION_MASK); ++z) {
++                    for (int x = Math.max(minChunkX, regionX << REGION_SHIFT); x <= Math.min(maxChunkX, (regionX << REGION_SHIFT) + REGION_MASK); ++x) {
++                        final ChunkEntitySlices chunk = region.get((x & REGION_MASK) | ((z & REGION_MASK) << REGION_SHIFT));
++                        if (chunk != null && chunk.status.isOrAfter(FullChunkStatus.FULL)
++                            && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.world, x, z)) {
++                            return true;
++                        }
++                    }
++                }
++            }
++        }
++        return false;
++    }
++    // Foliage end - light cone
++
+     protected synchronized void removeChunk(final int chunkX, final int chunkZ) {
+         final long key = CoordinateUtils.getChunkKey(chunkX >> REGION_SHIFT, chunkZ >> REGION_SHIFT);
+         final int relIndex = (chunkX & REGION_MASK) | ((chunkZ & REGION_MASK) << REGION_SHIFT);
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
+index 1247abc2e6b0ec4f39fc0912d248e571dc86971b..b83e0240408ce6c4909b27afa4a26e91953f6860 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
+@@ -1337,6 +1337,7 @@ public final class ChunkHolderManager {
+         holder.onUnload();
+         this.getCurrentRegionData().autoSaveQueue.remove(holder); // Folia - region threading
+         ((ChunkSystemServerChunkCache)this.world.getChunkSource()).moonrise$chunkHolderUnload(holder);
++        holder.foliage$updateCore(true); // Foliage - light cone
+         PlatformHooks.get().onChunkHolderDelete(this.world, holder.vanillaChunkHolder);
+         this.chunkHolders.remove(CoordinateUtils.getChunkKey(holder.chunkX, holder.chunkZ));
+     }
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
+index 0fa2babf1d726285f7dfa7e5750cc5762fbd0fb4..8641fe2564d0b94d3ba0bec2a4ec765324541e99 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
+@@ -670,8 +670,26 @@ public final class NewChunkHolder {
+ 
+     void updateTicketLevel(final int toLevel) {
+         this.currentTicketLevel = toLevel;
++        this.foliage$updateCore(false); // Foliage - light cone
+     }
+ 
++    // Foliage start - light cone: tells the regioniser whether this chunk is (or is going to be) loaded
++    private boolean foliage$core;
++
++    synchronized void foliage$updateCore(final boolean unloading) {
++        final boolean core = !unloading && (ChunkLevel.fullStatus(this.currentTicketLevel).isOrAfter(FullChunkStatus.FULL)
++            || this.currentFullChunkStatus.isOrAfter(FullChunkStatus.FULL));
++        if (core != this.foliage$core) {
++            this.foliage$core = core;
++            if (core) {
++                this.world.regioniser.addCoreChunk(this.chunkX, this.chunkZ);
++            } else {
++                this.world.regioniser.removeCoreChunk(this.chunkX, this.chunkZ);
++            }
++        }
++    }
++    // Foliage end - light cone
++
+     private int totalNeighboursUsingThisChunk = 0;
+ 
+     // holds schedule lock
+@@ -1293,6 +1311,7 @@ public final class NewChunkHolder {
+                         PlatformHooks.get().onChunkNotBorder(chunk, this.vanillaChunkHolder);
+                         PlatformHooks.get().onChunkPostNotBorder(chunk, this.vanillaChunkHolder);
+                         this.updateCurrentState(FullChunkStatus.INACCESSIBLE);
++                        this.foliage$updateCore(false); // Foliage - light cone
+                     }
+                 }
+             }
+diff --git a/ca/spottedleaf/moonrise/patches/collisions/CollisionUtil.java b/ca/spottedleaf/moonrise/patches/collisions/CollisionUtil.java
+index ca5065d057d039aaaa2334534edae351749cc7a0..43bc823e8c18aed395440065e918833aa5c019c1 100644
+--- a/ca/spottedleaf/moonrise/patches/collisions/CollisionUtil.java
++++ b/ca/spottedleaf/moonrise/patches/collisions/CollisionUtil.java
+@@ -1941,7 +1941,7 @@ public final class CollisionUtil {
+         for (int currChunkZ = minChunkZ; currChunkZ <= maxChunkZ; ++currChunkZ) {
+             for (int currChunkX = minChunkX; currChunkX <= maxChunkX; ++currChunkX) {
+                 // Folia start - region threading
+-                if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(world, currChunkX, currChunkZ, 4)) {
++                if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(world, currChunkX, currChunkZ, io.github.clre20.foliage.compat.LightCone.ownRadius(4))) {
+                     if (checkOnly) {
+                         return true;
+                     } else {
+diff --git a/io/papermc/paper/threadedregions/ThreadedRegionizer.java b/io/papermc/paper/threadedregions/ThreadedRegionizer.java
+index 0ff5703bfcf5e04120a4663d36e471f86368227c..68e35172cab00a07946daab0d65a0e7c878aded4 100644
+--- a/io/papermc/paper/threadedregions/ThreadedRegionizer.java
++++ b/io/papermc/paper/threadedregions/ThreadedRegionizer.java
+@@ -38,6 +38,17 @@ public final class ThreadedRegionizer<R extends ThreadedRegionizer.ThreadedRegio
+     public final double maxDeadRegionPercent;
+     public final ServerLevel world;
+ 
++    // Foliage start - light cone: shell sections
++    /**
++     * Folia keeps every chunk holder {@link #emptySectionCreateRadius} away from other regions, also the ring of about 11
++     * chunks that only exists as input for terrain generation: nothing lives or ticks there. With this set only sections
++     * with loaded ("core") chunks and the gap around them ("solid" sections) keep regions apart or merge them. The others
++     * ("shell") belong to one of the regions next to them, so that saving and unloading work as before, but two regions
++     * may have touching shells.
++     */
++    private final boolean softShells = io.github.clre20.foliage.compat.LightCone.softShells();
++    // Foliage end - light cone
++
+     private final SWMRLong2ObjectHashTable<ThreadedRegionSection<R, S>> sections = new SWMRLong2ObjectHashTable<>();
+     private final SWMRLong2ObjectHashTable<ThreadedRegion<R, S>> regionsById = new SWMRLong2ObjectHashTable<>();
+     private final RegionCallbacks<R, S> callbacks;
+@@ -292,6 +303,24 @@ public final class ThreadedRegionizer<R extends ThreadedRegionizer.ThreadedRegio
+         try {
+             ThreadedRegionSection<R, S> section = this.sections.get(sectionKey);
+ 
++            // Foliage start - light cone: a chunk that is not core joins one region next to it and merges nothing
++            if (this.softShells) {
++                if (section != null) {
++                    section.addChunk(chunkX, chunkZ);
++                    return;
++                }
++                section = new ThreadedRegionSection<>(sectionX, sectionZ, this, chunkX, chunkZ);
++                this.sections.put(sectionKey, section);
++                final ReferenceOpenHashSet<ThreadedRegion<R, S>> join = new ReferenceOpenHashSet<>();
++                final ThreadedRegion<R, S> neighbour = this.bestNeighbour(section, join);
++                if (neighbour != null) {
++                    join.add(neighbour);
++                }
++                this.mergeNewSections(new ArrayList<>(List.of(section)), join.isEmpty() ? null : join);
++                return;
++            }
++            // Foliage end - light cone
++
+             List<ThreadedRegionSection<R, S>> newSections = new ArrayList<>();
+ 
+             if (section == null) {
+@@ -357,6 +386,286 @@ public final class ThreadedRegionizer<R extends ThreadedRegionizer.ThreadedRegio
+         }
+     }
+ 
++    // Foliage start - light cone: shell sections
++    /**
++     * The region a shell section joins: one with loaded chunks, if possible the one its creator works for, or else one
++     * that does not tick. Regions next to it that are only shell are added to {@code onlyShell}: they join as well.
++     */
++    private ThreadedRegion<R, S> bestNeighbour(final ThreadedRegionSection<R, S> section, final ReferenceOpenHashSet<ThreadedRegion<R, S>> onlyShell) {
++        final int sectionX = section.sectionX;
++        final int sectionZ = section.sectionZ;
++        final Object current = io.papermc.paper.threadedregions.TickRegionScheduler.getCurrentRegion();
++        ThreadedRegion<R, S> best = null;
++        int bestScore = -1;
++        for (int dz = -1; dz <= 1; ++dz) {
++            for (int dx = -1; dx <= 1; ++dx) {
++                final ThreadedRegionSection<R, S> n = (dx | dz) == 0 ? null : this.sections.get(CoordinateUtils.getChunkKey(sectionX + dx, sectionZ + dz));
++                final ThreadedRegion<R, S> region = n == null ? null : n.getRegionPlain();
++                if (region == null || region == best || region == section.getRegionPlain() || onlyShell.contains(region)) {
++                    continue;
++                }
++                if (!region.hasSolidSection()) {
++                    onlyShell.add(region);
++                    continue;
++                }
++                final int score = region.state != ThreadedRegion.STATE_TICKING && current != null && region.mergeIntoLater.contains(current) ? 3
++                    : region == current ? 2 : region.state != ThreadedRegion.STATE_TICKING ? 1 : 0;
++                if (score > bestScore) {
++                    best = region;
++                    bestScore = score;
++                }
++            }
++        }
++        return best;
++    }
++
++    /** A region without loaded chunks joins one next to it. Called on its release, returns whether it is on its way. */
++    private boolean joinNeighbour(final ThreadedRegion<R, S> region) {
++        if (region.hasSolidSection()) {
++            return false;
++        }
++        final ReferenceOpenHashSet<ThreadedRegion<R, S>> onlyShell = new ReferenceOpenHashSet<>();
++        ThreadedRegion<R, S> target = null;
++        for (final ThreadedRegionSection<R, S> section : region.sectionByKey.values()) {
++            target = this.bestNeighbour(section, onlyShell);
++            if (target != null) {
++                break;
++            }
++        }
++        if (target == null) {
++            if (onlyShell.isEmpty()) {
++                return false;
++            }
++            target = onlyShell.iterator().next();
++        }
++        if (target.isTicking()) {
++            region.mergeIntoLater(target);
++            region.state = ThreadedRegion.STATE_TRANSIENT;
++            this.callbacks.onRegionInactive(region);
++            return true;
++        }
++        region.state = ThreadedRegion.STATE_READY;
++        if (!region.killAndMergeInto(target)) {
++            throw new IllegalStateException("Released region cannot be merged " + region);
++        }
++        return true;
++    }
++
++    /** A chunk that was added before got its ticket for being loaded: it keeps other regions away from now on. */
++    public void addCoreChunk(final int chunkX, final int chunkZ) {
++        if (!this.softShells) {
++            return;
++        }
++        final int sectionX = chunkX >> this.sectionChunkShift;
++        final int sectionZ = chunkZ >> this.sectionChunkShift;
++        this.acquireWriteLock();
++        try {
++            final ThreadedRegionSection<R, S> section = this.sections.get(CoordinateUtils.getChunkKey(sectionX, sectionZ));
++            if (section == null || section.isEmpty()) {
++                throw new IllegalStateException("Core chunk (" + chunkX + "," + chunkZ + ") was not added");
++            }
++            if (++section.coreCount != 1) {
++                return;
++            }
++            final int createRadius = this.emptySectionCreateRadius;
++            final int searchRadius = createRadius + this.regionSectionMergeRadius;
++            final List<ThreadedRegionSection<R, S>> newSections = new ArrayList<>();
++            final ReferenceOpenHashSet<ThreadedRegion<R, S>> nearbyRegions = new ReferenceOpenHashSet<>();
++            nearbyRegions.add(section.getRegionPlain());
++            for (int dx = -searchRadius; dx <= searchRadius; ++dx) {
++                for (int dz = -searchRadius; dz <= searchRadius; ++dz) {
++                    if ((dx | dz) == 0) {
++                        continue;
++                    }
++                    final boolean inCreateRange = Math.max(Math.abs(dx), Math.abs(dz)) <= createRadius;
++                    final long key = CoordinateUtils.getChunkKey(sectionX + dx, sectionZ + dz);
++                    ThreadedRegionSection<R, S> n = this.sections.get(key);
++                    if (n != null && (inCreateRange || n.isSolid())) {
++                        nearbyRegions.add(n.getRegionPlain());
++                    }
++                    if (!inCreateRange) {
++                        continue;
++                    }
++                    if (n != null) {
++                        n.incrementNonEmptyNeighbours();
++                        continue;
++                    }
++                    n = new ThreadedRegionSection<>(sectionX + dx, sectionZ + dz, this, 1);
++                    if (null != this.sections.put(key, n)) {
++                        throw new IllegalStateException("Failed to insert new section");
++                    }
++                    newSections.add(n);
++                }
++            }
++            this.mergeNewSections(newSections, nearbyRegions);
++        } catch (final Throwable throwable) {
++            LOGGER.error("Failed to add core chunk (" + chunkX + "," + chunkZ + ")", throwable);
++            SneakyThrow.sneaky(throwable);
++        } finally {
++            this.releaseWriteLock();
++        }
++    }
++
++    /** The chunk is not loaded any more, or will not be; call before {@link #removeChunk}. */
++    public void removeCoreChunk(final int chunkX, final int chunkZ) {
++        if (!this.softShells) {
++            return;
++        }
++        final int sectionX = chunkX >> this.sectionChunkShift;
++        final int sectionZ = chunkZ >> this.sectionChunkShift;
++        this.acquireWriteLock();
++        try {
++            final ThreadedRegionSection<R, S> section = this.sections.get(CoordinateUtils.getChunkKey(sectionX, sectionZ));
++            if (section == null || section.coreCount <= 0) {
++                throw new IllegalStateException("Chunk (" + chunkX + "," + chunkZ + ") is not core");
++            }
++            if (--section.coreCount != 0) {
++                return;
++            }
++            final int createRadius = this.emptySectionCreateRadius;
++            for (int dx = -createRadius; dx <= createRadius; ++dx) {
++                for (int dz = -createRadius; dz <= createRadius; ++dz) {
++                    if ((dx | dz) != 0) {
++                        this.sections.get(CoordinateUtils.getChunkKey(sectionX + dx, sectionZ + dz)).decrementNonEmptyNeighbours();
++                    }
++                }
++            }
++        } catch (final Throwable throwable) {
++            LOGGER.error("Failed to remove core chunk (" + chunkX + "," + chunkZ + ")", throwable);
++            SneakyThrow.sneaky(throwable);
++        } finally {
++            this.releaseWriteLock();
++        }
++    }
++
++    /** Splits a region's sections: solid ones by distance, shells to the nearest part, shells without any to parts of their own. */
++    private List<List<ThreadedRegionSection<R, S>>> softParts(final Long2ReferenceOpenHashMap<ThreadedRegionSection<R, S>> rest, final int mergeRadius) {
++        final List<List<ThreadedRegionSection<R, S>>> parts = new ArrayList<>();
++        final List<ThreadedRegionSection<R, S>> solids = new ArrayList<>();
++        for (final ThreadedRegionSection<R, S> section : rest.values()) {
++            if (section.isSolid()) {
++                solids.add(section);
++            }
++        }
++        for (final ThreadedRegionSection<R, S> start : solids) {
++            if (rest.remove(start.sectionKey) == null) {
++                continue;
++            }
++            final List<ThreadedRegionSection<R, S>> part = new ArrayList<>();
++            part.add(start);
++            for (int idx = 0; idx < part.size(); ++idx) {
++                this.takeAround(rest, part.get(idx), mergeRadius, true, part);
++            }
++            parts.add(part);
++        }
++        // ring by ring, so that every shell goes to the nearest part
++        final int[] done = new int[parts.size()];
++        boolean more = !rest.isEmpty();
++        while (more) {
++            more = false;
++            for (int i = 0; i < done.length; ++i) {
++                final List<ThreadedRegionSection<R, S>> part = parts.get(i);
++                final int end = part.size();
++                for (; done[i] < end; ++done[i]) {
++                    this.takeAround(rest, part.get(done[i]), 1, false, part);
++                }
++                more |= part.size() > end;
++            }
++        }
++        while (!rest.isEmpty()) {
++            final List<ThreadedRegionSection<R, S>> part = new ArrayList<>();
++            part.add(rest.remove(rest.keySet().iterator().nextLong()));
++            for (int idx = 0; idx < part.size(); ++idx) {
++                this.takeAround(rest, part.get(idx), 1, false, part);
++            }
++            parts.add(part);
++        }
++        return parts;
++    }
++
++    private void takeAround(final Long2ReferenceOpenHashMap<ThreadedRegionSection<R, S>> rest, final ThreadedRegionSection<R, S> center,
++                            final int radius, final boolean solidOnly, final List<ThreadedRegionSection<R, S>> into) {
++        for (int dz = -radius; dz <= radius && !rest.isEmpty(); ++dz) {
++            for (int dx = -radius; dx <= radius; ++dx) {
++                final long key = CoordinateUtils.getChunkKey(center.sectionX + dx, center.sectionZ + dz);
++                final ThreadedRegionSection<R, S> section = rest.get(key);
++                if (section != null && (!solidOnly || section.isSolid())) {
++                    rest.remove(key);
++                    into.add(section);
++                }
++            }
++        }
++    }
++
++    /** Called by the region's tick thread: on its next release, check whether it can split although no section died. */
++    public void checkSplit(final ThreadedRegion<R, S> region) {
++        if (this.softShells) {
++            region.foliage$checkSplit = true;
++        }
++    }
++
++    /** For tests: every rule the sections and regions have to follow; returns the first broken one or null. */
++    public String validate() {
++        this.acquireWriteLock();
++        try {
++            final java.util.Map<Long, ThreadedRegionSection<R, S>> all = new java.util.HashMap<>();
++            final String[] bad = new String[1];
++            this.sections.forEachValue(s -> all.put(s.sectionKey, s));
++            this.regionsById.forEachValue(r -> {
++                for (final ThreadedRegionSection<R, S> s : r.sectionByKey.values()) {
++                    if (s.getRegionPlain() != r || all.get(s.sectionKey) != s) bad[0] = "section " + s + " does not belong to its region " + r.id;
++                }
++                if (r.state == ThreadedRegion.STATE_READY && (!r.mergeIntoLater.isEmpty() || !r.expectingMergeFrom.isEmpty())) bad[0] = "ready region with merges " + r.id;
++                if (r.state == ThreadedRegion.STATE_TRANSIENT && r.mergeIntoLater.isEmpty()) bad[0] = "inactive region waits for nothing " + r.id;
++            });
++            final int create = this.emptySectionCreateRadius;
++            for (final ThreadedRegionSection<R, S> s : all.values()) {
++                final ThreadedRegion<R, S> region = s.getRegionPlain();
++                if (region == null || region.isDead() || region.sectionByKey.get(s.sectionKey) != s) return "section without region " + s;
++                if (region.deadSections.contains(s) != (s.isEmpty() && !s.hasNonEmptyNeighbours())) return "dead flag wrong " + s;
++                int cores = 0;
++                for (int dx = -create; dx <= create; ++dx) {
++                    for (int dz = -create; dz <= create; ++dz) {
++                        if ((dx | dz) == 0) continue;
++                        final ThreadedRegionSection<R, S> n = all.get(CoordinateUtils.getChunkKey(s.sectionX + dx, s.sectionZ + dz));
++                        if (n == null) {
++                            if (s.coreCount > 0) return "core section without its gap " + s;
++                            continue;
++                        }
++                        if (n.coreCount > 0) ++cores;
++                    }
++                }
++                if (this.sectionReach.isEmpty() && this.softShells && cores != s.nonEmptyNeighbours) return "neighbour count " + cores + " " + s;
++                if (this.softShells && s.isSolid()) {
++                    for (int dx = -1; dx <= 1; ++dx) {
++                        for (int dz = -1; dz <= 1; ++dz) {
++                            final ThreadedRegionSection<R, S> n = all.get(CoordinateUtils.getChunkKey(s.sectionX + dx, s.sectionZ + dz));
++                            if (n != null && n.isSolid() && n.getRegionPlain() != region && !linked(region, n.getRegionPlain())) return "solid sections of two regions touch " + s + " " + n;
++                        }
++                    }
++                }
++            }
++            return bad[0];
++        } finally {
++            this.releaseWriteLock();
++        }
++    }
++
++    private boolean linked(final ThreadedRegion<R, S> a, final ThreadedRegion<R, S> b) {
++        final ReferenceOpenHashSet<ThreadedRegion<R, S>> seen = new ReferenceOpenHashSet<>();
++        final java.util.ArrayDeque<ThreadedRegion<R, S>> todo = new java.util.ArrayDeque<>(List.of(a));
++        while (!todo.isEmpty()) {
++            final ThreadedRegion<R, S> r = todo.poll();
++            if (r == b) return true;
++            if (seen.add(r)) {
++                todo.addAll(r.mergeIntoLater);
++                todo.addAll(r.expectingMergeFrom);
++            }
++        }
++        return false;
++    }
++    // Foliage end - light cone: shell sections
++
+     // Foliage start - light cone: merge logic shared by addChunk and setSectionReach; must hold the write lock
+     private boolean mergeNewSections(final List<ThreadedRegionSection<R, S>> newSections,
+                                   final ReferenceOpenHashSet<ThreadedRegion<R, S>> nearbyRegions) {
+@@ -374,7 +683,13 @@ public final class ThreadedRegionizer<R extends ThreadedRegionizer.ThreadedRegio
+                 }
+             }
+             if (!anyUnlocked) {
+-                return false; // every region is ticking; retried on the next reach update
++                // every region is ticking: a region without sections links them, they merge as soon as their ticks are over
++                final ThreadedRegion<R, S> link = new ThreadedRegion<>(this);
++                link.onCreate();
++                for (final ThreadedRegion<R, S> region : nearbyRegions) {
++                    link.mergeIntoLater(region);
++                }
++                return true;
+             }
+             // Foliage end - light cone
+         }
+@@ -505,7 +820,7 @@ public final class ThreadedRegionizer<R extends ThreadedRegionizer.ThreadedRegio
+                     for (int dx = -r; dx <= r; ++dx) {
+                         for (int dz = -r; dz <= r; ++dz) {
+                             final ThreadedRegionSection<R, S> n = this.sections.get(CoordinateUtils.getChunkKey(sectionX + dx, sectionZ + dz));
+-                            if (n != null) {
++                            if (n != null && (!this.softShells || n.isSolid())) {
+                                 nearby.add(n.getRegionPlain());
+                             }
+                         }
+@@ -545,7 +860,7 @@ public final class ThreadedRegionizer<R extends ThreadedRegionizer.ThreadedRegio
+                         final int d = Math.max(Math.abs(dx), Math.abs(dz));
+                         final long nKey = CoordinateUtils.getChunkKey(sectionX + dx, sectionZ + dz);
+                         ThreadedRegionSection<R, S> n = this.sections.get(nKey);
+-                        if (n != null) {
++                        if (n != null && (!this.softShells || d <= base + newReach || n.isSolid())) {
+                             if (nearbyRegions == null) {
+                                 nearbyRegions = new ReferenceOpenHashSet<>();
+                             }
+@@ -606,6 +921,7 @@ public final class ThreadedRegionizer<R extends ThreadedRegionizer.ThreadedRegio
+         this.acquireWriteLock();
+         try {
+             section.removeChunk(chunkX, chunkZ);
++            if (this.softShells) return; // Foliage - light cone: only core chunks count for the sections around
+ 
+             final int searchRadius = this.emptySectionCreateRadius;
+             for (int dx = -searchRadius; dx <= searchRadius; ++dx) {
+@@ -668,7 +984,9 @@ public final class ThreadedRegionizer<R extends ThreadedRegionizer.ThreadedRegio
+         // now check whether we need to recalculate regions
+         final boolean foliageLightConeRecalc = region.foliage$lightConeRecalc; // Foliage - light cone
+         region.foliage$lightConeRecalc = false; // Foliage - light cone
+-        final boolean removeDeadSections = hasExpectingMerges || region.hasNoAliveSections() || foliageLightConeRecalc // Foliage - light cone
++        final boolean foliage$checkSplit = region.foliage$checkSplit; // Foliage - light cone
++        region.foliage$checkSplit = false; // Foliage - light cone
++        final boolean removeDeadSections = hasExpectingMerges || region.hasNoAliveSections() || foliageLightConeRecalc || foliage$checkSplit // Foliage - light cone
+             || (region.sectionByKey.size() >= this.minSectionRecalcCount && region.getDeadSectionPercent() >= this.maxDeadRegionPercent);
+         final boolean removedDeadSections = removeDeadSections && !region.deadSections.isEmpty();
+         if (removeDeadSections) {
+@@ -693,9 +1011,15 @@ public final class ThreadedRegionizer<R extends ThreadedRegionizer.ThreadedRegio
+             region.deadSections.clear();
+         }
+ 
++        // Foliage start - light cone: only shell left
++        if (foliage$checkSplit && !region.sectionByKey.isEmpty() && this.joinNeighbour(region)) {
++            return;
++        }
++        // Foliage end - light cone
++
+         // if we removed dead sections, we should check if the region can be split into smaller ones
+         // otherwise, the region remains alive
+-        if (!removedDeadSections) {
++        if (!removedDeadSections && !foliage$checkSplit) { // Foliage - light cone
+             // didn't remove dead sections, don't check for split
+             region.state = ThreadedRegion.STATE_READY;
+             if (!region.expectingMergeFrom.isEmpty() || !region.mergeIntoLater.isEmpty()) {
+@@ -717,7 +1041,7 @@ public final class ThreadedRegionizer<R extends ThreadedRegionizer.ThreadedRegio
+         // merge radius is max, since recalculateSections includes the dead or empty sections
+         final int mergeRadius = Math.max(this.regionSectionMergeRadius, this.emptySectionCreateRadius);
+ 
+-        final List<List<ThreadedRegionSection<R, S>>> newRegions = new ArrayList<>();
++        final List<List<ThreadedRegionSection<R, S>>> newRegions = this.softShells ? this.softParts(recalculateSections, mergeRadius) : new ArrayList<>(); // Foliage - light cone
+         while (!recalculateSections.isEmpty()) {
+             // select any section, then BFS around it to find all of its neighbours to form a region
+             // once no more neighbours are found, the region is complete
+@@ -798,6 +1122,7 @@ public final class ThreadedRegionizer<R extends ThreadedRegionizer.ThreadedRegio
+         }
+ 
+         region.split(newRegionsMap, newRegionsSet);
++        FOLIAGE_SPLITS.addAndGet(newRegions.size() - 1L); // Foliage - light cone
+ 
+         // only after invoking data callbacks
+ 
+@@ -811,6 +1136,11 @@ public final class ThreadedRegionizer<R extends ThreadedRegionizer.ThreadedRegio
+         }
+     }
+ 
++    // Foliage start - light cone: shown by /foliage
++    public static final java.util.concurrent.atomic.AtomicLong FOLIAGE_MERGES = new java.util.concurrent.atomic.AtomicLong();
++    public static final java.util.concurrent.atomic.AtomicLong FOLIAGE_SPLITS = new java.util.concurrent.atomic.AtomicLong();
++    // Foliage end - light cone
++
+     public static final class ThreadedRegion<R extends ThreadedRegionData<R, S>, S extends ThreadedRegionSectionData> {
+ 
+         private static final AtomicLong REGION_ID_GENERATOR = new AtomicLong();
+@@ -821,6 +1151,7 @@ public final class ThreadedRegionizer<R extends ThreadedRegionizer.ThreadedRegio
+         private static final int STATE_DEAD          = 3;
+ 
+         public final long id;
++        volatile boolean foliage$checkSplit; // Foliage - light cone: set by the region's tick thread
+         boolean foliage$lightConeRecalc; // Foliage - light cone: a released reach ring left dead sections; only touched under the region lock
+ 
+         private int state;
+@@ -956,6 +1287,17 @@ public final class ThreadedRegionizer<R extends ThreadedRegionizer.ThreadedRegio
+             this.regioniser.onRegionDestroy(this);
+         }
+ 
++        // Foliage start - light cone
++        private boolean hasSolidSection() {
++            for (final ThreadedRegionSection<R, S> section : this.sectionByKey.values()) {
++                if (section.isSolid()) {
++                    return true;
++                }
++            }
++            return false;
++        }
++        // Foliage end - light cone
++
+         private final boolean hasNoAliveSections() {
+             return this.deadSections.size() == this.sectionByKey.size();
+         }
+@@ -1027,6 +1369,7 @@ public final class ThreadedRegionizer<R extends ThreadedRegionizer.ThreadedRegio
+                 }
+             }
+ 
++            if (!this.sectionByKey.isEmpty()) FOLIAGE_MERGES.incrementAndGet(); // Foliage - light cone
+             // finally, merge data
+             if (this.data != null) {
+                 this.data.mergeInto(mergeTarget);
+@@ -1080,28 +1423,32 @@ public final class ThreadedRegionizer<R extends ThreadedRegionizer.ThreadedRegio
+             return this.state == STATE_TICKING;
+         }
+ 
+-        /** The ticking region this one has to wait for before it can be merged and tick (directly or through others), or null. */
+-        public ThreadedRegion<R, S> foliage$waitsForMerge() {
++        /**
++         * Takes a region that waits to be merged with a ticking one next to it, like {@link #tryMarkTicking} does with a
++         * normal one: until {@link #markNotTicking} nobody else can use it or merge it away. A ticking region has nothing
++         * to merge into, so an empty region takes over its links; they all merge when the last of them is released.
++         */
++        public boolean foliage$tryMarkInactive() {
+             this.regioniser.acquireWriteLock();
+             try {
+                 if (this.state != STATE_TRANSIENT) {
+-                    return null;
++                    return false;
+                 }
+-                final ReferenceOpenHashSet<ThreadedRegion<R, S>> seen = new ReferenceOpenHashSet<>();
+-                final java.util.ArrayDeque<ThreadedRegion<R, S>> todo = new java.util.ArrayDeque<>();
+-                todo.add(this);
+-                while (!todo.isEmpty()) {
+-                    final ThreadedRegion<R, S> region = todo.poll();
+-                    if (!seen.add(region)) {
+-                        continue;
+-                    }
+-                    if (region.state == STATE_TICKING) {
+-                        return region;
++                if (!this.mergeIntoLater.isEmpty()) {
++                    final ThreadedRegion<R, S> link = new ThreadedRegion<>(this.regioniser);
++                    link.onCreate();
++                    for (final ThreadedRegion<R, S> region : this.mergeIntoLater) {
++                        if (!region.expectingMergeFrom.remove(this)) {
++                            throw new IllegalStateException("Region " + this + " was not supposed to merge into " + region + "?");
++                        }
++                        link.mergeIntoLater(region);
+                     }
+-                    todo.addAll(region.mergeIntoLater);
+-                    todo.addAll(region.expectingMergeFrom);
++                    this.mergeIntoLater.clear();
++                    link.mergeIntoLater(this);
+                 }
+-                return null;
++                this.state = STATE_TICKING;
++                this.regioniser.callbacks.onRegionActive(this); // from here on like any region held by a cross-region call
++                return true;
+             } finally {
+                 this.regioniser.releaseWriteLock();
+             }
+@@ -1202,6 +1549,7 @@ public final class ThreadedRegionizer<R extends ThreadedRegionizer.ThreadedRegio
+         private final long[] chunksBitset;
+         private int chunkCount;
+         private int nonEmptyNeighbours;
++        private int coreCount; // Foliage - light cone: loaded chunks; only touched under the region lock
+ 
+         private ThreadedRegion<R, S> region;
+         private static final VarHandle REGION_HANDLE = ConcurrentUtil.getVarHandle(ThreadedRegionSection.class, "region", ThreadedRegion.class);
+@@ -1292,6 +1640,12 @@ public final class ThreadedRegionizer<R extends ThreadedRegionizer.ThreadedRegio
+             return this.chunkCount == 0;
+         }
+ 
++        // Foliage start - light cone
++        private boolean isSolid() {
++            return this.coreCount != 0 || this.nonEmptyNeighbours != 0;
++        }
++        // Foliage end - light cone
++
+         private boolean hasOnlyOneChunk() {
+             return this.chunkCount == 1;
+         }
+diff --git a/io/papermc/paper/threadedregions/TickRegions.java b/io/papermc/paper/threadedregions/TickRegions.java
+index c80e9185abd75a57ddd524dd87199d5ee3590d7c..d3ac0c8a939c29654c5689d1d4b7a1b8755fb5a9 100644
+--- a/io/papermc/paper/threadedregions/TickRegions.java
++++ b/io/papermc/paper/threadedregions/TickRegions.java
+@@ -70,7 +70,7 @@ public final class TickRegions implements ThreadedRegionizer.RegionCallbacks<Tic
+             final GlobalConfiguration.ThreadedRegions.LightCone lc = config.lightCone;
+             if (lc != null) {
+                 io.github.clre20.foliage.compat.LightCone.configure(io.github.clre20.foliage.compat.LightCone.ENABLED,
+-                    io.github.clre20.foliage.compat.LightCone.SECTION_EXPONENT, lc.lookaheadTicks, lc.bufferBlocks, lc.decoupleAfter, lc.updateIntervalTicks);
++                    io.github.clre20.foliage.compat.LightCone.SECTION_EXPONENT, lc.lookaheadTicks, lc.marginBlocks, lc.decoupleAfter, lc.updateIntervalTicks, io.github.clre20.foliage.compat.LightCone.GAP_CHUNKS);
+             }
+             // Foliage end - light cone
+             return;
+@@ -80,7 +80,7 @@ public final class TickRegions implements ThreadedRegionizer.RegionCallbacks<Tic
+         // Foliage start - light cone regions: smaller sections, reach grows with entity speed
+         final GlobalConfiguration.ThreadedRegions.LightCone lc = config.lightCone;
+         if (lc != null) {
+-            io.github.clre20.foliage.compat.LightCone.configure(lc.enabled, lc.sectionExponent, lc.lookaheadTicks, lc.bufferBlocks, lc.decoupleAfter, lc.updateIntervalTicks);
++            io.github.clre20.foliage.compat.LightCone.configure(lc.enabled, lc.sectionExponent, lc.lookaheadTicks, lc.marginBlocks, lc.decoupleAfter, lc.updateIntervalTicks, lc.gapChunks);
+             if (lc.enabled) {
+                 gridExponent = io.github.clre20.foliage.compat.LightCone.SECTION_EXPONENT;
+             }
+diff --git a/io/papermc/paper/threadedregions/commands/CommandFoliage.java b/io/papermc/paper/threadedregions/commands/CommandFoliage.java
+index 85ce5f36f7a7a2f838345001ad3dc0a1a9e1cf9c..9eadecc61e9e1e9c653c5396a1a185c6a0103ff8 100644
+--- a/io/papermc/paper/threadedregions/commands/CommandFoliage.java
++++ b/io/papermc/paper/threadedregions/commands/CommandFoliage.java
+@@ -124,7 +124,9 @@ public final class CommandFoliage extends Command {
+         final TextComponent.Builder out = Component.text()
+             .append(Component.text("Foliage 狀態\n", HEADER, TextDecoration.BOLD));
+ 
+-        out.append(line("模式：", info(SerialMode.ENABLED
++        out.append(line("模式：", info(SerialMode.ENABLED && io.github.clre20.foliage.compat.ParallelTicks.ENABLED
++            ? "平行相容模式（各區域同時在 " + io.github.clre20.foliage.compat.ParallelTicks.THREADS + " 條 tick 執行緒上跑，插件由插件鎖保護，不需要修改）"
++            : SerialMode.ENABLED
+             ? "單執行緒相容模式（所有區域依序在 1 條 tick 執行緒上跑，等同 Paper）"
+             : "多執行緒（區域平行）")));
+         out.append(line("可用 CPU：", info(cpuText())));
+@@ -177,9 +179,10 @@ public final class CommandFoliage extends Command {
+                 maxBlocks = Math.max(maxBlocks, st[1]);
+                 sectionBlocks = 16 << level.regioniser.sectionChunkShift;
+             }
+-            out.append(line("光錐區域：", info("啟用｜區段 " + sectionBlocks + " 格｜延伸中 " + boosted + " 個區段（最遠多 " + maxBlocks
++            out.append(line("光錐區域：", info("啟用｜外圍留白 " + io.github.clre20.foliage.compat.LightCone.GAP_CHUNKS + " 區塊｜區段 " + sectionBlocks + " 格｜延伸中 " + boosted + " 個區段（最遠多 " + maxBlocks
+                 + " 格）｜最快實體 " + ONE.get().format(io.github.clre20.foliage.compat.LightCone.lastFastest * 20.0) + " 格/秒"
+-                + "｜合併 " + io.github.clre20.foliage.compat.LightCone.RAISES.get() + " 次、解耦 " + io.github.clre20.foliage.compat.LightCone.LOWERS.get() + " 次")));
++                + "｜延伸 " + io.github.clre20.foliage.compat.LightCone.RAISES.get() + " 次、縮回 " + io.github.clre20.foliage.compat.LightCone.LOWERS.get()
++                + " 次｜區域合併 " + io.papermc.paper.threadedregions.ThreadedRegionizer.FOLIAGE_MERGES.get() + " 次、拆開 " + io.papermc.paper.threadedregions.ThreadedRegionizer.FOLIAGE_SPLITS.get() + " 次")));
+         } else {
+             out.append(line("光錐區域：", Component.text("未啟用（config/paper-global.yml 的 threaded-regions.light-cone.enabled）", MUTED)));
+         }
+diff --git a/io/papermc/paper/threadedregions/scheduler/FoliaRegionScheduler.java b/io/papermc/paper/threadedregions/scheduler/FoliaRegionScheduler.java
+index 08e957e5605561f00de81e20646e132bff42996f..35ffb3ed520062d2bfaf5a6e0b733cf75ca84c12 100644
+--- a/io/papermc/paper/threadedregions/scheduler/FoliaRegionScheduler.java
++++ b/io/papermc/paper/threadedregions/scheduler/FoliaRegionScheduler.java
+@@ -330,12 +330,14 @@ public final class FoliaRegionScheduler implements RegionScheduler {
+                 return;
+             }
+ 
++            final Object foliage$locks = io.github.clre20.foliage.compat.PluginLocks.enterRegionTask(this.plugin); // Foliage - parallel mode
+             try {
+                 this.run.accept(this);
+             } catch (final Throwable throwable) {
+                 this.plugin.getLogger().log(Level.WARNING, "Location task for " + this.plugin.getDescription().getFullName()
+                     + " in world " + world + " at " + chunkX + ", " + chunkZ + " generated an exception", throwable);
+             } finally {
++                io.github.clre20.foliage.compat.PluginLocks.exit(foliage$locks); // Foliage - parallel mode
+                 boolean reschedule = false;
+                  if (!repeating) {
+                     this.setStateVolatile(STATE_FINISHED);
+diff --git a/net/minecraft/server/commands/TeleportCommand.java b/net/minecraft/server/commands/TeleportCommand.java
+index 16b4fb308a6ded8e3372e239a7eb2c4b08fa9848..e8e9d72b29957a61e394d8b1a9bebc0cc8f92010 100644
+--- a/net/minecraft/server/commands/TeleportCommand.java
++++ b/net/minecraft/server/commands/TeleportCommand.java
+@@ -264,7 +264,7 @@ public class TeleportCommand {
+                 if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(victim)) {
+                     final int chunkX = Mth.floor(x) >> 4;
+                     final int chunkZ = Mth.floor(z) >> 4;
+-                    if (level == victim.level() && ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(level, chunkX, chunkZ, 8)
++                    if (level == victim.level() && ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(level, chunkX, chunkZ, io.github.clre20.foliage.compat.LightCone.ownRadius(8))
+                         && level.areChunksLoadedForMove(victim.getBoundingBoxAt(x, y, z))) {
+                         if (victim.teleportTo(level, relativeOrAbsoluteX, relativeOrAbsoluteY, relativeOrAbsoluteZ, relatives, newYRot, newXRot, true, org.bukkit.event.player.PlayerTeleportEvent.TeleportCause.COMMAND)) { // Paper - teleport cause
+                             foliage$teleported(source, victim, lookAt);
+diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
+index f89d7c0effd6d7422ca724fb51d9019b548d0b66..9db3a1e8d834f134d39e0b681d3f1c8054279cf4 100644
+--- a/net/minecraft/server/level/ServerLevel.java
++++ b/net/minecraft/server/level/ServerLevel.java
+@@ -716,9 +716,9 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+     public final io.papermc.paper.threadedregions.ThreadedRegionizer<io.papermc.paper.threadedregions.TickRegions.TickRegionData, io.papermc.paper.threadedregions.TickRegions.TickRegionSectionData> regioniser;
+     {
+         this.regioniser = new io.papermc.paper.threadedregions.ThreadedRegionizer<>(
+-                (int)Math.max(1L, (8L * 16L * 16L) / (1L << (2 * (io.papermc.paper.threadedregions.TickRegions.getRegionChunkShift())))),
++                io.github.clre20.foliage.compat.LightCone.recalcSections(io.papermc.paper.threadedregions.TickRegions.getRegionChunkShift()), // Foliage - light cone: gap
+                 (1.0 / 6.0),
+-                Math.max(1, 8 / (1 << io.papermc.paper.threadedregions.TickRegions.getRegionChunkShift())),
++                io.github.clre20.foliage.compat.LightCone.createRadius(io.papermc.paper.threadedregions.TickRegions.getRegionChunkShift()), // Foliage - light cone: gap
+                 1,
+                 io.papermc.paper.threadedregions.TickRegions.getRegionChunkShift(),
+                 this,
+diff --git a/net/minecraft/server/network/ServerGamePacketListenerImpl.java b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
+index b0863a18aa15cfe88f12b304214870957baeaa3b..0c7622753e87716ba04fa97b0df8bbcca6e3c878 100644
+--- a/net/minecraft/server/network/ServerGamePacketListenerImpl.java
++++ b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
+@@ -2156,7 +2156,7 @@ public class ServerGamePacketListenerImpl
+                 case ABORT_DESTROY_BLOCK:
+                 case STOP_DESTROY_BLOCK:
+                     // Paper start - Don't allow digging into unloaded chunks
+-                    if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.player.level(), pos.getX() >> 4, pos.getZ() >> 4, 8) || this.player.level().getChunkIfLoadedImmediately(pos.getX() >> 4, pos.getZ() >> 4) == null || !this.player.isWithinBlockInteractionRange(pos, 1.0)) { // Folia - region threading - don't destroy blocks not owned
++                    if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.player.level(), pos.getX() >> 4, pos.getZ() >> 4, io.github.clre20.foliage.compat.LightCone.ownRadius(8)) || this.player.level().getChunkIfLoadedImmediately(pos.getX() >> 4, pos.getZ() >> 4) == null || !this.player.isWithinBlockInteractionRange(pos, 1.0)) { // Folia - region threading - don't destroy blocks not owned
+                         this.player.connection.ackBlockChangesUpTo(packet.getSequence());
+                         return;
+                     }
+@@ -2245,7 +2245,7 @@ public class ServerGamePacketListenerImpl
+                 }
+                 // Paper end - improve distance check
+                 BlockPos pos = blockHit.getBlockPos();
+-                if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.player.level(), pos.getX() >> 4, pos.getZ() >> 4, 8) &&  this.player.isWithinBlockInteractionRange(pos, 1.0)) { // Folia - do not allow players to interact with blocks outside the current region
++                if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.player.level(), pos.getX() >> 4, pos.getZ() >> 4, io.github.clre20.foliage.compat.LightCone.ownRadius(8)) &&  this.player.isWithinBlockInteractionRange(pos, 1.0)) { // Folia - do not allow players to interact with blocks outside the current region
+                     Vec3 distance = location.subtract(Vec3.atCenterOf(pos));
+                     double limit = 1.0000001;
+                     if (Math.abs(distance.x()) < 1.0000001 && Math.abs(distance.y()) < 1.0000001 && Math.abs(distance.z()) < 1.0000001) {
+diff --git a/net/minecraft/world/entity/ai/village/VillageSiege.java b/net/minecraft/world/entity/ai/village/VillageSiege.java
+index db46007d0d679d286b8bb62f6da65d7173e28720..ad1f47c92392e2f468253313021f4def97e47115 100644
+--- a/net/minecraft/world/entity/ai/village/VillageSiege.java
++++ b/net/minecraft/world/entity/ai/village/VillageSiege.java
+@@ -31,7 +31,7 @@ public class VillageSiege implements CustomSpawner {
+         // Folia start - region threading
+         // check if the spawn pos is no longer owned by this region
+         if (worldData.villageSiegeState.siegeState != VillageSiege.State.SIEGE_DONE
+-                && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(level, worldData.villageSiegeState.spawnX >> 4, worldData.villageSiegeState.spawnZ >> 4, 8)) {
++                && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(level, worldData.villageSiegeState.spawnX >> 4, worldData.villageSiegeState.spawnZ >> 4, io.github.clre20.foliage.compat.LightCone.ownRadius(8))) {
+             // can't spawn here, just re-set
+             worldData.villageSiegeState = new io.papermc.paper.threadedregions.RegionizedWorldData.VillageSiegeState();
+         }
+diff --git a/net/minecraft/world/entity/ai/village/poi/PoiManager.java b/net/minecraft/world/entity/ai/village/poi/PoiManager.java
+index 816fae86e0ff6e7a7abe330dd8df3928f8309307..fef90e0ce0537d669c21ac82b5bed38edb1c9e32 100644
+--- a/net/minecraft/world/entity/ai/village/poi/PoiManager.java
++++ b/net/minecraft/world/entity/ai/village/poi/PoiManager.java
+@@ -75,6 +75,8 @@ public class PoiManager extends SectionStorage<PoiSection, PoiSection.Packed> im
+         final int chunkY = ca.spottedleaf.moonrise.common.util.CoordinateUtils.getChunkSectionY(pos);
+         final int chunkZ = ca.spottedleaf.moonrise.common.util.CoordinateUtils.getChunkSectionZ(pos);
+ 
++        // Foliage - light cone: a search may reach past this region's gap into the empty shell of the next one; nothing to find there
++        if (io.github.clre20.foliage.compat.LightCone.softShells() && ca.spottedleaf.moonrise.common.util.TickThread.isTickThread() && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.world, chunkX, chunkZ)) return Optional.empty();
+         ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this.world, chunkX, chunkZ, "Accessing poi chunk off-main");
+ 
+         final ca.spottedleaf.moonrise.patches.chunk_system.level.poi.PoiChunk ret = ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemServerLevel)this.world).moonrise$getChunkTaskScheduler().chunkHolderManager.getPoiChunkIfLoaded(chunkX, chunkZ, true);
+@@ -88,6 +90,8 @@ public class PoiManager extends SectionStorage<PoiSection, PoiSection.Packed> im
+         final int chunkY = ca.spottedleaf.moonrise.common.util.CoordinateUtils.getChunkSectionY(pos);
+         final int chunkZ = ca.spottedleaf.moonrise.common.util.CoordinateUtils.getChunkSectionZ(pos);
+ 
++        // Foliage - light cone: a search may reach past this region's gap into the empty shell of the next one; nothing to find there
++        if (io.github.clre20.foliage.compat.LightCone.softShells() && ca.spottedleaf.moonrise.common.util.TickThread.isTickThread() && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.world, chunkX, chunkZ)) return Optional.empty();
+         ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this.world, chunkX, chunkZ, "Accessing poi chunk off-main");
+ 
+         final ca.spottedleaf.moonrise.patches.chunk_system.scheduling.ChunkHolderManager manager = ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemServerLevel)this.world).moonrise$getChunkTaskScheduler().chunkHolderManager;
+diff --git a/net/minecraft/world/entity/raid/Raid.java b/net/minecraft/world/entity/raid/Raid.java
+index 32e20979b9343efa6b5903c7b6baf351205654a0..cbe5e656e4de0cddb8421f765792e6483e2d331c 100644
+--- a/net/minecraft/world/entity/raid/Raid.java
++++ b/net/minecraft/world/entity/raid/Raid.java
+@@ -136,7 +136,7 @@ public class Raid {
+     // Folia start - make raids thread-safe
+     public boolean ownsRaid(ServerLevel world) {
+         BlockPos center = this.getCenter();
+-        return center != null && ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(world, center.getX() >> 4, center.getZ() >> 4, 8);
++        return center != null && ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(world, center.getX() >> 4, center.getZ() >> 4, io.github.clre20.foliage.compat.LightCone.ownRadius(8));
+     }
+     // Folia end - make raids thread-safe
+ 
+diff --git a/net/minecraft/world/level/Level.java b/net/minecraft/world/level/Level.java
+index 8c85260160378cf0f2baf4b1e3ba40ab79baa3f0..3981fd1ec6b6fdd414af520397789092f43a4cd5 100644
+--- a/net/minecraft/world/level/Level.java
++++ b/net/minecraft/world/level/Level.java
+@@ -218,7 +218,10 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+         Profiler.get().incrementCounter("getEntities");
+         final List<T> ret = new java.util.ArrayList<>();
+ 
++        final boolean foliage$partly = io.github.clre20.foliage.compat.LightCone.isWide(boundingBox) && io.github.clre20.foliage.compat.LightCone.beginQuery((ServerLevel)(Object)this, boundingBox); // Foliage - light cone
++        try { // Foliage - light cone
+         ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemLevel)this).moonrise$getEntityLookup().getEntities(entityClass, null, boundingBox, ret, predicate);
++        } finally { if (foliage$partly) io.github.clre20.foliage.compat.LightCone.endQuery(); } // Foliage - light cone
+ 
+         return ret;
+     }
+@@ -1857,7 +1860,8 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+ 
+     @Override
+     public List<Entity> getEntities(final @Nullable Entity except, final AABB bb, final Predicate<? super Entity> selector) {
+-        ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread((ServerLevel)this, bb, "Cannot getEntities asynchronously"); // Folia - region threading
++        final boolean foliage$partly = io.github.clre20.foliage.compat.LightCone.beginQuery((ServerLevel)this, bb); // Folia - region threading // Foliage - light cone: the box may reach into other regions
++        try { // Foliage - light cone
+         Profiler.get().incrementCounter("getEntities");
+         // Paper start - rewrite chunk system
+         final List<Entity> ret = new java.util.ArrayList<>();
+@@ -1867,6 +1871,7 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+         ca.spottedleaf.moonrise.common.PlatformHooks.get().addToGetEntities((Level)(Object)this, except, bb, selector, ret);
+ 
+         return ret;
++        } finally { if (foliage$partly) io.github.clre20.foliage.compat.LightCone.endQuery(); } // Foliage - light cone
+         // Paper end - rewrite chunk system
+     }
+ 
+@@ -1887,7 +1892,19 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+     public <T extends Entity> void getEntities(final EntityTypeTest<Entity, T> entityTypeTest,
+                                                final AABB boundingBox, final Predicate<? super T> predicate,
+                                                final List<? super T> into, final int maxCount) {
+-        ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this, boundingBox, "Cannot getEntities asynchronously"); // Folia - region threading
++        // Foliage start - light cone: the box may reach into other regions
++        final boolean partly = io.github.clre20.foliage.compat.LightCone.beginQuery((ServerLevel)this, boundingBox); // Folia - region threading
++        try {
++            this.foliage$getEntities(entityTypeTest, boundingBox, predicate, into, maxCount);
++        } finally {
++            if (partly) io.github.clre20.foliage.compat.LightCone.endQuery();
++        }
++    }
++
++    private <T extends Entity> void foliage$getEntities(final EntityTypeTest<Entity, T> entityTypeTest,
++                                               final AABB boundingBox, final Predicate<? super T> predicate,
++                                               final List<? super T> into, final int maxCount) {
++        // Foliage end - light cone
+         Profiler.get().incrementCounter("getEntities");
+ 
+         if (entityTypeTest instanceof net.minecraft.world.entity.EntityType<T> byType) {

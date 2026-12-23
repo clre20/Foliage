@@ -1,0 +1,680 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clre20 <167730039+clre20@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 19:22:47 +0800
+Subject: [PATCH] Foliage r32
+
+
+diff --git a/src/main/java/io/github/clre20/foliage/compat/InternalAccess.java b/src/main/java/io/github/clre20/foliage/compat/InternalAccess.java
+index 498c04d0335cbca057f2c3c0b75a9aa8c5e6662d..59334d2381d328004e23bd868979d2d313a266af 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/InternalAccess.java
++++ b/src/main/java/io/github/clre20/foliage/compat/InternalAccess.java
+@@ -65,7 +65,7 @@ public final class InternalAccess {
+ 
+     /** Whether a call to an internal method can run while other regions tick, whatever object it is called on. */
+     static boolean harmless(final String owner, final String name, final String desc) {
+-        if (HANDLES.contains(name)) {
++        if (HANDLES.contains(name) || RegionBridgeTransformer.constant(owner, name, desc)) {
+             return true;
+         }
+         // Bukkit objects in CraftBukkit clothes: the region bridges enter their region
+diff --git a/src/main/java/io/github/clre20/foliage/compat/LightCone.java b/src/main/java/io/github/clre20/foliage/compat/LightCone.java
+index 7a07922ef3cbf1054796282e981f97f252e752d8..f4aebd928f7dd624850fd71e1a59c69260895c99 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/LightCone.java
++++ b/src/main/java/io/github/clre20/foliage/compat/LightCone.java
+@@ -1,9 +1,11 @@
+ package io.github.clre20.foliage.compat;
+ 
+ import ca.spottedleaf.moonrise.common.util.CoordinateUtils;
++import ca.spottedleaf.moonrise.common.util.TickThread;
+ import io.papermc.paper.threadedregions.ThreadedRegionizer;
+ import io.papermc.paper.threadedregions.TickRegions;
+ import it.unimi.dsi.fastutil.longs.Long2DoubleOpenHashMap;
++import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
+ import java.util.Map;
+ import java.util.concurrent.ConcurrentHashMap;
+ import java.util.concurrent.atomic.AtomicLong;
+@@ -16,17 +18,22 @@ import net.minecraft.world.phys.Vec3;
+  * the lookahead merge in advance; when the entity slows down the reach is released after a few quiet updates (hysteresis)
+  * and the region splits again on Folia's normal dead section recalculation.
+  *
+- * <p>Reach (in sections) = ceil((speed x lookahead + buffer) / section width) - base create radius, capped by the
++ * <p>Every region keeps {@link #GAP_CHUNKS} empty chunks around its loaded area (Folia: 8); regions whose gaps would touch merge.
++ * A section's reach (in sections, on top of that gap) = ceil((speed x lookahead + margin - gap) / section width), capped by the
+  * simulation distance. Updated from each region's own tick thread at the end of its tick.</p>
++ *
++ * <p>The same goes for what does not move but looks far (beacon, conduit, mobs calling for help): a search that finds
++ * another region's loaded chunks makes the two merge, see {@link #beginQuery}.</p>
+  */
+ public final class LightCone {
+ 
+     public static volatile boolean ENABLED = false;
+     public static volatile int SECTION_EXPONENT = 2;
+-    public static volatile int LOOKAHEAD_TICKS = 20;
+-    public static volatile int BUFFER_BLOCKS = 32;
+-    public static volatile int DECOUPLE_AFTER = 5;
+-    public static volatile int UPDATE_INTERVAL = 20;
++    public static volatile int LOOKAHEAD_TICKS = 10;
++    public static volatile int MARGIN_BLOCKS = 8;
++    public static volatile int DECOUPLE_AFTER = 20;
++    public static volatile int UPDATE_INTERVAL = 5;
++    public static volatile int GAP_CHUNKS = 2;
+     /** Below this horizontal speed (blocks/tick) an entity does not extend the reach; players walk at ~0.22. */
+     public static final double MIN_SPEED = 0.05;
+     /** Faster than this is a teleport, not movement. */
+@@ -43,20 +50,51 @@ public final class LightCone {
+     private LightCone() {
+     }
+ 
+-    public static void configure(final boolean enabled, final int sectionExponent, final int lookaheadTicks, final int bufferBlocks,
+-                                 final int decoupleAfter, final int updateIntervalTicks) {
++    public static void configure(final boolean enabled, final int sectionExponent, final int lookaheadTicks, final int marginBlocks,
++                                 final int decoupleAfter, final int updateIntervalTicks, final int gapChunks) {
+         ENABLED = enabled;
+-        SECTION_EXPONENT = Math.max(0, Math.min(4, sectionExponent));
++        GAP_CHUNKS = Math.max(1, Math.min(32, gapChunks));
++        // a section may not be wider than the gap
++        SECTION_EXPONENT = Math.min(Math.max(0, Math.min(4, sectionExponent)), 31 - Integer.numberOfLeadingZeros(GAP_CHUNKS));
+         LOOKAHEAD_TICKS = Math.max(1, Math.min(200, lookaheadTicks));
+-        BUFFER_BLOCKS = Math.max(0, Math.min(256, bufferBlocks));
++        MARGIN_BLOCKS = Math.max(0, Math.min(256, marginBlocks));
+         DECOUPLE_AFTER = Math.max(1, Math.min(100, decoupleAfter));
+         UPDATE_INTERVAL = Math.max(1, Math.min(200, updateIntervalTicks));
+     }
+ 
++    /** Only loaded chunks keep regions apart, see ThreadedRegionizer; with Folia's gap everything stays like in Folia. */
++    public static boolean softShells() {
++        return ENABLED && GAP_CHUNKS < 8;
++    }
++
++    /** Ticks between two checks whether a region can split although nothing of it was unloaded. */
++    private static final int SPLIT_CHECK_TICKS = 100;
++
++    /** How many sections around a section with chunks belong to its region: the gap in sections. */
++    public static int createRadius(final int shift) {
++        final int gap = ENABLED ? GAP_CHUNKS : 8;
++        return Math.max(1, (gap + (1 << shift) - 1) >> shift);
++    }
++
++    /**
++     * Region size from which on it is checked for parts that can split off. Folia waits for 2048 chunks, which is two
++     * players with its gap of 8; with a smaller gap two players are fewer chunks and would never split.
++     */
++    public static int recalcSections(final int shift) {
++        final int chunks = ENABLED && GAP_CHUNKS < 8 ? 256 : 2048;
++        return Math.max(1, chunks >> (2 * shift));
++    }
++
+     /** Called on the region's tick thread right after its tick. */
+     public static void afterRegionTick(final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> region,
+                                        final long ignoredTicksRun) {
+-        if (!ENABLED || region.getData().getCurrentTick() % UPDATE_INTERVAL != 0) {
++        if (!ENABLED) {
++            return;
++        }
++        if (region.getData().getCurrentTick() % SPLIT_CHECK_TICKS == 0) {
++            region.regioniser.checkSplit(region);
++        }
++        if (region.getData().getCurrentTick() % UPDATE_INTERVAL != 0) {
+             return;
+         }
+         final long tickCount = region.getData().getCurrentTick();
+@@ -93,17 +131,31 @@ public final class LightCone {
+         }
+ 
+         final ConcurrentHashMap<Long, Integer> streak = LOWER_STREAK.computeIfAbsent(world, w -> new ConcurrentHashMap<>());
+-        // raise (or keep) sections that have fast entities now
++        final Long2IntOpenHashMap wanted = new Long2IntOpenHashMap();
+         for (final Long2DoubleOpenHashMap.Entry e : fastest.long2DoubleEntrySet()) {
+-            final long key = e.getLongKey();
+-            final int want = Math.min(maxReach, Math.max(0,
+-                (int) Math.ceil((e.getDoubleValue() * LOOKAHEAD_TICKS + BUFFER_BLOCKS) / sectionBlocks) - base));
+-            apply(rz, streak, key, want);
++            wanted.put(e.getLongKey(), Math.min(maxReach, Math.max(0,
++                (int) Math.ceil((e.getDoubleValue() * LOOKAHEAD_TICKS + MARGIN_BLOCKS) / sectionBlocks) - base)));
++        }
++        // searches that reached another region (beacons, conduits, mobs that call others), see beginQuery
++        final ConcurrentHashMap<Long, Search> searches = SEARCHES.get(world);
++        if (searches != null) {
++            for (final Map.Entry<Long, Search> e : searches.entrySet()) {
++                final long key = e.getKey();
++                if (now - e.getValue().last > SEARCH_KEEP_NANOS) {
++                    searches.remove(key, e.getValue());
++                } else if (rz.getRegionAtUnsynchronised(CoordinateUtils.getChunkX(key) << shift, CoordinateUtils.getChunkZ(key) << shift) == region) {
++                    wanted.put(key, Math.max(wanted.get(key), Math.max(1, e.getValue().sections - base)));
++                }
++            }
++        }
++        // raise (or keep) sections that reach further now
++        for (final Long2IntOpenHashMap.Entry e : wanted.long2IntEntrySet()) {
++            apply(rz, streak, e.getLongKey(), e.getIntValue());
+         }
+         // sections of this region that reach further than they need to; orphaned sections (no region) are released too
+         for (final Map.Entry<Long, Integer> e : rz.getSectionReachView().entrySet()) {
+             final long key = e.getKey();
+-            if (fastest.containsKey(key)) {
++            if (wanted.containsKey(key)) {
+                 continue;
+             }
+             final int cx = CoordinateUtils.getChunkX(key) << shift;
+@@ -141,6 +193,107 @@ public final class LightCone {
+         }
+     }
+ 
++    // ---------------------------------------------------------------- searches for entities that reach over the gap
++
++    /** A search made again and again keeps the regions together; one that is over lets them go after this time. */
++    private static final long SEARCH_KEEP_NANOS = 10_000_000_000L;
++    private static final int MAX_SEARCH_BLOCKS = 128; // Folia's gap: vanilla never looks further
++
++    private static final class Search {
++        final int sections;
++        volatile long last;
++
++        Search(final int sections, final long last) {
++            this.sections = sections;
++            this.last = last;
++        }
++    }
++
++    private static final ConcurrentHashMap<ServerLevel, ConcurrentHashMap<Long, Search>> SEARCHES = new ConcurrentHashMap<>();
++
++    /** How many searches that must not see other regions' entities run now, on any thread. */
++    public static final java.util.concurrent.atomic.AtomicInteger PARTLY = new java.util.concurrent.atomic.AtomicInteger();
++    private static final ThreadLocal<int[]> PARTLY_HERE = ThreadLocal.withInitial(() -> new int[1]);
++
++    /** Folia's distance checks count on its gap of 8 chunks; a loaded chunk only has {@link #GAP_CHUNKS} around it. */
++    public static int ownRadius(final int chunks) {
++        return softShells() ? Math.min(chunks, GAP_CHUNKS) : chunks;
++    }
++
++    /** Whether a search around something that ticks can leave the region. */
++    public static boolean isWide(final net.minecraft.world.phys.AABB box) {
++        final double blocks = GAP_CHUNKS * 32.0;
++        return softShells() && (box.maxX - box.minX > blocks || box.maxZ - box.minZ > blocks);
++    }
++
++    /**
++     * Before a search for entities. If the box holds loaded chunks of another region: plugin code stops the other
++     * regions and sees everything like on Paper; the server itself asks for the two regions to merge and sees the other
++     * one's entities from then on. Returns whether {@link #endQuery} has to be called.
++     */
++    public static boolean beginQuery(final ServerLevel world, final net.minecraft.world.phys.AABB box) {
++        final boolean owned = TickThread.isTickThreadFor(world, box);
++        if (owned && (SEARCHES.isEmpty() || !isWide(box))) {
++            return false;
++        }
++        final int shift = world.regioniser.sectionChunkShift;
++        final int chunkX = net.minecraft.util.Mth.floor((box.minX + box.maxX) * 0.5) >> 4;
++        final int chunkZ = net.minecraft.util.Mth.floor((box.minZ + box.maxZ) * 0.5) >> 4;
++        final long key = CoordinateUtils.getChunkKey(chunkX >> shift, chunkZ >> shift);
++        final ConcurrentHashMap<Long, Search> known = SEARCHES.get(world);
++        final Search search = known == null ? null : known.get(key);
++        if (search != null) {
++            search.last = System.nanoTime();
++        }
++        if (owned) {
++            return false;
++        }
++        if (!TickThread.isTickThreadFor(world, chunkX, chunkZ) && !readsAll()) {
++            ParallelTicks.needWorld(); // plugin code looking somewhere else
++            if (readsAll()) {
++                return false;
++            }
++            TickThread.ensureTickThread(world, box, "Cannot getEntities asynchronously");
++        }
++        if (!world.moonrise$getEntityLookup().foliage$reachesOthers(box)) {
++            return false;
++        }
++        ParallelTicks.needWorld();
++        if (readsAll()) {
++            return false;
++        }
++        if (ENABLED) {
++            final double half = Math.min(MAX_SEARCH_BLOCKS, Math.max(box.maxX - box.minX, box.maxZ - box.minZ) * 0.5);
++            final int sections = (int) Math.ceil(half / (16 << shift));
++            if (search == null || search.sections < sections) {
++                SEARCHES.computeIfAbsent(world, w -> new ConcurrentHashMap<>()).put(key, new Search(sections, System.nanoTime()));
++            }
++        }
++        PARTLY_HERE.get()[0]++;
++        PARTLY.incrementAndGet();
++        return true;
++    }
++
++    private static boolean readsAll() {
++        return SerialMode.ENABLED && ParallelTicks.holdsWorld();
++    }
++
++    /** The world was unloaded. */
++    public static void forget(final ServerLevel world) {
++        LOWER_STREAK.remove(world);
++        SEARCHES.remove(world);
++    }
++
++    public static void endQuery() {
++        PARTLY_HERE.get()[0]--;
++        PARTLY.decrementAndGet();
++    }
++
++    /** Only asked while such a search runs somewhere. */
++    public static boolean skips(final ca.spottedleaf.moonrise.patches.chunk_system.level.entity.ChunkEntitySlices chunk) {
++        return PARTLY_HERE.get()[0] != 0 && !TickThread.isTickThreadFor(chunk.world, chunk.chunkX, chunk.chunkZ);
++    }
++
+     /** {sections with reach, largest reach in blocks} for one world */
+     public static int[] stats(final ServerLevel world) {
+         final Map<Long, Integer> view = world.regioniser.getSectionReachView();
+diff --git a/src/main/java/io/github/clre20/foliage/compat/ParallelTicks.java b/src/main/java/io/github/clre20/foliage/compat/ParallelTicks.java
+index 0e1b87f106ab5c5f072303034f44e2bebed207e3..888ba75d52c40176515619aa389e7d4fbeefe264 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/ParallelTicks.java
++++ b/src/main/java/io/github/clre20/foliage/compat/ParallelTicks.java
+@@ -72,6 +72,7 @@ public final class ParallelTicks {
+         final ArrayList<Loan> loans = new ArrayList<>(); // loans to give back at the end of a plugin call
+         final ArrayList<ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData>> kept = new ArrayList<>(); // regions a scheduler task touched and is not inside of now
+         final ArrayList<Loan> keptLoans = new ArrayList<>(); // the same for regions on loan
++        int busy; // > 0 while its region is in the middle of a change that nobody else may see, see beginChange
+         int keepFrame; // PluginLocks depth of the scheduler task that keeps them, 0 = none
+         boolean laneTaken; // by stopWorld, given back by resume
+         long stopStart;
+@@ -287,17 +288,22 @@ public final class ParallelTicks {
+         volatile String where;
+     }
+ 
+-    /** One tick of a region; {@code over} once it ended. */
++    /** The tick the sync scheduler is in; set before it looks at the first task. */
++    public static volatile int schedulerTick;
++
++    /** One tick of a region. */
+     public static final class TickMark {
+-        volatile boolean over;
++        /** Scheduler tick in which it ended, or MAX_VALUE. */
++        private volatile int overAt = Integer.MAX_VALUE;
+         private int waitedAt = -1; // global tick thread only
+ 
+         /**
+          * Whether a sync task made during this region tick may run in scheduler tick {@code now}. On Paper it never runs
+-         * before the tick that made it is over. All tasks made in one tick wait together, so they keep their order.
++         * before the tick that made it is over. All tasks made in one tick wait together, so they keep their order. A tick
++         * that ended while {@code now} was already running waits too: the region's tick before it may have been put off.
+          */
+         public boolean mayRun(final int now) {
+-            if (this.waitedAt != now && this.over) {
++            if (this.waitedAt != now && this.overAt < now) {
+                 return true;
+             }
+             this.waitedAt = now;
+@@ -324,7 +330,7 @@ public final class ParallelTicks {
+     private static void regionEnded(final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> region) {
+         final long now = System.nanoTime();
+         final long took = now - state().tickStart;
+-        state().mark.over = true;
++        state().mark.overAt = schedulerTick;
+         state().mark = null;
+         synchronized (ACTIVE_LOCK) {
+             if (--active == 0) {
+@@ -441,6 +447,9 @@ public final class ParallelTicks {
+             return null;
+         }
+         final State lender = STATES.get(holder);
++        if (lender.busy != 0 && st.busy == 0) {
++            return null; // it borrows from this thread instead, which is parked now too, and goes first
++        }
+         lender.lentTo.add(me);
+         final Object wanted = st.waitingFor;
+         st.waitingFor = null;
+@@ -452,6 +461,23 @@ public final class ParallelTicks {
+         return loan;
+     }
+ 
++    /**
++     * The server changes something of the region that has to be complete before other code runs in it (an entity gets
++     * into or out of the world), and calls plugins meanwhile. Until {@link #endChange} the region is not lent: of two
++     * threads waiting for each other this one goes ahead.
++     */
++    public static boolean beginChange() {
++        if (!ENABLED) {
++            return false;
++        }
++        state().busy++;
++        return true;
++    }
++
++    public static void endChange() {
++        state().busy--;
++    }
++
+     /** End of a call into a region on loan: a scheduler task keeps the loan like it keeps regions, so that not every call borrows anew. */
+     static void leave(final Loan loan) {
+         final State st = state();
+@@ -496,6 +522,16 @@ public final class ParallelTicks {
+         return acquire(region, 0);
+     }
+ 
++    /** Takes a region that waits to be merged and does not tick, see ThreadedRegion#foliage$tryMarkInactive; released like a MARKED one. */
++    static boolean acquireInactive(final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> region) {
++        if (!region.foliage$tryMarkInactive()) {
++            return false;
++        }
++        OWNER.put(region, Thread.currentThread());
++        BRIDGES.increment();
++        return true;
++    }
++
+     private static Object acquire(final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> region, final int frame) {
+         final Thread me = Thread.currentThread();
+         if (OWNER.get(region) == me) {
+@@ -835,18 +871,6 @@ public final class ParallelTicks {
+         state().taskWaits = 0;
+     }
+ 
+-    /** Gives up the regions kept for later (one of them may stop another region from being merged). */
+-    static void letGoKept() {
+-        final State st = STATES.get(Thread.currentThread());
+-        if (st != null) {
+-            letGo(st);
+-        }
+-    }
+-
+-    static void letGo(final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> region) {
+-        giveUp(region);
+-    }
+-
+     private static void letGo(final State st) {
+         while (!st.kept.isEmpty()) {
+             giveUp(st.kept.removeLast());
+diff --git a/src/main/java/io/github/clre20/foliage/compat/PluginLocks.java b/src/main/java/io/github/clre20/foliage/compat/PluginLocks.java
+index 07af788f2d407ca4cc6d7f23273ac82a061b82d4..bcaa9a7380953447720ff94ea0a6a91a856959b5 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/PluginLocks.java
++++ b/src/main/java/io/github/clre20/foliage/compat/PluginLocks.java
+@@ -174,6 +174,18 @@ public final class PluginLocks {
+         return token;
+     }
+ 
++    /** Takes the locks for one task of the region or entity scheduler: on Paper these run on the main thread like any other task. */
++    public static Object enterRegionTask(final Plugin plugin) {
++        if (!parallelRegionTick()) {
++            return null;
++        }
++        if (!plugin.getPluginMeta().isFoliaSupported()) {
++            return enterPlugin(plugin, "區域排程", true);
++        }
++        DEPTH.get()[0]++; // no lock, but its server-wide calls stop the other regions
++        return NO_LOCKS;
++    }
++
+     /**
+      * Locks for code of whichever plugin loaded {@code type} (a PlaceholderAPI expansion). PlaceholderAPI's downloaded
+      * expansions belong to no plugin: they take a lock per jar once the jar is analysed, the global lock before that
+diff --git a/src/main/java/io/github/clre20/foliage/compat/RegionBridgeTransformer.java b/src/main/java/io/github/clre20/foliage/compat/RegionBridgeTransformer.java
+index 5e66c2e4843467d146abc6b7cf0e296508abd8cf..92b08617fa693436632c3b2257df5a7fb984d47f 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/RegionBridgeTransformer.java
++++ b/src/main/java/io/github/clre20/foliage/compat/RegionBridgeTransformer.java
+@@ -43,6 +43,34 @@ public final class RegionBridgeTransformer {
+         "isPlaced", "equals", "hashCode", "toString"
+     );
+ 
++    /** Interfaces outside org.bukkit.entity and org.bukkit.block whose methods entities and block states have. */
++    private static final Set<String> ENTITY_PARENTS = Set.of(
++        "org/bukkit/Nameable", "org/bukkit/attribute/Attributable", "org/bukkit/loot/Lootable", "org/bukkit/material/Colorable",
++        "org/bukkit/persistence/PersistentDataHolder", "org/bukkit/projectiles/ProjectileSource"
++    );
++
++    /** What never changes about an entity: read directly, without entering its region. */
++    private static final Set<String> CONSTANT_ENTITY = Set.of("getUniqueId", "getEntityId", "getType", "getServer", "getScheduler");
++    private static final Set<String> CONSTANT_PLAYER = Set.of("getName", "isOnline", "getPlayer");
++
++    /**
++     * Calls that need no region at all. Entering one may wait and lend the plugin's lock meanwhile, which a plugin
++     * searching its list with {@code player.equals(other)} does not expect.
++     */
++    static boolean constant(final String owner, final String name, final String desc) {
++        if (name.equals("equals") && desc.equals("(Ljava/lang/Object;)Z") || name.equals("hashCode") && desc.equals("()I")) {
++            return true;
++        }
++        if (!desc.startsWith("()") || !(owner.startsWith("org/bukkit/entity/") || owner.startsWith("org/bukkit/craftbukkit/entity/"))) {
++            return false;
++        }
++        return CONSTANT_ENTITY.contains(name) || name.equals("toString")
++            || CONSTANT_PLAYER.contains(name) && (owner.endsWith("/Player") || owner.endsWith("/CraftPlayer") || owner.endsWith("HumanEntity"));
++    }
++
++    /** Location methods that hand themselves to the world: the API calls it directly, not through a bridge. */
++    private static final Set<String> LOCATION_WORLD = Set.of("getChunk", "toHighestLocation", "createExplosion", "isGenerated");
++
+     private static final Set<String> WORLD_XYZ_BLOCK = Set.of(
+         "getBlockData", "getType", "setType", "setBlockData", "getBlockState", "getBiome", "setBiome",
+         "getComputedBiome", "getLightLevel"
+@@ -120,6 +148,9 @@ public final class RegionBridgeTransformer {
+     }
+ 
+     static Kind classify(final String owner, final String name, final String desc) {
++        if (constant(owner, name, desc)) {
++            return null;
++        }
+         if (owner.startsWith("org/bukkit/entity/") || owner.startsWith("org/bukkit/craftbukkit/entity/")) {
+             return Kind.ENTITY;
+         }
+@@ -138,6 +169,9 @@ public final class RegionBridgeTransformer {
+             || owner.equals("org/bukkit/inventory/InventoryHolder") || owner.equals("org/bukkit/inventory/BlockInventoryHolder")) {
+             return Kind.ENTITY; // RegionContext#enterEntity resolves equipment holders and block states
+         }
++        if (ENTITY_PARENTS.contains(owner)) {
++            return Kind.ENTITY; // Entity::setCustomName is compiled as Nameable::setCustomName; other implementations are left alone
++        }
+         if (owner.equals("java/lang/reflect/Method") && name.equals("invoke") && desc.equals(REFLECT_DESC)) {
+             return Kind.REFLECT; // plugins driving NMS objects through reflection from scheduler tasks (CustomLootX)
+         }
+@@ -165,6 +199,9 @@ public final class RegionBridgeTransformer {
+                 return Kind.WORLD_XZ_CHUNK;
+             }
+         }
++        if (owner.equals("org/bukkit/Location") && (LOCATION_WORLD.contains(name) || name.startsWith("getNearby"))) {
++            return Kind.LOCATION;
++        }
+         return null;
+     }
+ 
+@@ -236,6 +273,43 @@ public final class RegionBridgeTransformer {
+                     super.visitFieldInsn(opcode, owner, fName, fDesc);
+                 }
+ 
++                // method references: runTask(plugin, entity::remove), players.forEach(Player::updateInventory)
++                @Override
++                public void visitInvokeDynamicInsn(final String iName, final String iDesc, final org.objectweb.asm.Handle bootstrap, final Object... args) {
++                    if (bootstrap.getOwner().equals("java/lang/invoke/LambdaMetafactory")) {
++                        for (int i = 0; i < args.length; i++) {
++                            if (args[i] instanceof org.objectweb.asm.Handle handle) {
++                                final org.objectweb.asm.Handle bridged = this.bridgeHandle(handle);
++                                if (bridged != null) {
++                                    args[i] = bridged;
++                                    BridgeClassVisitor.this.changed = true;
++                                }
++                            }
++                        }
++                    }
++                    super.visitInvokeDynamicInsn(iName, iDesc, bootstrap, args);
++                }
++
++                /** The bridge of the referenced method as a static handle, which takes the object as its first argument; null if it needs none. */
++                private org.objectweb.asm.Handle bridgeHandle(final org.objectweb.asm.Handle handle) {
++                    final int opcode = handle.getTag() == Opcodes.H_INVOKEINTERFACE ? Opcodes.INVOKEINTERFACE
++                        : handle.getTag() == Opcodes.H_INVOKEVIRTUAL ? Opcodes.INVOKEVIRTUAL : 0;
++                    if (opcode == 0 || handle.getOwner().startsWith("[")) {
++                        return null;
++                    }
++                    Kind kind = classify(handle.getOwner(), handle.getName(), handle.getDesc());
++                    if (kind == null && InternalAccess.isInternal(handle.getOwner()) && !handle.getOwner().equals(BridgeClassVisitor.this.superName)
++                        && !InternalAccess.harmless(handle.getOwner(), handle.getName(), handle.getDesc())) {
++                        kind = Kind.INTERNAL;
++                    }
++                    if (kind == null) {
++                        return null;
++                    }
++                    final Bridge bridge = BridgeClassVisitor.this.bridgeFor(new Call(opcode, handle.getOwner(), handle.getName(), handle.getDesc(), handle.isInterface()), kind);
++                    return bridge == null ? null : new org.objectweb.asm.Handle(Opcodes.H_INVOKESTATIC, BridgeClassVisitor.this.className, bridge.name(),
++                        bridgeDesc(bridge.call()), BridgeClassVisitor.this.isInterface);
++                }
++
+                 @Override
+                 public void visitMethodInsn(final int opcode, final String owner, final String mName, final String mDesc, final boolean itf) {
+                     if (BridgeClassVisitor.this.hideFolia && this.rewriteClassLookup(opcode, owner, mName, mDesc)) {
+@@ -344,7 +418,7 @@ public final class RegionBridgeTransformer {
+                         break;
+                     }
+                 }
+-                if (argIndex < 0) {
++                if (argIndex < 0 && !call.owner().equals("org/bukkit/Location")) { // -1: the receiver itself
+                     return null;
+                 }
+             }
+diff --git a/src/main/java/io/github/clre20/foliage/compat/RegionContext.java b/src/main/java/io/github/clre20/foliage/compat/RegionContext.java
+index 8c3d811ee9e673a935b0d88cbeb2611e7f32a32c..07d0d5ca9cd8eea8a3f2876454d152d69e8e0018 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/RegionContext.java
++++ b/src/main/java/io/github/clre20/foliage/compat/RegionContext.java
+@@ -21,7 +21,7 @@ import org.bukkit.craftbukkit.entity.CraftEntity;
+ public final class RegionContext {
+ 
+     /** Returned when no switch happened. */
+-    static final Object NONE = new Object();
++    public static final Object NONE = new Object();
+     /** Returned when the previous region was "no region" (global tick, plugin enable, console). */
+     private static final Object NO_REGION = new Object();
+ 
+@@ -250,25 +250,15 @@ public final class RegionContext {
+                         ParallelTicks.Loan loan) {
+     }
+ 
+-    /** Takes and enters the region; null when it is gone or was only free to be merged now, so the chunk has to be looked up again. */
++    /** Takes and enters the region; null when it is gone, so the chunk has to be looked up again. */
+     private static Object take(final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> target) {
+         Object got = ParallelTicks.acquire(target);
+         if (got == ParallelTicks.Acquire.GONE) {
+             // a region made or joined by a chunk load next to a ticking region stays inactive until that one's tick is over
+-            ParallelTicks.letGoKept();
+-            final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> partner = target.foliage$waitsForMerge();
+-            if (partner == null) {
++            if (!ParallelTicks.acquireInactive(target)) {
+                 return null;
+             }
+-            got = ParallelTicks.acquire(partner);
+-            if (got == ParallelTicks.Acquire.MARKED) {
+-                ParallelTicks.letGo(partner); // merges them
+-                return null;
+-            }
+-            if (got == ParallelTicks.Acquire.GONE) {
+-                return null;
+-            }
+-            // this thread is inside that region (or uses it on loan): nobody can tick or merge the inactive one before it is done
++            got = ParallelTicks.Acquire.MARKED;
+         }
+         final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> previous =
+             TickRegionScheduler.swapTickingRegion(target);
+diff --git a/src/main/java/io/papermc/paper/configuration/GlobalConfiguration.java b/src/main/java/io/papermc/paper/configuration/GlobalConfiguration.java
+index c1c6a9731a8ec6c6fc928cc145b14e7dbda6844a..00aac2c0325a76ee59d48aeb04f710080d75289d 100644
+--- a/src/main/java/io/papermc/paper/configuration/GlobalConfiguration.java
++++ b/src/main/java/io/papermc/paper/configuration/GlobalConfiguration.java
+@@ -409,16 +409,18 @@ public class GlobalConfiguration extends ConfigurationPart {
+         public class LightCone extends ConfigurationPart {
+             @Comment("Light cone regions: sections with fast entities reach further so regions merge before anything can cross. Restart required.")
+             public boolean enabled = false;
+-            @Comment("Region section size when enabled: 2 = 4x4 chunks (grid-exponent is used when disabled). Restart required.")
++            @Comment("Empty chunks every region keeps around its loaded area; regions whose gaps would touch merge (Folia: 8). Fast entities add to it. Restart required.")
++            public int gapChunks = 2;
++            @Comment("Largest region section size when enabled: 2 = 4x4 chunks; a smaller gap uses smaller sections. Restart required.")
+             public int sectionExponent = 2;
+-            @Comment("How far ahead (ticks) the fastest entity of a section is projected")
+-            public int lookaheadTicks = 20;
++            @Comment("How far ahead (ticks) the fastest entity of a section is projected; more than two update intervals")
++            public int lookaheadTicks = 10;
+             @Comment("Extra blocks added to the projected distance")
+-            public int bufferBlocks = 32;
++            public int marginBlocks = 8;
+             @Comment("Consecutive quiet updates before a section's reach shrinks (hysteresis)")
+-            public int decoupleAfter = 5;
++            public int decoupleAfter = 20;
+             @Comment("Ticks between reach updates of a region")
+-            public int updateIntervalTicks = 20;
++            public int updateIntervalTicks = 5;
+         }
+         // Foliage end - light cone regions
+         // Foliage start - phase C: plugin locks
+diff --git a/src/main/java/io/papermc/paper/threadedregions/scheduler/FoliaEntityScheduler.java b/src/main/java/io/papermc/paper/threadedregions/scheduler/FoliaEntityScheduler.java
+index 45cf8599aa5d5c7f1b44702da26fa9869e952eec..100c1c7c622c3d1e06d3608bfd7165cbf1a48bb3 100644
+--- a/src/main/java/io/papermc/paper/threadedregions/scheduler/FoliaEntityScheduler.java
++++ b/src/main/java/io/papermc/paper/threadedregions/scheduler/FoliaEntityScheduler.java
+@@ -162,6 +162,7 @@ public final class FoliaEntityScheduler implements EntityScheduler {
+ 
+             final boolean retired = entity.isRemoved();
+ 
++            final Object foliage$locks = io.github.clre20.foliage.compat.PluginLocks.enterRegionTask(this.plugin); // Foliage - parallel mode
+             try {
+                 if (!retired) {
+                     this.run.accept(this);
+@@ -173,6 +174,7 @@ public final class FoliaEntityScheduler implements EntityScheduler {
+             } catch (final Throwable throwable) {
+                 this.plugin.getLogger().log(Level.WARNING, "Entity task for " + this.plugin.getDescription().getFullName() + " generated an exception", throwable);
+             } finally {
++                io.github.clre20.foliage.compat.PluginLocks.exit(foliage$locks); // Foliage - parallel mode
+                 boolean reschedule = false;
+                 if (!repeating && !retired) {
+                     this.setStateVolatile(STATE_FINISHED);
+diff --git a/src/main/java/org/bukkit/craftbukkit/CraftServer.java b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
+index d4e82386f5c5eb050b5d364d2280481be5230c28..c6264e13c42e510856ff713e0e175f41d01f2292 100644
+--- a/src/main/java/org/bukkit/craftbukkit/CraftServer.java
++++ b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
+@@ -1378,6 +1378,7 @@ public final class CraftServer implements Server {
+ 
+         this.worlds.remove(world.getName().toLowerCase(Locale.ROOT));
+         this.console.removeLevel(handle);
++        io.github.clre20.foliage.compat.LightCone.forget(handle); // Foliage - light cone
+         return true;
+     }
+ 
+diff --git a/src/main/java/org/bukkit/craftbukkit/CraftWorld.java b/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
+index 0b050f9370525e3576d9a3b26f3dc505ce74a55c..46187890d9c351d0bc7322a550e5df953561b003 100644
+--- a/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
++++ b/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
+@@ -392,6 +392,18 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+ 
+     @Override
+     public Chunk getChunkAt(int x, int z) {
++        // Foliage start - serial mode: also reached through API classes (Block, Location), which have no bridge
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.getHandle(), x, z)) {
++            final Object token = io.github.clre20.foliage.compat.RegionContext.enterWorldChunk(this, x, z);
++            if (token != io.github.clre20.foliage.compat.RegionContext.NONE) {
++                try {
++                    return this.getChunkAt(x, z);
++                } finally {
++                    io.github.clre20.foliage.compat.RegionContext.exit(token);
++                }
++            }
++        }
++        // Foliage end - serial mode
+         if (!this.foliage$serialSyncLoad(x, z)) // Foliage - serial mode: Paper sync loads unloaded chunks here
+         ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this.getHandle(), x, z, "Async chunk retrieval"); // Folia - region threading
+         warnUnsafeChunk("getting a faraway chunk", x, z); // Paper
+diff --git a/src/main/java/org/bukkit/craftbukkit/entity/CraftEntity.java b/src/main/java/org/bukkit/craftbukkit/entity/CraftEntity.java
+index ec87a564854e42f635bcbeedd51ba715bdae2bd6..cf5a45e84a0c1822de0b0c96ac4606e629aa056c 100644
+--- a/src/main/java/org/bukkit/craftbukkit/entity/CraftEntity.java
++++ b/src/main/java/org/bukkit/craftbukkit/entity/CraftEntity.java
+@@ -430,7 +430,7 @@ public abstract class CraftEntity implements org.bukkit.entity.Entity {
+ 
+     @Override
+     public int getEntityId() {
+-        return this.getHandle().getId();
++        return this.entity.getId(); // Foliage - parallel mode: never changes, read from any region
+     }
+ 
+     @Override
+diff --git a/src/main/java/org/bukkit/craftbukkit/scheduler/CraftScheduler.java b/src/main/java/org/bukkit/craftbukkit/scheduler/CraftScheduler.java
+index 1313b7ab12a4074b187d457fd6d4154c2910375b..6b231ffc2e98db1f2e80fc4faed0c9fd71f57b34 100644
+--- a/src/main/java/org/bukkit/craftbukkit/scheduler/CraftScheduler.java
++++ b/src/main/java/org/bukkit/craftbukkit/scheduler/CraftScheduler.java
+@@ -452,6 +452,7 @@ public class CraftScheduler implements BukkitScheduler {
+      */
+     public void mainThreadHeartbeat() {
+         this.currentTick++;
++        if (!this.isAsyncScheduler) io.github.clre20.foliage.compat.ParallelTicks.schedulerTick = this.currentTick; // Foliage - parallel mode
+         // Paper start
+         if (!this.isAsyncScheduler) {
+             this.asyncScheduler.mainThreadHeartbeat();
