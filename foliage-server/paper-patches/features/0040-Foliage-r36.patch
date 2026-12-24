@@ -1,0 +1,402 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clre20 <167730039+clre20@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 00:28:26 +0800
+Subject: [PATCH] Foliage r36
+
+
+diff --git a/src/main/java/ca/spottedleaf/moonrise/common/util/TickThread.java b/src/main/java/ca/spottedleaf/moonrise/common/util/TickThread.java
+index f186b4a26bc43ddc1444b48979ec7e176890e6b4..7a58e2f7d1623f1c3ae2377c2fce1f6b5b30d743 100644
+--- a/src/main/java/ca/spottedleaf/moonrise/common/util/TickThread.java
++++ b/src/main/java/ca/spottedleaf/moonrise/common/util/TickThread.java
+@@ -54,7 +54,15 @@ public class TickThread extends Thread {
+         }
+     }
+ 
++    private static final String BLOCK_READ_REASON = "Cannot read world asynchronously"; // Foliage - serial mode
++
+     public static void ensureTickThread(final Level world, final BlockPos pos, final String reason) {
++        // Foliage start - serial mode: Folia's checks in CraftBlock's getters; Paper has none, async threads read blocks
++        // there (Slimefun ticks its machines from an async task)
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED && BLOCK_READ_REASON.equals(reason) && !isTickThread()) {
++            return;
++        }
++        // Foliage end - serial mode
+         if (!isTickThreadFor(world, pos)) {
+             final String ex = "Thread failed main thread check: " +
+                                reason + ", context=" + getThreadContext() + ", world=" + WorldUtil.getWorldName(world) + ", block_pos=" + pos;
+diff --git a/src/main/java/io/github/clre20/foliage/compat/BlockEntityTickerList.java b/src/main/java/io/github/clre20/foliage/compat/BlockEntityTickerList.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..516fc5777e8b340c8226499998e34b62d21b5405
+--- /dev/null
++++ b/src/main/java/io/github/clre20/foliage/compat/BlockEntityTickerList.java
+@@ -0,0 +1,165 @@
++package io.github.clre20.foliage.compat;
++
++import io.papermc.paper.threadedregions.RegionizedWorldData;
++import java.util.AbstractList;
++import java.util.Collection;
++import java.util.Iterator;
++import java.util.List;
++import java.util.NoSuchElementException;
++import net.minecraft.core.BlockPos;
++import net.minecraft.server.level.ServerLevel;
++import net.minecraft.world.level.Level;
++import net.minecraft.world.level.block.entity.TickingBlockEntity;
++
++/**
++ * What plugins see in Paper's public field {@code Level.blockEntityTickers} (SuperiorSkyblock2 swaps the ticker of
++ * spawners in it). Folia keeps one such list per region. Inside a region tick this is the region's own list; anywhere
++ * else it is the lists of all regions one after another, with the other regions stopped. New tickers go to the region
++ * that owns their position.
++ */
++public final class BlockEntityTickerList extends AbstractList<TickingBlockEntity> {
++
++    private final Level level;
++
++    public BlockEntityTickerList(final Level level) {
++        this.level = level;
++    }
++
++    private List<List<TickingBlockEntity>> lists() {
++        final RegionizedWorldData own = this.level.getCurrentWorldData();
++        if (own != null) {
++            return List.of(own.getBlockEntityTickers());
++        }
++        if (!(this.level instanceof ServerLevel world)) {
++            return List.of();
++        }
++        ParallelTicks.needWorld();
++        return RegionizedWorldData.foliage$blockEntityTickers(world);
++    }
++
++    @Override
++    public int size() {
++        int size = 0;
++        for (final List<TickingBlockEntity> list : this.lists()) {
++            size += list.size();
++        }
++        return size;
++    }
++
++    @Override
++    public TickingBlockEntity get(final int index) {
++        int i = index;
++        for (final List<TickingBlockEntity> list : this.lists()) {
++            if (i < list.size()) {
++                return list.get(i);
++            }
++            i -= list.size();
++        }
++        throw new IndexOutOfBoundsException(index);
++    }
++
++    @Override
++    public TickingBlockEntity set(final int index, final TickingBlockEntity ticker) {
++        int i = index;
++        for (final List<TickingBlockEntity> list : this.lists()) {
++            if (i < list.size()) {
++                return list.set(i, ticker);
++            }
++            i -= list.size();
++        }
++        throw new IndexOutOfBoundsException(index);
++    }
++
++    @Override
++    public TickingBlockEntity remove(final int index) {
++        int i = index;
++        for (final List<TickingBlockEntity> list : this.lists()) {
++            if (i < list.size()) {
++                return list.remove(i);
++            }
++            i -= list.size();
++        }
++        throw new IndexOutOfBoundsException(index);
++    }
++
++    /** At the end of the list of the region that owns the ticker's position; the order between regions means nothing. */
++    @Override
++    public boolean add(final TickingBlockEntity ticker) {
++        final BlockPos pos = ticker.getPos();
++        final RegionizedWorldData own = this.level.getCurrentWorldData();
++        if (own != null && ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.level, pos)) {
++            return own.getBlockEntityTickers().add(ticker);
++        }
++        ParallelTicks.needWorld();
++        final RegionizedWorldData owner = this.level instanceof ServerLevel world
++            ? RegionizedWorldData.foliage$ownerOf(world, pos.getX() >> 4, pos.getZ() >> 4) : null;
++        return owner != null && owner.getBlockEntityTickers().add(ticker); // no region: the chunk is not loaded, nothing would tick it
++    }
++
++    @Override
++    public void add(final int index, final TickingBlockEntity ticker) {
++        this.add(ticker);
++    }
++
++    @Override
++    public boolean addAll(final Collection<? extends TickingBlockEntity> tickers) {
++        boolean changed = false;
++        for (final TickingBlockEntity ticker : tickers) {
++            changed |= this.add(ticker);
++        }
++        return changed;
++    }
++
++    @Override
++    public boolean addAll(final int index, final Collection<? extends TickingBlockEntity> tickers) {
++        return this.addAll(tickers);
++    }
++
++    @Override
++    public boolean remove(final Object ticker) {
++        for (final List<TickingBlockEntity> list : this.lists()) {
++            if (list.remove(ticker)) {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    @Override
++    public Iterator<TickingBlockEntity> iterator() {
++        final Iterator<List<TickingBlockEntity>> lists = this.lists().iterator();
++        return new Iterator<>() {
++            private Iterator<TickingBlockEntity> current = java.util.Collections.emptyIterator();
++            private Iterator<TickingBlockEntity> last;
++
++            @Override
++            public boolean hasNext() {
++                while (!this.current.hasNext()) {
++                    if (!lists.hasNext()) {
++                        return false;
++                    }
++                    this.current = lists.next().iterator();
++                }
++                return true;
++            }
++
++            @Override
++            public TickingBlockEntity next() {
++                if (!this.hasNext()) {
++                    throw new NoSuchElementException();
++                }
++                this.last = this.current;
++                return this.current.next();
++            }
++
++            @Override
++            public void remove() {
++                if (this.last == null) {
++                    throw new IllegalStateException();
++                }
++                this.last.remove();
++                this.last = null;
++            }
++        };
++    }
++}
+diff --git a/src/main/java/io/github/clre20/foliage/compat/LevelFieldCompat.java b/src/main/java/io/github/clre20/foliage/compat/LevelFieldCompat.java
+index 0ae305e2c88aa2c3dd4ebc120baddddfc42030c6..e4dd1b89230f1f3120d6742a02583277d7d393b5 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/LevelFieldCompat.java
++++ b/src/main/java/io/github/clre20/foliage/compat/LevelFieldCompat.java
+@@ -27,6 +27,9 @@ public final class LevelFieldCompat {
+         Map.entry("captureTreeGeneration", "Z"),
+         Map.entry("capturedBlockStates", "Ljava/util/Map;"),
+         Map.entry("capturedTileEntities", "Ljava/util/Map;"),
++        Map.entry("capturedBlockEntities", "Ljava/util/Map;"), // Paper's name since 26.3
++        Map.entry("explosionDensityCache", "Ljava/util/Map;"),
++        Map.entry("redstoneUpdateInfos", "Ljava/util/ArrayDeque;"),
+         Map.entry("captureDrops", "Ljava/util/List;"),
+         Map.entry("currentPrimedTnt", "I"),
+         Map.entry("wakeupInactiveRemainingAnimals", "I"),
+@@ -47,7 +50,7 @@ public final class LevelFieldCompat {
+         final MethodHandles.Lookup lookup = MethodHandles.lookup();
+         for (final String name : FIELDS.keySet()) {
+             try {
+-                final java.lang.reflect.Field f = RegionizedWorldData.class.getField(name);
++                final java.lang.reflect.Field f = RegionizedWorldData.class.getField(name.equals("capturedBlockEntities") ? "capturedTileEntities" : name);
+                 handles.put(name, lookup.unreflectVarHandle(f));
+             } catch (final ReflectiveOperationException e) {
+                 throw new ExceptionInInitializerError(e);
+@@ -101,14 +104,14 @@ public final class LevelFieldCompat {
+     public static Object getL(final Object level, final String name) {
+         final RegionizedWorldData d = data(level);
+         if (d == null) {
+-            return name.startsWith("captured") ? new java.util.LinkedHashMap<>() : null;
++            return name.startsWith("captured") || name.equals("explosionDensityCache") ? new java.util.LinkedHashMap<>() : null;
+         }
+         return HANDLES.get(name).get(d);
+     }
+ 
+     public static void setL(final Object level, final Object value, final String name) {
+         final RegionizedWorldData d = data(level);
+-        if (d != null && !name.startsWith("captured")) { // the capture maps are final in Paper too
++        if (d != null && !name.startsWith("captured") && !name.equals("explosionDensityCache")) { // final in Paper too
+             HANDLES.get(name).set(d, value);
+         }
+     }
+diff --git a/src/main/java/io/github/clre20/foliage/compat/PluginLocks.java b/src/main/java/io/github/clre20/foliage/compat/PluginLocks.java
+index 4506a07486d3d92d37755324c16801316cfa7155..db08babb9db21e41b81780f969fa6436c2a97c75 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/PluginLocks.java
++++ b/src/main/java/io/github/clre20/foliage/compat/PluginLocks.java
+@@ -123,6 +123,17 @@ public final class PluginLocks {
+         return PLUGIN_LOCKS.computeIfAbsent(plugin, k -> new OwnedLock());
+     }
+ 
++    private static final Map<String, Resolved> OWN_LOCK = new ConcurrentHashMap<>();
++
++    /**
++     * Players come and go one after another on Paper, and plugins keep their list of players in plain collections, even
++     * some that support Folia (ModelEngine). These events are rare, so Folia-supported plugins take their own lock for them too.
++     */
++    private static boolean movesPlayers(final Event event) {
++        return event instanceof org.bukkit.event.player.PlayerJoinEvent || event instanceof org.bukkit.event.player.PlayerQuitEvent
++            || event instanceof org.bukkit.event.player.PlayerChangedWorldEvent;
++    }
++
+     /** Takes the locks for one event handler; pass the result to {@link #exit}. Returns null when nothing was taken. */
+     public static Object enter(final RegisteredListener registration, final Event event) {
+         // Paper runs asynchronous events (chat, pre-login, plugin async events) concurrently with the main thread and
+@@ -131,13 +142,17 @@ public final class PluginLocks {
+             return null;
+         }
+         final Plugin plugin = registration.getPlugin();
+-        if (plugin.getPluginMeta().isFoliaSupported()) {
++        final boolean foliaSupported = plugin.getPluginMeta().isFoliaSupported();
++        if (foliaSupported && !movesPlayers(event)) {
+             return null;
+         }
+         final Exec exec = ACCEPTS.get(registration.getExecutor().getClass());
+         if (exec != null && !exec.event().isInstance(event)) {
+             return null; // the executor skips this event
+         }
++        if (foliaSupported) {
++            return take(plugin.getName(), OWN_LOCK.computeIfAbsent(plugin.getName(), name -> build(false, new TreeSet<>(java.util.Set.of(name)))), "事件", false);
++        }
+         final Class<?> listenerClass = registration.getListener().getClass();
+         final Map<String, Resolved> perEvent = exec != null ? exec.plans() : CACHE.get(listenerClass);
+         final String eventName = event.getClass().getName();
+diff --git a/src/main/java/io/github/clre20/foliage/compat/RegionBridgeTransformer.java b/src/main/java/io/github/clre20/foliage/compat/RegionBridgeTransformer.java
+index 6a691ef8e66514c321195c812e5dbcdf45d913f9..a7097331e0fa8d8cc45d9e71125a2c6f78736ca0 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/RegionBridgeTransformer.java
++++ b/src/main/java/io/github/clre20/foliage/compat/RegionBridgeTransformer.java
+@@ -229,6 +229,8 @@ public final class RegionBridgeTransformer {
+         return null;
+     }
+ 
++    private static final String IDENTIFYABLE = "Lnet/minecraft/world/level/entity/UniquelyIdentifyable;";
++
+     private static final class BridgeClassVisitor extends ClassVisitor {
+ 
+         private final Map<Call, Bridge> bridges = new LinkedHashMap<>();
+@@ -284,6 +286,12 @@ public final class RegionBridgeTransformer {
+                         BridgeClassVisitor.this.changed = true;
+                         return;
+                     }
++                    if ((opcode == Opcodes.GETSTATIC || opcode == Opcodes.PUTSTATIC) && StaticFieldCompat.redirects(owner, fName, fDesc)) {
++                        super.visitMethodInsn(Opcodes.INVOKESTATIC, StaticFieldCompat.OWNER, opcode == Opcodes.GETSTATIC ? fName : "set" + fName,
++                            opcode == Opcodes.GETSTATIC ? "()" + fDesc : "(" + fDesc + ")V", false);
++                        BridgeClassVisitor.this.changed = true;
++                        return;
++                    }
+                     if (InternalAccess.isInternal(owner)) {
+                         if (opcode == Opcodes.GETFIELD && !InternalAccess.harmlessRead(owner, fDesc)) {
+                             super.visitInsn(Opcodes.DUP);
+@@ -341,6 +349,15 @@ public final class RegionBridgeTransformer {
+ 
+                 @Override
+                 public void visitMethodInsn(final int opcode, final String owner, final String mName, final String mDesc, final boolean itf) {
++                    if (owner.equals("net/minecraft/world/entity/EntityReference") && mDesc.contains(IDENTIFYABLE)) {
++                        // Folia narrowed the type parameter of EntityReference from UniquelyIdentifyable to Entity
++                        if (mDesc.contains(IDENTIFYABLE + ")")) {
++                            super.visitTypeInsn(Opcodes.CHECKCAST, "net/minecraft/world/entity/Entity");
++                        }
++                        super.visitMethodInsn(opcode, owner, mName, mDesc.replace(IDENTIFYABLE, "Lnet/minecraft/world/entity/Entity;"), itf);
++                        BridgeClassVisitor.this.changed = true;
++                        return;
++                    }
+                     if (BridgeClassVisitor.this.hideFolia && this.rewriteClassLookup(opcode, owner, mName, mDesc)) {
+                         BridgeClassVisitor.this.changed = true;
+                         return;
+diff --git a/src/main/java/io/github/clre20/foliage/compat/StaticFieldCompat.java b/src/main/java/io/github/clre20/foliage/compat/StaticFieldCompat.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..08e7f729d969c2c19532e8090c2b9bfa1fd35b2d
+--- /dev/null
++++ b/src/main/java/io/github/clre20/foliage/compat/StaticFieldCompat.java
+@@ -0,0 +1,56 @@
++package io.github.clre20.foliage.compat;
++
++import java.text.SimpleDateFormat;
++import java.util.Map;
++import net.minecraft.core.BlockPos;
++import net.minecraft.server.players.BanListEntry;
++import net.minecraft.world.level.block.SaplingBlock;
++import org.bukkit.TreeType;
++import org.bukkit.craftbukkit.event.CraftEventFactory;
++
++/**
++ * Static fields of Paper that Folia turned into one value per thread. {@link RegionBridgeTransformer} sends plugin
++ * reads and writes of the old field to the methods here, which use the value of the current thread.
++ */
++public final class StaticFieldCompat {
++
++    public static final String OWNER = "io/github/clre20/foliage/compat/StaticFieldCompat";
++
++    /** owner.name -> JVM descriptor, as declared by Paper; the getter has the field's name, the setter "set" in front. */
++    private static final Map<String, String> FIELDS = Map.of(
++        "net/minecraft/world/level/block/SaplingBlock.treeType", "Lorg/bukkit/TreeType;",
++        "org/bukkit/craftbukkit/event/CraftEventFactory.sourceBlockOverride", "Lnet/minecraft/core/BlockPos;",
++        "net/minecraft/server/players/BanListEntry.DATE_FORMAT", "Ljava/text/SimpleDateFormat;"
++    );
++
++    private StaticFieldCompat() {
++    }
++
++    static boolean redirects(final String owner, final String name, final String desc) {
++        return desc.equals(FIELDS.get(owner + "." + name));
++    }
++
++    public static TreeType treeType() {
++        return SaplingBlock.treeTypeRT.get();
++    }
++
++    public static void settreeType(final TreeType type) {
++        SaplingBlock.treeTypeRT.set(type);
++    }
++
++    public static BlockPos sourceBlockOverride() {
++        return CraftEventFactory.sourceBlockOverrideRT.get();
++    }
++
++    public static void setsourceBlockOverride(final BlockPos pos) {
++        CraftEventFactory.sourceBlockOverrideRT.set(pos);
++    }
++
++    public static SimpleDateFormat DATE_FORMAT() {
++        return BanListEntry.DATE_FORMAT.get();
++    }
++
++    public static void setDATE_FORMAT(final SimpleDateFormat format) {
++        BanListEntry.DATE_FORMAT.set(format);
++    }
++}
+diff --git a/src/main/java/org/bukkit/craftbukkit/CraftWorld.java b/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
+index 46187890d9c351d0bc7322a550e5df953561b003..35481c25e9b71fccc380bc950764bd5b36c93f31 100644
+--- a/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
++++ b/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
+@@ -1003,6 +1003,15 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+ 
+     @Override
+     public int getHighestBlockYAt(int x, int z, org.bukkit.HeightMap heightMap) {
++        // Foliage start - serial mode: Paper has no check here, async threads may ask about loaded chunks
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThread()) {
++            final net.minecraft.world.level.chunk.LevelChunk loaded = this.world.getChunkSource().getChunkNow(x >> 4, z >> 4);
++            if (loaded != null) {
++                return loaded.getHeight(CraftHeightMap.toNMS(heightMap), x, z);
++            }
++        }
++        // Foliage end - serial mode
++        if (!this.foliage$serialSyncLoad(x >> 4, z >> 4)) // Foliage - serial mode: Paper sync loads unloaded chunks here
+         ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this.world, x >> 4, z >> 4, "Cannot retrieve chunk asynchronously"); // Folia - region threading
+         warnUnsafeChunk("getting a faraway chunk", x >> 4, z >> 4); // Paper
+         // Transient load for this tick
