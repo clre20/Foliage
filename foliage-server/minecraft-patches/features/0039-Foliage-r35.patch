@@ -1,0 +1,1613 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clre20 <167730039+clre20@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 16:21:35 +0800
+Subject: [PATCH] Foliage r35
+
+
+diff --git a/io/papermc/paper/threadedregions/commands/CommandFoliage.java b/io/papermc/paper/threadedregions/commands/CommandFoliage.java
+index 9eadecc61e9e1e9c653c5396a1a185c6a0103ff8..6306947aac4d6cb1403c18b5578843866bc3771c 100644
+--- a/io/papermc/paper/threadedregions/commands/CommandFoliage.java
++++ b/io/papermc/paper/threadedregions/commands/CommandFoliage.java
+@@ -50,7 +50,7 @@ public final class CommandFoliage extends Command {
+ 
+     public CommandFoliage() {
+         super("foliage");
+-        this.setUsage("/<command> [status|threads|plugins [插件]]");
++        this.setUsage("/<command> [status|threads|plugins [插件]|ai [生物|reset]]");
+         this.setDescription("Shows Foliage status: threads, spacetimes (regions) and felt TPS.");
+         this.setPermission(PERMISSION);
+         try {
+@@ -351,6 +351,50 @@ public final class CommandFoliage extends Command {
+         return true;
+     }
+ 
++    // Foliage start - mob AI: cost per entity type, settings and goals of one type
++    private static boolean ai(final CommandSender sender, final String[] args) {
++        if (args.length >= 2 && !args[1].equalsIgnoreCase("reset")) {
++            final net.minecraft.resources.Identifier key = net.minecraft.resources.Identifier.tryParse(args[1].toLowerCase(Locale.ROOT));
++            final net.minecraft.world.entity.EntityType<?> type = key == null ? null : net.minecraft.core.registries.BuiltInRegistries.ENTITY_TYPE.getOptional(key).orElse(null);
++            if (type == null) {
++                sender.sendMessage(Component.text("沒有這種生物：" + args[1], NamedTextColor.RED));
++                return true;
++            }
++            final TextComponent.Builder out = Component.text().append(Component.text("生物 AI：" + key + "\n", HEADER, TextDecoration.BOLD));
++            for (final net.minecraft.server.level.ServerLevel level : net.minecraft.server.MinecraftServer.getServer().getAllLevels()) {
++                final io.github.clre20.foliage.ai.MobAi s = level.foliage$mobAi.get(type);
++                if (s != null) {
++                    out.append(line(level.getWorld().getName() + "：", info((s.enabled ? "" : "AI 關閉｜") + "決策間隔 " + s.decisionInterval
++                        + "｜找目標間隔 " + (s.targetSearchInterval < 0 ? "原版" : s.targetSearchInterval + " tick") + "｜距離降頻 " + (s.throttle ? "開" : "關")
++                        + "｜尋路 " + (s.pathfinding ? "開，節點 x" + TWO.get().format(s.nodeMultiplier) + "，重算間隔 " + s.recomputeInterval + " tick" : "關"))));
++                }
++            }
++            final java.util.Set<String> goals = io.github.clre20.foliage.ai.MobAi.seenGoals(type);
++            out.append(line("AI 目標（可填入 disabled-goals）：", info(goals.isEmpty() ? "開服後還沒出現過這種生物，或它用的是大腦（Brain）" : String.join("、", goals))));
++            sender.sendMessage(out.build());
++            return true;
++        }
++        final double seconds = io.github.clre20.foliage.ai.MobAi.seconds();
++        final List<io.github.clre20.foliage.ai.MobAi.Line> lines = io.github.clre20.foliage.ai.MobAi.report(args.length >= 2);
++        double ai = 0.0;
++        double paths = 0.0;
++        for (final io.github.clre20.foliage.ai.MobAi.Line line : lines) {
++            ai += line.aiMillis();
++            paths += line.pathMillis();
++        }
++        final TextComponent.Builder out = Component.text().append(Component.text("生物 AI 花費（近 " + (long) seconds + " 秒，合計 " + ONE.get().format(ai)
++            + " ms/s，其中尋路 " + ONE.get().format(paths) + " ms/s）\n", HEADER, TextDecoration.BOLD));
++        for (int i = 0, len = Math.min(12, lines.size()); i < len; ++i) {
++            final io.github.clre20.foliage.ai.MobAi.Line line = lines.get(i);
++            out.append(line(net.minecraft.world.entity.EntityType.getKey(line.type()).getPath() + "：", info(TWO.get().format(line.aiMillis()) + " ms/s｜約 " + ONE.get().format(line.mobs())
++                + " 隻｜尋路 " + TWO.get().format(line.pathMillis()) + " ms/s、" + ONE.get().format(line.paths()) + " 次/s、到得了 " + (int) (line.found() * 100.0) + "%")));
++        }
++        out.append(Component.text("單一生物：/foliage ai <生物>｜重新計算：/foliage ai reset｜設定：config/paper-world-defaults.yml 的 mob-ai", MUTED));
++        sender.sendMessage(out.build());
++        return true;
++    }
++    // Foliage end
++
+     @Override
+     public boolean execute(final CommandSender sender, final String commandLabel, final String[] args) {
+         if (!this.testPermission(sender)) {
+@@ -364,8 +408,10 @@ public final class CommandFoliage extends Command {
+                 return threads(sender);
+             case "plugins":
+                 return plugins(sender, args.length >= 2 ? args[1] : null);
++            case "ai": // Foliage
++                return ai(sender, args);
+             default:
+-                sender.sendMessage(Component.text("用法：/foliage [status|threads|plugins [插件]]", NamedTextColor.RED));
++                sender.sendMessage(Component.text("用法：/foliage [status|threads|plugins [插件]|ai [生物|reset]]", NamedTextColor.RED));
+                 return true;
+         }
+     }
+@@ -376,7 +422,14 @@ public final class CommandFoliage extends Command {
+             return new ArrayList<>();
+         }
+         if (args.length <= 1) {
+-            return CommandUtil.getSortedList(List.of("status", "threads", "plugins"), args.length == 0 ? "" : args[0]);
++            return CommandUtil.getSortedList(List.of("status", "threads", "plugins", "ai"), args.length == 0 ? "" : args[0]);
++        }
++        if (args.length == 2 && "ai".equalsIgnoreCase(args[0])) { // Foliage
++            final List<String> types = new ArrayList<>(List.of("reset"));
++            for (final net.minecraft.resources.Identifier key : net.minecraft.core.registries.BuiltInRegistries.ENTITY_TYPE.keySet()) {
++                types.add(key.getPath());
++            }
++            return CommandUtil.getSortedList(types, args[1]);
+         }
+         if (args.length == 2 && "plugins".equalsIgnoreCase(args[0])) {
+             return CommandUtil.getSortedList(new ArrayList<>(io.github.clre20.foliage.compat.PluginAnalyzer.reports().keySet()), args[1]);
+diff --git a/net/minecraft/server/ReloadableServerResources.java b/net/minecraft/server/ReloadableServerResources.java
+index 630504ad409e68028c5f8a9caf3b4528752cbb48..5bc9dd7b3d0a37a55f202ab2141a4fe50b9199d2 100644
+--- a/net/minecraft/server/ReloadableServerResources.java
++++ b/net/minecraft/server/ReloadableServerResources.java
+@@ -123,6 +123,7 @@ public class ReloadableServerResources {
+ 
+     public void updateComponentsAndStaticRegistryTags() {
+         this.postponedTags.forEach(Registry.PendingTags::apply);
++        net.minecraft.world.level.pathfinder.WalkNodeEvaluator.foliage$tagsChanged(); // Foliage
+         this.newComponents.forEach(DataComponentInitializers.PendingComponents::apply);
+     }
+ }
+diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
+index ff4ca7c87ee8642dc75bf177e18ff4f14e6e1b33..5f5e823ebdf2bf2407f514c51df12b685fa09f2e 100644
+--- a/net/minecraft/server/level/ServerLevel.java
++++ b/net/minecraft/server/level/ServerLevel.java
+@@ -213,6 +213,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+     // Foliage end - plugin NMS compatibility
+     //private final LevelTicks<Fluid> fluidTicks = new LevelTicks<>(this::isPositionTickingWithEntitiesLoaded); // Folia - region threading
+     //private final PathTypeCache pathTypesByPosCache = new PathTypeCache(); // Folia - region threading
++    public final java.util.concurrent.ConcurrentHashMap<net.minecraft.world.entity.EntityType<?>, io.github.clre20.foliage.ai.MobAi> foliage$mobAi = new java.util.concurrent.ConcurrentHashMap<>(); // Foliage
+     //private final Set<Mob> navigatingMobs = new ObjectOpenHashSet<>(); // Folia - region threading
+     private volatile boolean isUpdatingNavigations;
+     protected final Raids raids;
+diff --git a/net/minecraft/world/entity/LivingEntity.java b/net/minecraft/world/entity/LivingEntity.java
+index b760626c2fdeeac68e257ffbe86e1ae6f1ab003c..3078d2d3054f804e7e7d3f1424829ab4bd95cf69 100644
+--- a/net/minecraft/world/entity/LivingEntity.java
++++ b/net/minecraft/world/entity/LivingEntity.java
+@@ -3824,7 +3824,7 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+         if (this.level() instanceof ServerLevel serverLevel) {
+             profiler.push("freezing");
+             if ((!this.isInPowderSnow || !this.canFreeze()) && !this.freezeLocked) { // Paper - Freeze Tick Lock API
+-                this.setTicksFrozen(Math.max(0, this.getTicksFrozen() - 2));
++                if (this.getTicksFrozen() != 0) this.setTicksFrozen(Math.max(0, this.getTicksFrozen() - 2)); // Foliage - only when frozen
+             }
+ 
+             this.removeFrost();
+diff --git a/net/minecraft/world/entity/Mob.java b/net/minecraft/world/entity/Mob.java
+index b0e440c62eadf7cda2a8a5b74e9ffb00a5df9f2e..966245b26f1a28c45e78d22e72071f51d41cd673 100644
+--- a/net/minecraft/world/entity/Mob.java
++++ b/net/minecraft/world/entity/Mob.java
+@@ -157,6 +157,22 @@ public abstract class Mob extends LivingEntity implements Targeting, EquipmentUs
+     public boolean aware = true; // CraftBukkit
+     public net.kyori.adventure.util.TriState despawnInPeacefulOverride = net.kyori.adventure.util.TriState.NOT_SET; // Paper - allow changing despawnInPeaceful
+ 
++    // Foliage start - mob-ai settings
++    private io.github.clre20.foliage.ai.@Nullable MobAi foliage$ai;
++    private int foliage$interval = 1;
++    private boolean foliage$decides = true;
++
++    /** Server side only. */
++    public final io.github.clre20.foliage.ai.MobAi foliage$ai() {
++        return this.foliage$ai = io.github.clre20.foliage.ai.MobAi.of(this, this.foliage$ai);
++    }
++
++    /** Whether behaviors may start in this tick. */
++    public final boolean foliage$decides() {
++        return this.foliage$decides;
++    }
++    // Foliage end
++
+     protected Mob(final EntityType<? extends Mob> type, final Level level) {
+         super(type, level);
+         this.goalSelector = new GoalSelector();
+@@ -835,8 +851,9 @@ public abstract class Mob extends LivingEntity implements Targeting, EquipmentUs
+     @Override
+     protected final void serverAiStep() {
+         this.noActionTime++;
++        final io.github.clre20.foliage.ai.MobAi ai = this.foliage$ai(); // Foliage
+         // Paper start - Allow nerfed mobs to jump and float
+-        if (!this.aware) {
++        if (!this.aware || !ai.enabled) { // Foliage
+             if (this.goalFloat != null) {
+                 if (this.goalFloat.canUse()) this.goalFloat.tick();
+                 this.getJumpControl().tick();
+@@ -844,6 +861,28 @@ public abstract class Mob extends LivingEntity implements Targeting, EquipmentUs
+             return;
+         }
+         // Paper end - Allow nerfed mobs to jump and float
++        // Foliage start - mob-ai settings and cost
++        final int foliage$count = this.tickCount + this.getId();
++        if (ai.everyTick) {
++            this.foliage$decides = true;
++            this.foliage$interval = 1;
++        } else {
++            if (foliage$count % 20 == 0 || this.foliage$interval < ai.decisionInterval) {
++                this.foliage$interval = ai.interval(this);
++            }
++            this.foliage$decides = foliage$count % this.foliage$interval == 0;
++        }
++        if ((foliage$count & io.github.clre20.foliage.ai.MobAi.SAMPLE_MASK) == 0) {
++            final long start = System.nanoTime();
++            this.foliage$aiStep();
++            io.github.clre20.foliage.ai.MobAi.ticked(this, System.nanoTime() - start);
++        } else {
++            this.foliage$aiStep();
++        }
++    }
++
++    private void foliage$aiStep() {
++        // Foliage end
+         ProfilerFiller profiler = Profiler.get();
+         profiler.push("sensing");
+         this.sensing.tick();
+@@ -856,6 +895,11 @@ public abstract class Mob extends LivingEntity implements Targeting, EquipmentUs
+             profiler.push("goalSelector");
+             this.goalSelector.tickRunningGoals(false);
+             profiler.pop();
++        // Foliage start - go on with the goals, but do not look for others
++        } else if (this.foliage$interval > 1 && (idBasedTickCount >> 1) % this.foliage$interval != 0 && this.tickCount > 1) {
++            this.targetSelector.tickRunningGoals(true);
++            this.goalSelector.tickRunningGoals(true);
++        // Foliage end
+         } else {
+             profiler.push("targetSelector");
+             this.targetSelector.tick();
+diff --git a/net/minecraft/world/entity/ai/Brain.java b/net/minecraft/world/entity/ai/Brain.java
+index e097bc1268b4050e3948413c52dea69950858458..2b6544538d9d500261efded47a82949aa2d45b54 100644
+--- a/net/minecraft/world/entity/ai/Brain.java
++++ b/net/minecraft/world/entity/ai/Brain.java
+@@ -39,7 +39,109 @@ public class Brain<E extends LivingEntity> {
+     private static final int SCHEDULE_UPDATE_DELAY = 20;
+     private final Map<MemoryModuleType<?>, MemorySlot<?>> memories = Maps.newHashMap();
+     private final Map<SensorType<? extends Sensor<? super E>>, Sensor<? super E>> sensors = Maps.newLinkedHashMap();
+-    private final Map<Integer, Map<Activity, Set<BehaviorControl<? super E>>>> availableBehaviorsByPriority = Maps.newTreeMap();
++    // Foliage start - walk arrays instead of a map of maps of sets, twice per tick; plugins may change the map, which always starts with one of these calls
++    private static final class BehaviorMap<E extends LivingEntity> extends java.util.TreeMap<Integer, Map<Activity, Set<BehaviorControl<? super E>>>> {
++        private transient Group<E> @Nullable [] groups;
++
++        @SuppressWarnings("unchecked")
++        Group<E>[] groups() {
++            Group<E>[] groups = this.groups;
++            if (groups == null) {
++                final List<Group<E>> list = new java.util.ArrayList<>();
++                for (final Map<Activity, Set<BehaviorControl<? super E>>> byActivity : super.values()) {
++                    for (final Entry<Activity, Set<BehaviorControl<? super E>>> entry : byActivity.entrySet()) {
++                        list.add(new Group<>(entry.getKey(), entry.getValue().toArray(new BehaviorControl[0])));
++                    }
++                }
++                this.groups = groups = list.toArray(new Group[0]);
++            }
++            return groups;
++        }
++
++        @Override
++        public Map<Activity, Set<BehaviorControl<? super E>>> get(final Object key) {
++            this.groups = null;
++            return super.get(key);
++        }
++
++        @Override
++        public Map<Activity, Set<BehaviorControl<? super E>>> getOrDefault(final Object key, final Map<Activity, Set<BehaviorControl<? super E>>> other) {
++            this.groups = null;
++            return super.getOrDefault(key, other);
++        }
++
++        @Override
++        public Map<Activity, Set<BehaviorControl<? super E>>> put(final Integer key, final Map<Activity, Set<BehaviorControl<? super E>>> value) {
++            this.groups = null;
++            return super.put(key, value);
++        }
++
++        @Override
++        public Map<Activity, Set<BehaviorControl<? super E>>> putIfAbsent(final Integer key, final Map<Activity, Set<BehaviorControl<? super E>>> value) {
++            this.groups = null;
++            return super.putIfAbsent(key, value);
++        }
++
++        @Override
++        public void putAll(final Map<? extends Integer, ? extends Map<Activity, Set<BehaviorControl<? super E>>>> map) {
++            this.groups = null;
++            super.putAll(map);
++        }
++
++        @Override
++        public Map<Activity, Set<BehaviorControl<? super E>>> computeIfAbsent(final Integer key, final java.util.function.Function<? super Integer, ? extends Map<Activity, Set<BehaviorControl<? super E>>>> function) {
++            this.groups = null;
++            return super.computeIfAbsent(key, function);
++        }
++
++        @Override
++        public Map<Activity, Set<BehaviorControl<? super E>>> remove(final Object key) {
++            this.groups = null;
++            return super.remove(key);
++        }
++
++        @Override
++        public void clear() {
++            this.groups = null;
++            super.clear();
++        }
++
++        @Override
++        public Collection<Map<Activity, Set<BehaviorControl<? super E>>>> values() {
++            this.groups = null;
++            return super.values();
++        }
++
++        @Override
++        public Set<Entry<Integer, Map<Activity, Set<BehaviorControl<? super E>>>>> entrySet() {
++            this.groups = null;
++            return super.entrySet();
++        }
++
++        @Override
++        public Set<Integer> keySet() {
++            this.groups = null;
++            return super.keySet();
++        }
++
++        @Override
++        public void forEach(final java.util.function.BiConsumer<? super Integer, ? super Map<Activity, Set<BehaviorControl<? super E>>>> action) {
++            this.groups = null;
++            super.forEach(action);
++        }
++    }
++
++    private record Group<E extends LivingEntity>(Activity activity, BehaviorControl<? super E>[] behaviors) {
++    }
++
++    private final Map<Integer, Map<Activity, Set<BehaviorControl<? super E>>>> availableBehaviorsByPriority = new BehaviorMap<>();
++    private MemorySlot<?>[] foliage$slots = new MemorySlot[0];
++    private Sensor<? super E>[] foliage$sensors = new Sensor[0];
++
++    private Group<E>[] foliage$groups() {
++        return ((BehaviorMap<E>) this.availableBehaviorsByPriority).groups();
++    }
++    // Foliage end
+     private @Nullable EnvironmentAttribute<Activity> schedule;
+     private final Map<Activity, Set<Pair<MemoryModuleType<?>, MemoryStatus>>> activityRequirements = Maps.newHashMap();
+     private final Map<Activity, Set<MemoryModuleType<?>>> activityMemoriesToEraseWhenStopped = Maps.newHashMap();
+@@ -268,15 +370,15 @@ public class Brain<E extends LivingEntity> {
+     public List<BehaviorControl<? super E>> getRunningBehaviors() {
+         List<BehaviorControl<? super E>> runningBehaviours = new ObjectArrayList<>();
+ 
+-        for (Map<Activity, Set<BehaviorControl<? super E>>> behavioursByActivities : this.availableBehaviorsByPriority.values()) {
+-            for (Set<BehaviorControl<? super E>> behaviors : behavioursByActivities.values()) {
+-                for (BehaviorControl<? super E> behavior : behaviors) {
+-                    if (behavior.getStatus() == Behavior.Status.RUNNING) {
+-                        runningBehaviours.add(behavior);
+-                    }
++        // Foliage start
++        for (final Group<E> group : this.foliage$groups()) {
++            for (final BehaviorControl<? super E> behavior : group.behaviors) {
++                if (behavior.getStatus() == Behavior.Status.RUNNING) {
++                    runningBehaviours.add(behavior);
+                 }
+             }
+         }
++        // Foliage end
+ 
+         return runningBehaviours;
+     }
+@@ -385,18 +487,31 @@ public class Brain<E extends LivingEntity> {
+     public void tick(final ServerLevel level, final E body) {
+         this.forgetOutdatedMemories();
+         this.tickSensors(level, body);
++        if (!(body instanceof net.minecraft.world.entity.Mob mob) || mob.foliage$decides()) // Foliage - mob-ai settings
+         this.startEachNonRunningBehavior(level, body);
+         this.tickEachRunningBehavior(level, body);
+     }
+ 
+     private void tickSensors(final ServerLevel level, final E body) {
+-        for (Sensor<? super E> sensor : this.sensors.values()) {
++        // Foliage start
++        if (this.foliage$sensors.length != this.sensors.size()) {
++            this.foliage$sensors = this.sensors.values().toArray(new Sensor[0]);
++        }
++        for (Sensor<? super E> sensor : this.foliage$sensors) {
++            // Foliage end
+             sensor.tick(level, body);
+         }
+     }
+ 
+     private void forgetOutdatedMemories() {
+-        this.memories.values().forEach(MemorySlot::tick);
++        // Foliage start - memories are only ever added
++        if (this.foliage$slots.length != this.memories.size()) {
++            this.foliage$slots = this.memories.values().toArray(new MemorySlot[0]);
++        }
++        for (final MemorySlot<?> slot : this.foliage$slots) {
++            slot.tick();
++        }
++        // Foliage end
+     }
+ 
+     public void stopAll(final ServerLevel level, final E body) {
+@@ -418,18 +533,17 @@ public class Brain<E extends LivingEntity> {
+     private void startEachNonRunningBehavior(final ServerLevel level, final E body) {
+         long time = level.getGameTime();
+ 
+-        for (Map<Activity, Set<BehaviorControl<? super E>>> behavioursByActivities : this.availableBehaviorsByPriority.values()) {
+-            for (Entry<Activity, Set<BehaviorControl<? super E>>> behavioursForActivity : behavioursByActivities.entrySet()) {
+-                Activity activity = behavioursForActivity.getKey();
+-                if (this.activeActivities.contains(activity)) {
+-                    for (BehaviorControl<? super E> behavior : behavioursForActivity.getValue()) {
+-                        if (behavior.getStatus() == Behavior.Status.STOPPED) {
+-                            behavior.tryStart(level, body, time);
+-                        }
++        // Foliage start
++        for (final Group<E> group : this.foliage$groups()) {
++            if (this.activeActivities.contains(group.activity)) {
++                for (final BehaviorControl<? super E> behavior : group.behaviors) {
++                    if (behavior.getStatus() == Behavior.Status.STOPPED) {
++                        behavior.tryStart(level, body, time);
+                     }
+                 }
+             }
+         }
++        // Foliage end
+     }
+ 
+     private void tickEachRunningBehavior(final ServerLevel level, final E body) {
+diff --git a/net/minecraft/world/entity/ai/behavior/AcquirePoi.java b/net/minecraft/world/entity/ai/behavior/AcquirePoi.java
+index 019a5cbef59465147cbc59e2b8580624cac379e8..553c460e8bc23eaa779cf2aaa1ac169ff89c882f 100644
+--- a/net/minecraft/world/entity/ai/behavior/AcquirePoi.java
++++ b/net/minecraft/world/entity/ai/behavior/AcquirePoi.java
+@@ -77,7 +77,7 @@ public class AcquirePoi {
+                             return false;
+                         }
+ 
+-                        nextScheduledStart.setValue(timestamp + 20L + random.nextInt(20));
++                        nextScheduledStart.setValue(timestamp + body.foliage$ai().poiSearchInterval + random.nextInt(20)); // Foliage - mob-ai settings
+                         if (level.paperConfig().entities.behavior.stuckEntityPoiRetryDelay.enabled() && body.getNavigation().isStuck()) nextScheduledStart.add(level.paperConfig().entities.behavior.stuckEntityPoiRetryDelay.intValue()); // Paper - Next stuck check delay config
+                         PoiManager poiManager = level.getPoiManager();
+                         batchCache.long2ObjectEntrySet().removeIf(entry -> !entry.getValue().isStillValid(timestamp));
+diff --git a/net/minecraft/world/entity/ai/goal/GoalSelector.java b/net/minecraft/world/entity/ai/goal/GoalSelector.java
+index f68795a9ab92427e140014cef01792c58b7a3270..3223827671617924c47b7ffb97ee8c9c4d5545f5 100644
+--- a/net/minecraft/world/entity/ai/goal/GoalSelector.java
++++ b/net/minecraft/world/entity/ai/goal/GoalSelector.java
+@@ -23,12 +23,99 @@ public class GoalSelector {
+     };
+     public net.minecraft.world.entity.@org.jspecify.annotations.Nullable Mob foliage$mob; // Foliage - whose goals these are, see InternalAccess
+     private final Map<Goal.Flag, WrappedGoal> lockedFlags = new EnumMap<>(Goal.Flag.class);
+-    private final Set<WrappedGoal> availableGoals = new ObjectLinkedOpenHashSet<>();
++    // Foliage start - walk an array instead of the linked set; plugins may change the set
++    private static final class GoalSet extends ObjectLinkedOpenHashSet<WrappedGoal> {
++        private WrappedGoal @org.jspecify.annotations.Nullable [] array;
++
++        WrappedGoal[] array() {
++            WrappedGoal[] array = this.array;
++            if (array == null) {
++                array = new WrappedGoal[this.size()];
++                int i = 0;
++                for (final it.unimi.dsi.fastutil.objects.ObjectListIterator<WrappedGoal> it = super.iterator(); it.hasNext(); ) {
++                    array[i++] = it.next();
++                }
++                this.array = array;
++            }
++            return array;
++        }
++
++        /** Whether {@code goal}, taken from {@code array}, is still there. */
++        boolean has(final WrappedGoal[] array, final WrappedGoal goal) {
++            return this.array == array || this.contains(goal);
++        }
++
++        @Override
++        public boolean add(final WrappedGoal goal) {
++            this.array = null;
++            return super.add(goal);
++        }
++
++        @Override
++        public boolean addAndMoveToFirst(final WrappedGoal goal) {
++            this.array = null;
++            return super.addAndMoveToFirst(goal);
++        }
++
++        @Override
++        public boolean addAndMoveToLast(final WrappedGoal goal) {
++            this.array = null;
++            return super.addAndMoveToLast(goal);
++        }
++
++        @Override
++        public boolean remove(final Object goal) {
++            this.array = null;
++            return super.remove(goal);
++        }
++
++        @Override
++        public WrappedGoal removeFirst() {
++            this.array = null;
++            return super.removeFirst();
++        }
++
++        @Override
++        public WrappedGoal removeLast() {
++            this.array = null;
++            return super.removeLast();
++        }
++
++        @Override
++        public void clear() {
++            this.array = null;
++            super.clear();
++        }
++
++        // an iterator can remove goals
++        @Override
++        public it.unimi.dsi.fastutil.objects.ObjectListIterator<WrappedGoal> iterator() {
++            this.array = null;
++            return super.iterator();
++        }
++
++        @Override
++        public it.unimi.dsi.fastutil.objects.ObjectListIterator<WrappedGoal> iterator(final WrappedGoal from) {
++            this.array = null;
++            return super.iterator(from);
++        }
++    }
++    private final Set<WrappedGoal> availableGoals = new GoalSet();
++
++    private WrappedGoal[] foliage$goals() {
++        return this.availableGoals instanceof GoalSet goals ? goals.array() : this.availableGoals.toArray(new WrappedGoal[0]);
++    }
++
++    private boolean foliage$has(final WrappedGoal[] array, final WrappedGoal goal) {
++        return this.availableGoals instanceof GoalSet goals ? goals.has(array, goal) : this.availableGoals.contains(goal);
++    }
++    // Foliage end
+     private static final Goal.Flag[] GOAL_FLAG_VALUES = Goal.Flag.values(); // Paper - remove streams from GoalSelector
+     private final ca.spottedleaf.moonrise.common.set.OptimizedSmallEnumSet<net.minecraft.world.entity.ai.goal.Goal.Flag> goalTypes = new ca.spottedleaf.moonrise.common.set.OptimizedSmallEnumSet<>(Goal.Flag.class); // Paper - remove streams from GoalSelector
+     private int curRate; // Paper - EAR 2
+ 
+     public void addGoal(final int prio, final Goal goal) {
++        if (this.foliage$mob != null && this.foliage$mob.level() instanceof net.minecraft.server.level.ServerLevel && !this.foliage$mob.foliage$ai().allows(this.foliage$mob, goal)) return; // Foliage - mob-ai settings
+         this.availableGoals.add(new WrappedGoal(prio, goal));
+     }
+ 
+@@ -49,7 +136,7 @@ public class GoalSelector {
+     }
+ 
+     public boolean hasTasks() {
+-        for (final WrappedGoal task : this.availableGoals) {
++        for (final WrappedGoal task : this.foliage$goals()) { // Foliage
+             if (task.isRunning()) {
+                 return true;
+             }
+@@ -86,19 +173,28 @@ public class GoalSelector {
+         ProfilerFiller profiler = Profiler.get();
+         profiler.push("goalCleanup");
+ 
+-        for (WrappedGoal goal : this.availableGoals) {
++        WrappedGoal[] goals = this.foliage$goals(); // Foliage
++        for (WrappedGoal goal : goals) { // Foliage
+             if (goal.isRunning() && (goalContainsAnyFlags(goal, this.goalTypes) || !goal.canContinueToUse())) { // Paper - Perf: optimize goal types by removing streams
+                 goal.stop();
+             }
+         }
+ 
+-        this.lockedFlags.entrySet().removeIf(entry -> !entry.getValue().isRunning());
++        // Foliage start
++        for (final Goal.Flag flag : GOAL_FLAG_VALUES) {
++            final WrappedGoal locked = this.lockedFlags.get(flag);
++            if (locked != null && !locked.isRunning()) {
++                this.lockedFlags.remove(flag);
++            }
++        }
++        goals = this.foliage$goals();
++        // Foliage end
+         profiler.pop();
+         profiler.push("goalUpdate");
+ 
+-        for (WrappedGoal goal : this.availableGoals) {
++        for (WrappedGoal goal : goals) { // Foliage
+             // Paper start
+-            if (!goal.isRunning() && !goalContainsAnyFlags(goal, this.goalTypes) && goalCanBeReplacedForAllFlags(goal, this.lockedFlags) && goal.canUse()) {
++            if (!goal.isRunning() && this.foliage$has(goals, goal) && !goalContainsAnyFlags(goal, this.goalTypes) && goalCanBeReplacedForAllFlags(goal, this.lockedFlags) && goal.canUse()) {
+                 long flagIterator = goal.getFlags().getBackingSet();
+                 int wrappedGoalSize = goal.getFlags().size();
+                 for (int i = 0; i < wrappedGoalSize; ++i) {
+@@ -122,7 +218,7 @@ public class GoalSelector {
+         ProfilerFiller profiler = Profiler.get();
+         profiler.push("goalTick");
+ 
+-        for (WrappedGoal goal : this.availableGoals) {
++        for (WrappedGoal goal : this.foliage$goals()) { // Foliage
+             if (goal.isRunning() && (forceTickAllRunningGoals || goal.requiresUpdateEveryTick())) {
+                 goal.tick();
+             }
+diff --git a/net/minecraft/world/entity/ai/goal/target/NearestAttackableTargetGoal.java b/net/minecraft/world/entity/ai/goal/target/NearestAttackableTargetGoal.java
+index c5e64fb3f857ef3d34ae9c80cfd16d1257e33054..1093642f4d51e4471172a32489c96d8611445cf5 100644
+--- a/net/minecraft/world/entity/ai/goal/target/NearestAttackableTargetGoal.java
++++ b/net/minecraft/world/entity/ai/goal/target/NearestAttackableTargetGoal.java
+@@ -47,7 +47,11 @@ public class NearestAttackableTargetGoal<T extends LivingEntity> extends TargetG
+ 
+     @Override
+     public boolean canUse() {
+-        if (this.randomInterval > 0 && this.mob.getRandom().nextInt(this.randomInterval) != 0) {
++        // Foliage start - mob-ai settings
++        final int configured = this.mob.foliage$ai().targetSearchInterval;
++        final int randomInterval = configured < 0 ? this.randomInterval : reducedTickDelay(configured);
++        // Foliage end
++        if (randomInterval > 0 && this.mob.getRandom().nextInt(randomInterval) != 0) { // Foliage
+             return false;
+         }
+ 
+diff --git a/net/minecraft/world/entity/ai/navigation/PathNavigation.java b/net/minecraft/world/entity/ai/navigation/PathNavigation.java
+index 34b71f5276a00dbbc375728246ae544953a54146..62fc0365760cca79f35f7e9c8f2371feab332544 100644
+--- a/net/minecraft/world/entity/ai/navigation/PathNavigation.java
++++ b/net/minecraft/world/entity/ai/navigation/PathNavigation.java
+@@ -98,8 +98,14 @@ public abstract class PathNavigation {
+         this.speedModifier = speedModifier;
+     }
+ 
++    // Foliage start - mob-ai settings
++    private int foliage$recomputeInterval() {
++        return this.level instanceof ServerLevel ? this.mob.foliage$ai().recomputeInterval : 20;
++    }
++    // Foliage end
++
+     public void recomputePath() {
+-        if (this.tick - this.timeLastRecompute <= 20L || !this.canUpdatePath()) { // Folia - region threading
++        if (this.tick - this.timeLastRecompute <= this.foliage$recomputeInterval() || !this.canUpdatePath()) { // Folia - region threading
+             this.hasDelayedRecomputation = true;
+         } else if (this.targetPos != null) {
+             this.path = null;
+@@ -166,15 +172,17 @@ public abstract class PathNavigation {
+         if (!this.canUpdatePath()) {
+             return null;
+         }
++        if (this.level instanceof ServerLevel && !this.mob.foliage$ai().pathfinding) return null; // Foliage - mob-ai settings
+ 
+         if (this.path != null && !this.path.isDone() && targets.contains(this.targetPos)) {
+             return this.path;
+         }
+ 
+         // Paper start - EntityPathfindEvent
++        final boolean foliage$noListener = com.destroystokyo.paper.event.entity.EntityPathfindEvent.getHandlerList().getRegisteredListeners().length == 0; // Foliage - optimise pathfinding
+         boolean copiedSet = false;
+         for (BlockPos possibleTarget : targets) {
+-            if (!this.mob.level().getWorldBorder().isWithinBounds(possibleTarget) || !new com.destroystokyo.paper.event.entity.EntityPathfindEvent(this.mob.getBukkitEntity(), // Paper - don't path out of world border
++            if (!this.mob.level().getWorldBorder().isWithinBounds(possibleTarget) || !foliage$noListener && !new com.destroystokyo.paper.event.entity.EntityPathfindEvent(this.mob.getBukkitEntity(), // Paper - don't path out of world border
+                 org.bukkit.craftbukkit.util.CraftLocation.toBukkit(possibleTarget, this.mob.level()), target == null ? null : target.getBukkitEntity()).callEvent()) {
+                 if (!copiedSet) {
+                     copiedSet = true;
+@@ -193,7 +201,12 @@ public abstract class PathNavigation {
+         BlockPos fromPos = above ? this.mob.blockPosition().above() : this.mob.blockPosition();
+         int radius = (int)(maxPathLength + radiusOffset);
+         PathNavigationRegion region = new PathNavigationRegion(this.level, fromPos.offset(-radius, -radius, -radius), fromPos.offset(radius, radius, radius));
+-        Path path = this.pathFinder.findPath(region, this.mob, targets, maxPathLength, reachRange, this.maxVisitedNodesMultiplier);
++        // Foliage start - mob-ai settings and cost
++        final boolean server = this.level instanceof ServerLevel;
++        final long start = server ? System.nanoTime() : 0L;
++        Path path = this.pathFinder.findPath(region, this.mob, targets, maxPathLength, reachRange, server ? this.maxVisitedNodesMultiplier * this.mob.foliage$ai().nodeMultiplier : this.maxVisitedNodesMultiplier);
++        if (server) io.github.clre20.foliage.ai.MobAi.searched(this.mob, System.nanoTime() - start, path != null && path.canReach());
++        // Foliage end
+         profiler.pop();
+         if (path != null && path.getTarget() != null) {
+             this.targetPos = path.getTarget();
+@@ -223,7 +236,7 @@ public abstract class PathNavigation {
+ 
+     public boolean moveTo(final Entity target, final int reachRange, final double speedModifier) {
+         // Paper start - Perf: Optimise pathfinding
+-        if (this.pathfindFailures > 10 && this.path == null && this.tick < this.lastFailure + 40) { // Folia - region threading
++        if (this.path == null && this.pathfindFailures > (this.level instanceof ServerLevel ? this.mob.foliage$ai().failuresBeforeCooldown : 10) && this.tick < this.lastFailure + (this.level instanceof ServerLevel ? this.mob.foliage$ai().failureCooldown : 40)) { // Folia - region threading // Foliage - mob-ai settings
+             return false;
+         }
+         // Paper end - Perf: Optimise pathfinding
+diff --git a/net/minecraft/world/level/PathNavigationRegion.java b/net/minecraft/world/level/PathNavigationRegion.java
+index 24e82cff2bc2908852bcd4f1367b54690a65e2da..5fdaf3c5c43a6e910efe1e79da2a77cc98ba8235 100644
+--- a/net/minecraft/world/level/PathNavigationRegion.java
++++ b/net/minecraft/world/level/PathNavigationRegion.java
+@@ -15,7 +15,6 @@ import net.minecraft.world.level.block.entity.BlockEntity;
+ import net.minecraft.world.level.block.state.BlockState;
+ import net.minecraft.world.level.border.WorldBorder;
+ import net.minecraft.world.level.chunk.ChunkAccess;
+-import net.minecraft.world.level.chunk.ChunkSource;
+ import net.minecraft.world.level.chunk.EmptyLevelChunk;
+ import net.minecraft.world.level.material.FluidState;
+ import net.minecraft.world.level.material.Fluids;
+@@ -27,7 +26,6 @@ public class PathNavigationRegion implements CollisionGetter {
+     protected final int centerX;
+     protected final int centerZ;
+     protected final ChunkAccess[][] chunks;
+-    protected boolean allEmpty;
+     protected final Level level;
+     private final Supplier<Holder<Biome>> plains;
+ 
+@@ -39,25 +37,44 @@ public class PathNavigationRegion implements CollisionGetter {
+         int xc2 = SectionPos.blockToSectionCoord(end.getX());
+         int zc2 = SectionPos.blockToSectionCoord(end.getZ());
+         this.chunks = new ChunkAccess[xc2 - this.centerX + 1][zc2 - this.centerZ + 1];
+-        ChunkSource chunkSource = level.getChunkSource();
+-        this.allEmpty = true;
++        // Foliage start - optimise pathfinding: a search looks at few of these chunks, get them when needed
++        this.foliage$known = new boolean[this.chunks.length * this.chunks[0].length];
++    }
+ 
+-        for (int xc = this.centerX; xc <= xc2; xc++) {
+-            for (int zc = this.centerZ; zc <= zc2; zc++) {
+-                this.chunks[xc - this.centerX][zc - this.centerZ] = chunkSource.getChunkNow(xc, zc);
+-            }
++    private final boolean[] foliage$known;
++
++    private @Nullable ChunkAccess foliage$chunk(final int xc, final int zc) {
++        final int index = xc * this.chunks[0].length + zc;
++        if (this.foliage$known[index]) {
++            return this.chunks[xc][zc];
+         }
++        this.foliage$known[index] = true;
++        return this.chunks[xc][zc] = this.level.getChunkSource().getChunkNow(xc + this.centerX, zc + this.centerZ);
++    }
+ 
+-        for (int xc = SectionPos.blockToSectionCoord(start.getX()); xc <= SectionPos.blockToSectionCoord(end.getX()); xc++) {
+-            for (int zc = SectionPos.blockToSectionCoord(start.getZ()); zc <= SectionPos.blockToSectionCoord(end.getZ()); zc++) {
+-                ChunkAccess chunk = this.chunks[xc - this.centerX][zc - this.centerZ];
+-                if (chunk != null && !chunk.isYSpaceEmpty(start.getY(), end.getY())) {
+-                    this.allEmpty = false;
+-                    return;
++    /** See {@link net.minecraft.world.level.pathfinder.PathfindingContext}. */
++    public boolean foliage$isCalmAround(final int x, final int y, final int z) {
++        final int maxX = x + 1 >> 4;
++        final int maxY = y + 1 >> 4;
++        final int maxZ = z + 1 >> 4;
++        for (int cx = x - 1 >> 4; cx <= maxX; cx++) {
++            for (int cz = z - 1 >> 4; cz <= maxZ; cz++) {
++                final ChunkAccess chunk = this.getChunkIfLoaded(cx, cz);
++                if (chunk == null) {
++                    continue; // blocked, no danger
++                }
++                final net.minecraft.world.level.chunk.LevelChunkSection[] sections = chunk.getSections();
++                for (int cy = y - 1 >> 4; cy <= maxY; cy++) {
++                    final int index = cy - chunk.getMinSectionY();
++                    if (index >= 0 && index < sections.length && !sections[index].foliage$isCalm()) {
++                        return false;
++                    }
+                 }
+             }
+         }
++        return true;
+     }
++    // Foliage end
+ 
+     private ChunkAccess getChunk(final BlockPos pos) {
+         return this.getChunk(SectionPos.blockToSectionCoord(pos.getX()), SectionPos.blockToSectionCoord(pos.getZ()));
+@@ -67,7 +84,7 @@ public class PathNavigationRegion implements CollisionGetter {
+         int xc = chunkX - this.centerX;
+         int zc = chunkZ - this.centerZ;
+         if (xc >= 0 && xc < this.chunks.length && zc >= 0 && zc < this.chunks[xc].length) { // Paper - if this changes, update getChunkIfLoaded below
+-            ChunkAccess chunk = this.chunks[xc][zc];
++            ChunkAccess chunk = this.foliage$chunk(xc, zc); // Foliage
+             return chunk != null ? chunk : new EmptyLevelChunk(this.level, new ChunkPos(chunkX, chunkZ), this.plains.get());
+         } else {
+             return new EmptyLevelChunk(this.level, new ChunkPos(chunkX, chunkZ), this.plains.get());
+@@ -82,7 +99,7 @@ public class PathNavigationRegion implements CollisionGetter {
+         int zz = z - this.centerZ;
+ 
+         if (xx >= 0 && xx < this.chunks.length && zz >= 0 && zz < this.chunks[xx].length) {
+-            return this.chunks[xx][zz];
++            return this.foliage$chunk(xx, zz); // Foliage
+         }
+         return null;
+     }
+diff --git a/net/minecraft/world/level/block/state/BlockBehaviour.java b/net/minecraft/world/level/block/state/BlockBehaviour.java
+index 44fcc919a2de54c3ceb0fd0875aadaea083fabad..e6a15856e9f13ec125aae03f1d3e840da19771af 100644
+--- a/net/minecraft/world/level/block/state/BlockBehaviour.java
++++ b/net/minecraft/world/level/block/state/BlockBehaviour.java
+@@ -619,7 +619,10 @@ public abstract class BlockBehaviour implements FeatureElement {
+         }
+ 
+         protected boolean shapeExceedsCube = true; // Paper - moved from actual method to here
++        public long foliage$pathType; // Foliage - see WalkNodeEvaluator
++
+         public void initCache() {
++            this.foliage$pathType = 0L; // Foliage
+             this.fluidState = this.owner.getFluidState(this.asState());
+             this.isRandomlyTicking = this.owner.isRandomlyTicking(this.asState());
+             if (!this.getBlock().hasDynamicShape()) {
+diff --git a/net/minecraft/world/level/chunk/LevelChunkSection.java b/net/minecraft/world/level/chunk/LevelChunkSection.java
+index 4e1359f85d66185c57a27302fd4672cd7e265874..9caf50afe55888d88e5282843b46aa0a8f9a39a6 100644
+--- a/net/minecraft/world/level/chunk/LevelChunkSection.java
++++ b/net/minecraft/world/level/chunk/LevelChunkSection.java
+@@ -25,6 +25,24 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+         }
+     }
+ 
++    // Foliage start - optimise pathfinding: whether any block here changes the path type of its neighbours (water, fire, cactus...)
++    private int foliage$calm; // the tag epoch it was looked up in, negative when there may be such blocks
++
++    public final boolean foliage$isCalm() {
++        final int epoch = net.minecraft.world.level.pathfinder.WalkNodeEvaluator.foliage$epoch();
++        final int calm = this.foliage$calm;
++        if (calm == epoch) {
++            return true;
++        }
++        if (calm == -epoch) {
++            return false;
++        }
++        final boolean found = this.maybeHas(net.minecraft.world.level.pathfinder.WalkNodeEvaluator::foliage$affectsNeighbours);
++        this.foliage$calm = found ? -epoch : epoch;
++        return !found;
++    }
++    // Foliage end
++
+     private boolean isClient;
+     private static final short CLIENT_FORCED_SPECIAL_COLLIDING_BLOCKS = (short)9999;
+     private short specialCollidingBlocks;
+@@ -93,6 +111,7 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+         if (oldState == newState) {
+             return;
+         }
++        if (this.foliage$calm > 0 && net.minecraft.world.level.pathfinder.WalkNodeEvaluator.foliage$affectsNeighbours(newState)) this.foliage$calm = 0; // Foliage
+ 
+         if (this.isClient) {
+             if (ca.spottedleaf.moonrise.patches.collisions.CollisionUtil.isSpecialCollidingBlock(newState)) {
+@@ -191,6 +210,7 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+ 
+     public void recalcBlockCounts() {
+         // Paper start - block counting
++        this.foliage$calm = 0; // Foliage
+         // reset, then recalculate
+         this.nonEmptyBlockCount = (short)0;
+         this.fluidCount = (short)0;
+diff --git a/net/minecraft/world/level/pathfinder/AmphibiousNodeEvaluator.java b/net/minecraft/world/level/pathfinder/AmphibiousNodeEvaluator.java
+index 21d969b49e22c00f456befc7bea25a927de6f2fb..632d97d5eddec85ed2835e854b7a4ae65c9825f3 100644
+--- a/net/minecraft/world/level/pathfinder/AmphibiousNodeEvaluator.java
++++ b/net/minecraft/world/level/pathfinder/AmphibiousNodeEvaluator.java
+@@ -12,6 +12,8 @@ public class AmphibiousNodeEvaluator extends WalkNodeEvaluator {
+     private float oldWalkableCost;
+     private float oldWaterBorderCost;
+ 
++    private static final Direction[] DIRECTIONS = Direction.values(); // Foliage
++
+     public AmphibiousNodeEvaluator(final boolean prefersShallowSwimming) {
+         this.prefersShallowSwimming = prefersShallowSwimming;
+     }
+@@ -55,13 +57,13 @@ public class AmphibiousNodeEvaluator extends WalkNodeEvaluator {
+         PathType blockPathTypeAbove = this.getCachedPathType(pos.x, pos.y + 1, pos.z);
+         PathType blockPathTypeCurrent = this.getCachedPathType(pos.x, pos.y, pos.z);
+         int jumpSize;
+-        if (this.mob.getPathfindingMalus(blockPathTypeAbove) >= 0.0F && blockPathTypeCurrent != PathType.STICKY_HONEY) {
+-            jumpSize = Mth.floor(Math.max(1.0F, this.mob.maxUpStep()));
++        if (this.foliage$malus(blockPathTypeAbove) >= 0.0F && blockPathTypeCurrent != PathType.STICKY_HONEY) {
++            jumpSize = Mth.floor(Math.max(1.0F, this.foliage$stepHeight()));
+         } else {
+             jumpSize = 0;
+         }
+ 
+-        double posHeight = this.getFloorLevel(new BlockPos(pos.x, pos.y, pos.z));
++        double posHeight = this.foliage$floor(pos.x, pos.y, pos.z);
+         Node upNode = this.findAcceptedNode(pos.x, pos.y + 1, pos.z, Math.max(0, jumpSize - 1), posHeight, Direction.UP, blockPathTypeCurrent);
+         Node downNode = this.findAcceptedNode(pos.x, pos.y - 1, pos.z, jumpSize, posHeight, Direction.DOWN, blockPathTypeCurrent);
+         if (this.isVerticalNeighborValid(upNode, pos)) {
+@@ -95,11 +97,8 @@ public class AmphibiousNodeEvaluator extends WalkNodeEvaluator {
+     public PathType getPathType(final PathfindingContext context, final int x, final int y, final int z) {
+         PathType blockPathType = context.getPathTypeFromState(x, y, z);
+         if (blockPathType == PathType.WATER) {
+-            BlockPos.MutableBlockPos reusablePos = new BlockPos.MutableBlockPos();
+-
+-            for (Direction direction : Direction.values()) {
+-                reusablePos.set(x, y, z).move(direction);
+-                PathType pathType = context.getPathTypeFromState(reusablePos.getX(), reusablePos.getY(), reusablePos.getZ());
++            for (Direction direction : DIRECTIONS) { // Foliage
++                PathType pathType = context.getPathTypeFromState(x + direction.getStepX(), y + direction.getStepY(), z + direction.getStepZ()); // Foliage
+                 if (pathType == PathType.BLOCKED) {
+                     return PathType.WATER_BORDER;
+                 }
+diff --git a/net/minecraft/world/level/pathfinder/FlyNodeEvaluator.java b/net/minecraft/world/level/pathfinder/FlyNodeEvaluator.java
+index 95985269148e290fed45dd55f5472db9ca8a000b..997d9dd65e5d3f1298f39f0efa3bcc15670deb56 100644
+--- a/net/minecraft/world/level/pathfinder/FlyNodeEvaluator.java
++++ b/net/minecraft/world/level/pathfinder/FlyNodeEvaluator.java
+@@ -1,7 +1,5 @@
+ package net.minecraft.world.level.pathfinder;
+ 
+-import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
+-import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+ import java.util.List;
+ import net.minecraft.core.BlockPos;
+ import net.minecraft.util.Mth;
+@@ -13,7 +11,6 @@ import net.minecraft.world.phys.AABB;
+ import org.jspecify.annotations.Nullable;
+ 
+ public class FlyNodeEvaluator extends WalkNodeEvaluator {
+-    private final Long2ObjectMap<PathType> pathTypeByPosCache = new Long2ObjectOpenHashMap<>();
+     private static final float SMALL_MOB_SIZE = 1.0F;
+     private static final float SMALL_MOB_INFLATED_START_NODE_BOUNDING_BOX = 1.1F;
+     private static final int MAX_START_NODE_CANDIDATES = 10;
+@@ -21,14 +18,12 @@ public class FlyNodeEvaluator extends WalkNodeEvaluator {
+     @Override
+     public void prepare(final PathNavigationRegion level, final Mob entity) {
+         super.prepare(level, entity);
+-        this.pathTypeByPosCache.clear();
+         entity.onPathfindingStart();
+     }
+ 
+     @Override
+     public void done() {
+         this.mob.onPathfindingDone();
+-        this.pathTypeByPosCache.clear();
+         super.done();
+     }
+ 
+@@ -64,7 +59,7 @@ public class FlyNodeEvaluator extends WalkNodeEvaluator {
+     @Override
+     protected boolean canStartAt(final BlockPos pos) {
+         PathType blockPathType = this.getCachedPathType(pos.getX(), pos.getY(), pos.getZ());
+-        return this.mob.getPathfindingMalus(blockPathType) >= 0.0F;
++        return this.foliage$malus(blockPathType) >= 0.0F;
+     }
+ 
+     @Override
+@@ -267,7 +262,7 @@ public class FlyNodeEvaluator extends WalkNodeEvaluator {
+     protected @Nullable Node findAcceptedNode(final int x, final int y, final int z) {
+         Node best = null;
+         PathType pathType = this.getCachedPathType(x, y, z);
+-        float pathCost = this.mob.getPathfindingMalus(pathType);
++        float pathCost = this.foliage$malus(pathType);
+         if (pathCost >= 0.0F) {
+             best = this.getNode(x, y, z);
+             best.type = pathType;
+@@ -280,11 +275,6 @@ public class FlyNodeEvaluator extends WalkNodeEvaluator {
+         return best;
+     }
+ 
+-    @Override
+-    protected PathType getCachedPathType(final int x, final int y, final int z) {
+-        return this.pathTypeByPosCache.computeIfAbsent(BlockPos.asLong(x, y, z), key -> this.getPathTypeOfMob(this.currentContext, x, y, z, this.mob));
+-    }
+-
+     @Override
+     public PathType getPathType(final PathfindingContext context, final int x, final int y, final int z) {
+         PathType blockPathType = context.getPathTypeFromState(x, y, z);
+diff --git a/net/minecraft/world/level/pathfinder/NodeEvaluator.java b/net/minecraft/world/level/pathfinder/NodeEvaluator.java
+index f4a30761483c4032b5942f84df7706b10976cb5d..6bd859969bbfd11fa8288ab15d46c0f8df4b13a8 100644
+--- a/net/minecraft/world/level/pathfinder/NodeEvaluator.java
++++ b/net/minecraft/world/level/pathfinder/NodeEvaluator.java
+@@ -22,11 +22,13 @@ public abstract class NodeEvaluator {
+     protected boolean canOpenDoors;
+     protected boolean canFloat;
+     protected boolean canWalkOverFences;
++    @org.jspecify.annotations.Nullable PathSearchCache foliage$cache; // Foliage - only during a search; null in evaluators of plugins that do not call super.prepare
+ 
+     public void prepare(final PathNavigationRegion level, final Mob entity) {
+         this.currentContext = new PathfindingContext(level, entity);
+         this.mob = entity;
+         this.nodes.clear();
++        if (this.foliage$cache == null) this.foliage$cache = PathSearchCache.acquire(); else this.foliage$cache.clear(); // Foliage
+         this.entityWidth = Mth.floor(entity.getBbWidth() + 1.0F);
+         this.entityHeight = Mth.floor(entity.getBbHeight() + 1.0F);
+         this.entityDepth = Mth.floor(entity.getBbWidth() + 1.0F);
+@@ -35,13 +37,53 @@ public abstract class NodeEvaluator {
+     public void done() {
+         this.currentContext = null;
+         this.mob = null;
++        this.foliage$release(); // Foliage
+     }
+ 
++    // Foliage start - optimise pathfinding
++    final void foliage$release() {
++        final PathSearchCache cache = this.foliage$cache;
++        if (cache != null) {
++            this.foliage$cache = null;
++            cache.release();
++        }
++    }
++
++    /** {@link Mob#getPathfindingMalus}, which cannot change during a search. */
++    protected final float foliage$malus(final PathType type) {
++        final PathSearchCache cache = this.foliage$cache;
++        return cache == null ? this.mob.getPathfindingMalus(type) : cache.malus(this.mob, type);
++    }
++
++    protected final float foliage$stepHeight() {
++        final PathSearchCache cache = this.foliage$cache;
++        if (cache == null) {
++            return this.mob.maxUpStep();
++        }
++        float height = cache.stepHeight;
++        if (height != height) {
++            cache.stepHeight = height = this.mob.maxUpStep();
++        }
++        return height;
++    }
++    // Foliage end
++
+     protected Node getNode(final BlockPos pos) {
+         return this.getNode(pos.getX(), pos.getY(), pos.getZ());
+     }
+ 
+     protected Node getNode(final int x, final int y, final int z) {
++        // Foliage start - optimise pathfinding
++        final PathSearchCache cache = this.foliage$cache;
++        if (cache != null) {
++            final int slot = cache.slot(x, y, z);
++            Node node = cache.nodes[slot];
++            if (node == null) {
++                cache.nodes[slot] = node = new Node(x, y, z);
++            }
++            return node;
++        }
++        // Foliage end
+         return this.nodes.computeIfAbsent(Node.createHash(x, y, z), k -> new Node(x, y, z));
+     }
+ 
+diff --git a/net/minecraft/world/level/pathfinder/PathFinder.java b/net/minecraft/world/level/pathfinder/PathFinder.java
+index b903ae067130b460fca782fa8f37e9405670eeee..758d12e6b5a0018bc9083b032e2b3d6ffd84a705 100644
+--- a/net/minecraft/world/level/pathfinder/PathFinder.java
++++ b/net/minecraft/world/level/pathfinder/PathFinder.java
+@@ -48,6 +48,23 @@ public class PathFinder {
+         final int reachRange,
+         final float maxVisitedNodesMultiplier
+     ) {
++        // Foliage start - optimise pathfinding: also gives the table back when there is no start or something fails
++        try {
++            return this.foliage$findPath(level, entity, targets, maxPathLength, reachRange, maxVisitedNodesMultiplier);
++        } finally {
++            this.nodeEvaluator.foliage$release();
++        }
++    }
++
++    private @Nullable Path foliage$findPath(
++        final PathNavigationRegion level,
++        final Mob entity,
++        final Set<BlockPos> targets,
++        final float maxPathLength,
++        final int reachRange,
++        final float maxVisitedNodesMultiplier
++    ) {
++        // Foliage end
+         this.openSet.clear();
+         this.nodeEvaluator.prepare(level, entity);
+         Node from = this.nodeEvaluator.getStart();
+@@ -180,12 +197,13 @@ public class PathFinder {
+     private Path reconstructPath(final Node closest, final BlockPos target, final boolean reached) {
+         List<Node> nodes = Lists.newArrayList();
+         Node node = closest;
+-        nodes.add(0, node);
++        nodes.add(node); // Foliage - add at the end, then reverse
+ 
+         while (node.cameFrom != null) {
+             node = node.cameFrom;
+-            nodes.add(0, node);
++            nodes.add(node); // Foliage
+         }
++        java.util.Collections.reverse(nodes); // Foliage
+ 
+         return new Path(nodes, target, reached);
+     }
+diff --git a/net/minecraft/world/level/pathfinder/PathSearchCache.java b/net/minecraft/world/level/pathfinder/PathSearchCache.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..9c7aa70b86fd582aaac4e66767bb2197a7d05a1b
+--- /dev/null
++++ b/net/minecraft/world/level/pathfinder/PathSearchCache.java
+@@ -0,0 +1,129 @@
++package net.minecraft.world.level.pathfinder;
++
++import java.util.Arrays;
++import org.jspecify.annotations.Nullable;
++
++/**
++ * Foliage - everything one path search looks up by position, in one open addressing table: the path type for the mob,
++ * the floor level and the node. One table per tick thread serves all mobs, so it stays in the CPU cache and mobs keep no
++ * maps between searches. Values that cannot change during a search (malus per path type, step height) are kept as well.
++ */
++final class PathSearchCache {
++
++    private static final PathType[] TYPES = PathType.values();
++    private static final ThreadLocal<PathSearchCache> LOCAL = ThreadLocal.withInitial(PathSearchCache::new);
++
++    private long[] keys = new long[1024];
++    private int[] epochs = new int[1024];
++    @Nullable PathType[] types = new PathType[1024];
++    double[] floors = new double[1024];
++    @Nullable Node[] nodes = new Node[1024];
++    private int mask = 1023;
++    private int size;
++    private int epoch;
++    private boolean used;
++
++    private final float[] malus = new float[TYPES.length];
++    float stepHeight;
++
++    /** The table of this thread, or a new one while a search on this thread uses it. */
++    static PathSearchCache acquire() {
++        PathSearchCache cache = LOCAL.get();
++        if (cache.used) {
++            cache = new PathSearchCache();
++        }
++        cache.used = true;
++        cache.clear();
++        return cache;
++    }
++
++    void release() {
++        this.used = false;
++        if (this.keys.length > 65536) { // one huge search must not make every later one touch that much memory
++            LOCAL.remove();
++        }
++    }
++
++    void clear() {
++        this.size = 0;
++        if (++this.epoch == 0) {
++            Arrays.fill(this.epochs, 0);
++            this.epoch = 1;
++        }
++        Arrays.fill(this.malus, Float.NaN);
++        this.stepHeight = Float.NaN;
++    }
++
++    float malus(final net.minecraft.world.entity.Mob mob, final PathType type) {
++        final int index = type.ordinal();
++        float value = this.malus[index];
++        if (value != value) {
++            this.malus[index] = value = mob.getPathfindingMalus(type);
++        }
++        return value;
++    }
++
++    private static int hash(final int x, final int y, final int z) {
++        int h = x * 0x9E3779B1 ^ z * 0x85EBCA77 ^ y * 0xC2B2AE3D;
++        h ^= h >>> 15;
++        return h;
++    }
++
++    /** Index of the position's entry, valid until the next call. */
++    int slot(final int x, final int y, final int z) {
++        final long key = net.minecraft.core.BlockPos.asLong(x, y, z);
++        int i = hash(x, y, z) & this.mask;
++        while (this.epochs[i] == this.epoch) {
++            if (this.keys[i] == key) {
++                return i;
++            }
++            i = i + 1 & this.mask;
++        }
++        if (this.size * 2 >= this.keys.length) {
++            this.grow();
++            i = this.free(key);
++        }
++        this.size++;
++        this.keys[i] = key;
++        this.epochs[i] = this.epoch;
++        this.types[i] = null;
++        this.floors[i] = Double.NaN;
++        this.nodes[i] = null;
++        return i;
++    }
++
++    private int free(final long key) {
++        int i = hash(net.minecraft.core.BlockPos.getX(key), net.minecraft.core.BlockPos.getY(key), net.minecraft.core.BlockPos.getZ(key)) & this.mask;
++        while (this.epochs[i] == this.epoch) {
++            i = i + 1 & this.mask;
++        }
++        return i;
++    }
++
++    private void grow() {
++        final long[] keys = this.keys;
++        final int[] epochs = this.epochs;
++        final PathType[] types = this.types;
++        final double[] floors = this.floors;
++        final Node[] nodes = this.nodes;
++        final int length = keys.length * 2;
++        final int old = this.epoch;
++        this.keys = new long[length];
++        this.epochs = new int[length];
++        this.types = new PathType[length];
++        this.floors = new double[length];
++        this.nodes = new Node[length];
++        this.mask = length - 1;
++        this.epoch = 1;
++        for (int i = 0; i < keys.length; i++) {
++            if (epochs[i] == old) {
++                final int to = this.free(keys[i]);
++                this.keys[to] = keys[i];
++                this.epochs[to] = 1;
++                this.types[to] = types[i];
++                this.floors[to] = floors[i];
++                this.nodes[to] = nodes[i];
++            }
++        }
++    }
++}
+diff --git a/net/minecraft/world/level/pathfinder/PathfindingContext.java b/net/minecraft/world/level/pathfinder/PathfindingContext.java
+index 64e1a34de133beccb90486f247e7e74d6535941f..4f8c9ddc61003ff9b3aeb1a4fff5c2d6d32cd417 100644
+--- a/net/minecraft/world/level/pathfinder/PathfindingContext.java
++++ b/net/minecraft/world/level/pathfinder/PathfindingContext.java
+@@ -29,6 +29,13 @@ public class PathfindingContext {
+         return this.cache == null ? WalkNodeEvaluator.getPathTypeFromState(this.level, pos) : this.cache.getOrCompute(this.level, pos);
+     }
+ 
++    // Foliage start - optimise pathfinding
++    /** Whether no block around the position (all within one block, whatever height) can change the path type of its neighbours. */
++    boolean foliage$isCalmAround(final int x, final int y, final int z) {
++        return this.level instanceof net.minecraft.world.level.PathNavigationRegion region && region.foliage$isCalmAround(x, y, z);
++    }
++    // Foliage end
++
+     public BlockState getBlockState(final BlockPos pos) {
+         return this.level.getBlockState(pos);
+     }
+diff --git a/net/minecraft/world/level/pathfinder/SwimNodeEvaluator.java b/net/minecraft/world/level/pathfinder/SwimNodeEvaluator.java
+index e55558448f91410f6174548edc88327191358825..701d87d79ea8320e1ff2da5b303b76969aa14837 100644
+--- a/net/minecraft/world/level/pathfinder/SwimNodeEvaluator.java
++++ b/net/minecraft/world/level/pathfinder/SwimNodeEvaluator.java
+@@ -1,8 +1,6 @@
+ package net.minecraft.world.level.pathfinder;
+ 
+ import com.google.common.collect.Maps;
+-import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
+-import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+ import java.util.Map;
+ import net.minecraft.core.BlockPos;
+ import net.minecraft.core.Direction;
+@@ -16,7 +14,6 @@ import org.jspecify.annotations.Nullable;
+ 
+ public class SwimNodeEvaluator extends NodeEvaluator {
+     private final boolean allowBreaching;
+-    private final Long2ObjectMap<PathType> pathTypesByPosCache = new Long2ObjectOpenHashMap<>();
+ 
+     public SwimNodeEvaluator(final boolean allowBreaching) {
+         this.allowBreaching = allowBreaching;
+@@ -25,13 +22,11 @@ public class SwimNodeEvaluator extends NodeEvaluator {
+     @Override
+     public void prepare(final PathNavigationRegion level, final Mob entity) {
+         super.prepare(level, entity);
+-        this.pathTypesByPosCache.clear();
+     }
+ 
+     @Override
+     public void done() {
+         super.done();
+-        this.pathTypesByPosCache.clear();
+     }
+ 
+     @Override
+@@ -86,7 +81,7 @@ public class SwimNodeEvaluator extends NodeEvaluator {
+         Node best = null;
+         PathType pathType = this.getCachedBlockType(x, y, z);
+         if (this.allowBreaching && pathType == PathType.BREACH || pathType == PathType.WATER) {
+-            float pathCost = this.mob.getPathfindingMalus(pathType);
++            float pathCost = this.foliage$malus(pathType);
+             if (pathCost >= 0.0F) {
+                 best = this.getNode(x, y, z);
+                 best.type = pathType;
+@@ -101,7 +96,18 @@ public class SwimNodeEvaluator extends NodeEvaluator {
+     }
+ 
+     protected PathType getCachedBlockType(final int x, final int y, final int z) {
+-        return this.pathTypesByPosCache.computeIfAbsent(BlockPos.asLong(x, y, z), k -> this.getPathType(this.currentContext, x, y, z));
++        // Foliage start - optimise pathfinding
++        final PathSearchCache cache = this.foliage$cache;
++        if (cache == null) {
++            return this.getPathType(this.currentContext, x, y, z);
++        }
++        final int slot = cache.slot(x, y, z);
++        PathType type = cache.types[slot];
++        if (type == null) {
++            cache.types[slot] = type = this.getPathType(this.currentContext, x, y, z);
++        }
++        return type;
++        // Foliage end
+     }
+ 
+     @Override
+diff --git a/net/minecraft/world/level/pathfinder/WalkNodeEvaluator.java b/net/minecraft/world/level/pathfinder/WalkNodeEvaluator.java
+index 7beeebdf6ddef8114ff8f56f438776c4daf1aa3e..249341327fe4a9c90268ebb43feaa6c6933491f5 100644
+--- a/net/minecraft/world/level/pathfinder/WalkNodeEvaluator.java
++++ b/net/minecraft/world/level/pathfinder/WalkNodeEvaluator.java
+@@ -1,7 +1,5 @@
+ package net.minecraft.world.level.pathfinder;
+ 
+-import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
+-import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+ import it.unimi.dsi.fastutil.objects.Object2BooleanMap;
+ import it.unimi.dsi.fastutil.objects.Object2BooleanOpenHashMap;
+ import java.util.EnumSet;
+@@ -30,7 +28,6 @@ import org.jspecify.annotations.Nullable;
+ public class WalkNodeEvaluator extends NodeEvaluator {
+     public static final double SPACE_BETWEEN_WALL_POSTS = 0.5;
+     private static final double DEFAULT_MOB_JUMP_HEIGHT = 1.125;
+-    private final Long2ObjectMap<PathType> pathTypesByPosCacheByMob = new Long2ObjectOpenHashMap<>();
+     private final Object2BooleanMap<AABB> collisionCache = new Object2BooleanOpenHashMap<>();
+     private final Node[] reusableNeighbors = new Node[Direction.Plane.HORIZONTAL.length()];
+ 
+@@ -43,7 +40,6 @@ public class WalkNodeEvaluator extends NodeEvaluator {
+     @Override
+     public void done() {
+         this.mob.onPathfindingDone();
+-        this.pathTypesByPosCacheByMob.clear();
+         this.collisionCache.clear();
+         super.done();
+     }
+@@ -99,13 +95,13 @@ public class WalkNodeEvaluator extends NodeEvaluator {
+     protected Node getStartNode(final BlockPos pos) {
+         Node node = this.getNode(pos);
+         node.type = this.getCachedPathType(node.x, node.y, node.z);
+-        node.costMalus = this.mob.getPathfindingMalus(node.type);
++        node.costMalus = this.foliage$malus(node.type);
+         return node;
+     }
+ 
+     protected boolean canStartAt(final BlockPos pos) {
+         PathType blockPathType = this.getCachedPathType(pos.getX(), pos.getY(), pos.getZ());
+-        return blockPathType != PathType.OPEN && this.mob.getPathfindingMalus(blockPathType) >= 0.0F;
++        return blockPathType != PathType.OPEN && this.foliage$malus(blockPathType) >= 0.0F;
+     }
+ 
+     @Override
+@@ -119,11 +115,11 @@ public class WalkNodeEvaluator extends NodeEvaluator {
+         int jumpSize = 0;
+         PathType blockPathTypeAbove = this.getCachedPathType(pos.x, pos.y + 1, pos.z);
+         PathType blockPathTypeCurrent = this.getCachedPathType(pos.x, pos.y, pos.z);
+-        if (this.mob.getPathfindingMalus(blockPathTypeAbove) >= 0.0F && blockPathTypeCurrent != PathType.STICKY_HONEY) {
+-            jumpSize = Mth.floor(Math.max(1.0F, this.mob.maxUpStep()));
++        if (this.foliage$malus(blockPathTypeAbove) >= 0.0F && blockPathTypeCurrent != PathType.STICKY_HONEY) {
++            jumpSize = Mth.floor(Math.max(1.0F, this.foliage$stepHeight()));
+         }
+ 
+-        double posHeight = this.getFloorLevel(new BlockPos(pos.x, pos.y, pos.z));
++        double posHeight = this.foliage$floor(pos.x, pos.y, pos.z); // Foliage
+ 
+         for (Direction direction : Direction.Plane.HORIZONTAL) {
+             Node node = this.findAcceptedNode(
+@@ -203,6 +199,23 @@ public class WalkNodeEvaluator extends NodeEvaluator {
+         return true;
+     }
+ 
++    // Foliage start - optimise pathfinding: every node asks for the floor of its neighbours
++    private final BlockPos.MutableBlockPos foliage$pos = new BlockPos.MutableBlockPos();
++
++    protected final double foliage$floor(final int x, final int y, final int z) {
++        final PathSearchCache cache = this.foliage$cache;
++        if (cache == null) {
++            return this.getFloorLevel(this.foliage$pos.set(x, y, z));
++        }
++        final int slot = cache.slot(x, y, z);
++        double floor = cache.floors[slot];
++        if (floor != floor) {
++            cache.floors[slot] = floor = this.getFloorLevel(this.foliage$pos.set(x, y, z));
++        }
++        return floor;
++    }
++    // Foliage end
++
+     protected double getFloorLevel(final BlockPos pos) {
+         BlockGetter level = this.currentContext.level();
+         return (this.canFloat() || this.isAmphibious()) && level.getFluidState(pos).is(FluidTags.ENTITY_FLOATABLE)
+@@ -230,14 +243,13 @@ public class WalkNodeEvaluator extends NodeEvaluator {
+         final PathType blockPathTypeCurrent
+     ) {
+         Node best = null;
+-        BlockPos.MutableBlockPos reusablePos = new BlockPos.MutableBlockPos();
+-        double maxYTarget = this.getFloorLevel(reusablePos.set(x, y, z));
++        double maxYTarget = this.foliage$floor(x, y, z); // Foliage
+         if (maxYTarget - nodeHeight > this.getMobJumpHeight()) {
+             return null;
+         }
+ 
+         PathType pathType = this.getCachedPathType(x, y, z);
+-        float pathCost = this.mob.getPathfindingMalus(pathType);
++        float pathCost = this.foliage$malus(pathType);
+         if (pathCost >= 0.0F) {
+             best = this.getNodeAndUpdateCostToMax(x, y, z, pathType, pathCost);
+         }
+@@ -253,7 +265,7 @@ public class WalkNodeEvaluator extends NodeEvaluator {
+                 && pathType != PathType.UNPASSABLE_RAIL
+                 && pathType != PathType.TRAPDOOR
+                 && pathType != PathType.POWDER_SNOW) {
+-                best = this.tryJumpOn(x, y, z, jumpSize, nodeHeight, travelDirection, blockPathTypeCurrent, reusablePos);
++                best = this.tryJumpOn(x, y, z, jumpSize, nodeHeight, travelDirection, blockPathTypeCurrent);
+             } else if (!this.isAmphibious() && pathType == PathType.WATER && !this.canFloat()) {
+                 best = this.tryFindFirstNonWaterBelow(x, y, z, best);
+             } else if (pathType == PathType.OPEN) {
+@@ -269,7 +281,7 @@ public class WalkNodeEvaluator extends NodeEvaluator {
+     }
+ 
+     private double getMobJumpHeight() {
+-        return Math.max(1.125, this.mob.maxUpStep());
++        return Math.max(1.125, this.foliage$stepHeight());
+     }
+ 
+     private Node getNodeAndUpdateCostToMax(final int x, final int y, final int z, final PathType pathType, final float cost) {
+@@ -301,8 +313,7 @@ public class WalkNodeEvaluator extends NodeEvaluator {
+         final int jumpSize,
+         final double nodeHeight,
+         final Direction travelDirection,
+-        final PathType blockPathTypeCurrent,
+-        final BlockPos.MutableBlockPos reusablePos
++        final PathType blockPathTypeCurrent
+     ) {
+         Node nodeAbove = this.findAcceptedNode(x, y + 1, z, jumpSize - 1, nodeHeight, travelDirection, blockPathTypeCurrent);
+         if (nodeAbove == null) {
+@@ -322,10 +333,10 @@ public class WalkNodeEvaluator extends NodeEvaluator {
+         double halfWidth = this.mob.getBbWidth() / 2.0;
+         AABB grow = new AABB(
+             centerX - halfWidth,
+-            this.getFloorLevel(reusablePos.set(centerX, y + 1, centerZ)) + 0.001,
++            this.foliage$floor(Mth.floor(centerX), y + 1, Mth.floor(centerZ)) + 0.001,
+             centerZ - halfWidth,
+             centerX + halfWidth,
+-            this.mob.getBbHeight() + this.getFloorLevel(reusablePos.set((double)nodeAbove.x, (double)nodeAbove.y, (double)nodeAbove.z)) - 0.002,
++            this.mob.getBbHeight() + this.foliage$floor(nodeAbove.x, nodeAbove.y, nodeAbove.z) - 0.002,
+             centerZ + halfWidth
+         );
+         return this.hasCollisions(grow) ? null : nodeAbove;
+@@ -340,7 +351,7 @@ public class WalkNodeEvaluator extends NodeEvaluator {
+                 return best;
+             }
+ 
+-            best = this.getNodeAndUpdateCostToMax(x, y, z, pathTypeLocal, this.mob.getPathfindingMalus(pathTypeLocal));
++            best = this.getNodeAndUpdateCostToMax(x, y, z, pathTypeLocal, this.foliage$malus(pathTypeLocal));
+             y--;
+         }
+ 
+@@ -354,7 +365,7 @@ public class WalkNodeEvaluator extends NodeEvaluator {
+             }
+ 
+             PathType pathType = this.getCachedPathType(x, currentY, z);
+-            float pathCost = this.mob.getPathfindingMalus(pathType);
++            float pathCost = this.foliage$malus(pathType);
+             if (pathType != PathType.OPEN) {
+                 if (pathCost >= 0.0F) {
+                     return this.getNodeAndUpdateCostToMax(x, currentY, z, pathType, pathCost);
+@@ -372,29 +383,50 @@ public class WalkNodeEvaluator extends NodeEvaluator {
+     }
+ 
+     protected PathType getCachedPathType(final int x, final int y, final int z) {
+-        return this.pathTypesByPosCacheByMob.computeIfAbsent(BlockPos.asLong(x, y, z), k -> this.getPathTypeOfMob(this.currentContext, x, y, z, this.mob));
++        // Foliage start - optimise pathfinding
++        final PathSearchCache cache = this.foliage$cache;
++        if (cache == null) {
++            return this.getPathTypeOfMob(this.currentContext, x, y, z, this.mob);
++        }
++        final int slot = cache.slot(x, y, z);
++        PathType type = cache.types[slot];
++        if (type == null) {
++            cache.types[slot] = type = this.getPathTypeOfMob(this.currentContext, x, y, z, this.mob);
++        }
++        return type;
++        // Foliage end
++    }
++
++    // Foliage start - optimise pathfinding: a set of path types as bits, in the order of the enum like EnumSet
++    private static final PathType[] PATH_TYPES = PathType.values();
++    private static final long FENCE = 1L << PathType.FENCE.ordinal();
++    private static final long UNPASSABLE_RAIL = 1L << PathType.UNPASSABLE_RAIL.ordinal();
++
++    private float foliage$malus(final Mob mob, final PathType type) {
++        return mob == this.mob ? this.foliage$malus(type) : mob.getPathfindingMalus(type);
+     }
+ 
+     @Override
+     public PathType getPathTypeOfMob(final PathfindingContext context, final int x, final int y, final int z, final Mob mob) {
+-        Set<PathType> blockTypes = this.getPathTypeWithinMobBB(context, x, y, z);
+-        if (blockTypes.size() == 1) {
+-            return blockTypes.iterator().next();
++        final long blockTypes = this.foliage$pathTypesWithinMobBB(context, x, y, z);
++        if ((blockTypes & blockTypes - 1) == 0 && blockTypes != 0) {
++            return PATH_TYPES[Long.numberOfTrailingZeros(blockTypes)];
+         }
+ 
+-        if (blockTypes.contains(PathType.FENCE)) {
++        if ((blockTypes & FENCE) != 0) {
+             return PathType.FENCE;
+         }
+ 
+-        if (blockTypes.contains(PathType.UNPASSABLE_RAIL)) {
++        if ((blockTypes & UNPASSABLE_RAIL) != 0) {
+             return PathType.UNPASSABLE_RAIL;
+         }
+ 
+         PathType highestMalusPathTypeWithinBB = PathType.BLOCKED;
+-        float highestMalusWithinBB = mob.getPathfindingMalus(highestMalusPathTypeWithinBB);
++        float highestMalusWithinBB = this.foliage$malus(mob, highestMalusPathTypeWithinBB);
+ 
+-        for (PathType pathType : blockTypes) {
+-            float malusForPathType = mob.getPathfindingMalus(pathType);
++        for (long left = blockTypes; left != 0; left &= left - 1) {
++            final PathType pathType = PATH_TYPES[Long.numberOfTrailingZeros(left)];
++            float malusForPathType = this.foliage$malus(mob, pathType);
+             if (malusForPathType < 0.0F) {
+                 return pathType;
+             }
+@@ -408,8 +440,8 @@ public class WalkNodeEvaluator extends NodeEvaluator {
+         PathType currentNodePathType = this.getPathType(context, x, y, z);
+         boolean isLargeMob = this.entityWidth > 1;
+         if (isLargeMob) {
+-            boolean isCurrentNodeCheaper = mob.getPathfindingMalus(currentNodePathType) < highestMalusWithinBB;
+-            boolean capMalusDueToCheapNode = isCurrentNodeCheaper && mob.getPathfindingMalus(PathType.BIG_MOBS_CLOSE_TO_DANGER) < highestMalusWithinBB;
++            boolean isCurrentNodeCheaper = this.foliage$malus(mob, currentNodePathType) < highestMalusWithinBB;
++            boolean capMalusDueToCheapNode = isCurrentNodeCheaper && this.foliage$malus(mob, PathType.BIG_MOBS_CLOSE_TO_DANGER) < highestMalusWithinBB;
+             return capMalusDueToCheapNode ? PathType.BIG_MOBS_CLOSE_TO_DANGER : highestMalusPathTypeWithinBB;
+         } else {
+             return currentNodePathType == PathType.OPEN && highestMalusPathTypeWithinBB != PathType.OPEN && highestMalusWithinBB == 0.0F
+@@ -420,16 +452,20 @@ public class WalkNodeEvaluator extends NodeEvaluator {
+ 
+     public Set<PathType> getPathTypeWithinMobBB(final PathfindingContext context, final int x, final int y, final int z) {
+         EnumSet<PathType> blockTypes = EnumSet.noneOf(PathType.class);
++        for (long left = this.foliage$pathTypesWithinMobBB(context, x, y, z); left != 0; left &= left - 1) {
++            blockTypes.add(PATH_TYPES[Long.numberOfTrailingZeros(left)]);
++        }
++        return blockTypes;
++    }
++
++    private long foliage$pathTypesWithinMobBB(final PathfindingContext context, final int x, final int y, final int z) {
++        long blockTypes = 0L;
++        final boolean canPassDoors = this.canPassDoors();
+ 
+         for (int dx = 0; dx < this.entityWidth; dx++) {
+             for (int dy = 0; dy < this.entityHeight; dy++) {
+                 for (int dz = 0; dz < this.entityDepth; dz++) {
+-                    int xx = dx + x;
+-                    int yy = dy + y;
+-                    int zz = dz + z;
+-                    PathType blockType = this.getPathType(context, xx, yy, zz);
+-                    BlockPos mobPosition = this.mob.blockPosition();
+-                    boolean canPassDoors = this.canPassDoors();
++                    PathType blockType = this.getPathType(context, dx + x, dy + y, dz + z);
+                     if (blockType == PathType.DOOR_WOOD_CLOSED && this.canOpenDoors() && canPassDoors) {
+                         blockType = PathType.WALKABLE_DOOR;
+                     }
+@@ -438,23 +474,26 @@ public class WalkNodeEvaluator extends NodeEvaluator {
+                         blockType = PathType.BLOCKED;
+                     }
+ 
+-                    if (blockType == PathType.RAIL
+-                        && this.getPathType(context, mobPosition.getX(), mobPosition.getY(), mobPosition.getZ()) != PathType.RAIL
+-                        && this.getPathType(context, mobPosition.getX(), mobPosition.getY() - 1, mobPosition.getZ()) != PathType.RAIL) {
+-                        blockType = PathType.UNPASSABLE_RAIL;
++                    if (blockType == PathType.RAIL) {
++                        final BlockPos mobPosition = this.mob.blockPosition();
++                        if (this.getPathType(context, mobPosition.getX(), mobPosition.getY(), mobPosition.getZ()) != PathType.RAIL
++                            && this.getPathType(context, mobPosition.getX(), mobPosition.getY() - 1, mobPosition.getZ()) != PathType.RAIL) {
++                            blockType = PathType.UNPASSABLE_RAIL;
++                        }
+                     }
+ 
+-                    blockTypes.add(blockType);
++                    blockTypes |= 1L << blockType.ordinal();
+                 }
+             }
+         }
+ 
+         return blockTypes;
+     }
++    // Foliage end
+ 
+     @Override
+     public PathType getPathType(final PathfindingContext context, final int x, final int y, final int z) {
+-        return getPathTypeStatic(context, new BlockPos.MutableBlockPos(x, y, z));
++        return foliage$pathTypeStatic(context, x, y, z); // Foliage
+     }
+ 
+     public static PathType getPathTypeStatic(final Mob mob, final BlockPos pos) {
+@@ -462,9 +501,12 @@ public class WalkNodeEvaluator extends NodeEvaluator {
+     }
+ 
+     public static PathType getPathTypeStatic(final PathfindingContext context, final BlockPos.MutableBlockPos pos) {
+-        int x = pos.getX();
+-        int y = pos.getY();
+-        int z = pos.getZ();
++        // Foliage start
++        return foliage$pathTypeStatic(context, pos.getX(), pos.getY(), pos.getZ());
++    }
++
++    private static PathType foliage$pathTypeStatic(final PathfindingContext context, final int x, final int y, final int z) {
++        // Foliage end
+         PathType blockPathType = context.getPathTypeFromState(x, y, z);
+         if (blockPathType == PathType.OPEN && y >= context.level().getMinY() + 1) {
+             return switch (context.getPathTypeFromState(x, y - 1, z)) {
+@@ -483,6 +525,7 @@ public class WalkNodeEvaluator extends NodeEvaluator {
+     }
+ 
+     public static PathType checkNeighbourBlocks(final PathfindingContext context, final int x, final int y, final int z, final PathType blockPathType) {
++        if (context.foliage$isCalmAround(x, y, z)) return blockPathType; // Foliage - optimise pathfinding
+         for (int dx = -1; dx <= 1; dx++) {
+             for (int dy = -1; dy <= 1; dy++) {
+                 for (int dz = -1; dz <= 1; dz++) {
+@@ -518,6 +561,42 @@ public class WalkNodeEvaluator extends NodeEvaluator {
+             return PathType.BLOCKED;
+         }
+         // Paper end
++        // Foliage start - optimise pathfinding: the type depends on nothing but the state and the tags
++        return foliage$pathType(blockState);
++    }
++
++    /** Changes when tags are reloaded: remembered path types of block states and sections are void then. */
++    private static volatile int foliage$epoch = 1;
++
++    public static void foliage$tagsChanged() {
++        foliage$epoch++;
++    }
++
++    public static int foliage$epoch() {
++        return foliage$epoch;
++    }
++
++    public static PathType foliage$pathType(final BlockState blockState) {
++        final int epoch = foliage$epoch;
++        final long known = blockState.foliage$pathType; // epoch and type in one value: any thread may write it
++        if ((int) (known >>> 32) == epoch) {
++            return PATH_TYPES[(int) known];
++        }
++        final PathType type = foliage$computePathType(blockState);
++        blockState.foliage$pathType = (long) epoch << 32 | type.ordinal();
++        return type;
++    }
++
++    /** Whether the block next to a walkable one changes that one's type, see {@link #checkNeighbourBlocks}. */
++    public static boolean foliage$affectsNeighbours(final BlockState blockState) {
++        return switch (foliage$pathType(blockState)) {
++            case DAMAGING, FIRE, LAVA, WATER, DAMAGE_CAUTIOUS -> true;
++            default -> false;
++        };
++    }
++
++    private static PathType foliage$computePathType(final BlockState blockState) {
++        // Foliage end
+         Block block = blockState.getBlock();
+         if (blockState.isAir()) {
+             return PathType.OPEN;

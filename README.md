@@ -53,9 +53,42 @@ threaded-regions:
 | `/foliage` | 狀態總覽：模式、可用 CPU（含容器額度）、執行緒數、伺服器 tick 時間、時空（區域）數與每個時空平均人數、體感 TPS（玩家所在區域依人數平均）、卡頓玩家比例（所在區域低於 15 TPS）、第 1／5／10／20 差的區域 TPS，以及光錐區域、CPU 綁定、區域內實體平行的狀態。權限 `foliage.command.status`（預設 OP） |
 | `/foliage threads` | 目前所有執行緒依名稱分組統計（前 20 組） |
 | `/foliage plugins [插件]` | 插件分析（階段 C）：開服後在背景讀每個插件的位元組碼（依 jar 的 SHA-256 快取），每個事件處理各自沿呼叫圖分類成「不需鎖／自己的插件鎖／自己＋被呼叫插件的鎖／全域鎖」並列出原因，插件整體再分成「可平行（已支援 Folia）」「可平行（各自加鎖）」「需排隊（全域鎖）」；平行模式會另外列出全域 tick 裡最花時間的插件定時任務；檔案在 `foliage/analysis/`。`threaded-regions.plugin-locks.enabled: true` 時，事件處理、排程任務、指令，以及伺服器從其他入口呼叫的插件程式碼（插件自訂的實體與 AI 目標、地圖繪製器、對話、點擊回呼、非同步結果的後續動作、地形裝飾）執行時會照分類加鎖（預設關閉；單執行緒模式下不會互搶，只用來量成本） |
+| `/foliage ai [生物\|reset]` | 各種生物的 AI 花費（每秒毫秒數、隻數、尋路次數與成功率）；指定生物時列出目前設定與 AI 目標名稱；`reset` 重新計算 |
 | `/tps` | 區域健康報告（Folia 原有），另加體感 TPS、卡頓玩家比例與最差區域 TPS。權限 `bukkit.command.tps` |
 
 開服時也會非同步檢查一次；兩者都可用 `paper-global.yml` 的 `update-checker.enabled` 關閉。
+
+
+### 生物 AI 設定
+
+`config/paper-world-defaults.yml`（所有世界）或各世界的 `paper-world.yml` 裡的 `mob-ai`。預設值的行為與 Paper 完全相同，改完可用 `/paper reload` 套用。
+
+| 設定 | 預設 | 說明 |
+|---|---|---|
+| `decision-interval` | `1` | 多久決定一次「接下來做什麼」：2 是原版的一半頻率。走路、轉頭、正在做的事不受影響 |
+| `target-search-interval` | `default` | 敵對生物平均幾 tick 找一次攻擊目標（原版多為 10） |
+| `villager-poi-search-interval` | `20` | 村民找床、工作站、集合點的間隔 |
+| `distance-throttle.*` | 關閉 | 離玩家越遠越少決策：`start-distance` 內照常，之後每 `blocks-per-step` 格加 1，最多 `max-interval`；`full-rate-with-target` 讓有目標的生物不降頻 |
+| `pathfinding.enabled` | `true` | 關閉後生物不會自己走路 |
+| `pathfinding.node-multiplier` | `1.0` | 一次尋路最多看多少位置，越小越省，但複雜的路會提早放棄 |
+| `pathfinding.recompute-interval` | `20` | 目標移動或方塊改變後，多久才能重算路徑 |
+| `pathfinding.failures-before-cooldown`、`failure-cooldown` | `10`、`40` | 連續找不到路超過幾次，就休息幾 tick |
+| `per-type` | 空 | 依生物種類覆蓋：`enabled`、`decision-interval`、`target-search-interval`、`distance-throttle`、`pathfinding`、`node-multiplier`、`recompute-interval` |
+| `disabled-goals` | 空 | 拿掉某種生物的特定 AI 目標，名稱用 `/foliage ai <生物>` 查；對之後載入的生物有效 |
+
+```yaml
+mob-ai:
+  distance-throttle:
+    enabled: true
+  per-type:
+    zombie:
+      decision-interval: 2
+      node-multiplier: 0.5
+    bat:
+      enabled: false
+  disabled-goals:
+    zombie: [zombie_attack_turtle_egg]
+```
 
 ## 相容性
 - 對插件回報的品牌為 `clre20:foliage`，但 `ServerBuildInfo#isBrandCompatible(papermc:paper)` 仍回傳 `true`，檢查 Paper 的插件可正常運作。

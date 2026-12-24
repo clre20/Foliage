@@ -1,0 +1,5 @@
+name: MobBench
+version: 1.0.0
+main: m.MobBench
+api-version: '1.21'
+folia-supported: true
