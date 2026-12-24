@@ -1,0 +1,21 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clre20 <167730039+clre20@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 02:47:07 +0800
+Subject: [PATCH] Foliage r37
+
+
+diff --git a/io/papermc/paper/threadedregions/TickRegionScheduler.java b/io/papermc/paper/threadedregions/TickRegionScheduler.java
+index 0b3cdbca1de11a7f935cee4b76e4c99cfd12cdbe..cb115bba63b77e806329409a662bdb496b07b1a2 100644
+--- a/io/papermc/paper/threadedregions/TickRegionScheduler.java
++++ b/io/papermc/paper/threadedregions/TickRegionScheduler.java
+@@ -180,6 +180,10 @@ public final class TickRegionScheduler {
+     public static boolean foliage$isTickRunner() {
+         return Thread.currentThread() instanceof TickThreadRunner;
+     }
++
++    public static boolean foliage$isTickRunner(final Thread thread) {
++        return thread instanceof TickThreadRunner;
++    }
+     // Foliage end - parallel mode
+ 
+     /** Threads that may switch the current region: region tick threads, and the server thread in serial mode. */
