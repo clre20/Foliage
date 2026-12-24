@@ -1,0 +1,11 @@
+name: Truth
+version: 1
+main: tr.Truth
+api-version: "26.1"
+softdepend: [Slimefun]
+commands:
+  truth:
+    permission: truth.use
+permissions:
+  truth.use:
+    default: true

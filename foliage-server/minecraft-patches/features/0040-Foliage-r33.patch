@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clre20 <167730039+clre20@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 09:38:09 +0800
+Subject: [PATCH] Foliage r33
+
+
+diff --git a/net/minecraft/server/level/ServerEntity.java b/net/minecraft/server/level/ServerEntity.java
+index 48eaad3bf8093d921812a126a9414b23d1fd5bf8..8100c03ed280f645614c870b9423e20ed450100a 100644
+--- a/net/minecraft/server/level/ServerEntity.java
++++ b/net/minecraft/server/level/ServerEntity.java
+@@ -395,6 +395,9 @@ public class ServerEntity {
+ 
+     // Also called at every frame update, which re-adds existing viewers (no-op) and picks up map data that did not exist at pairing
+     private void addFrameMapViewer(final ServerPlayer player, final MapId mapId, final MapItemSavedData data) {
++        if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(player)) { // Foliage - the player left with another region, the tracker is about to drop it
++            return;
++        }
+         data.addFrameViewer(player, this.entity.getId());
+         final Packet<?> packet = data.getUpdatePacket(mapId, player);
+         if (packet != null) {
+@@ -405,6 +408,17 @@ public class ServerEntity {
+     private void removeFrameMapViewer(final ServerPlayer player, final @Nullable MapId mapId) {
+         final MapItemSavedData data = mapId == null ? null : MapItem.getSavedData(mapId, this.level);
+         if (data != null) {
++            // Foliage start - the player was moved away inside the region, which split before the tracker noticed
++            if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(player)) {
++                player.getBukkitEntity().taskScheduler.schedule(p -> {
++                    if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.entity) && this.mapFrameViewers.contains(player) && mapId.equals(this.viewedMapId)) {
++                        return; // back already
++                    }
++                    data.removeFrameViewer(player, this.entity.getId());
++                }, null, 1L);
++                return;
++            }
++            // Foliage end
+             data.removeFrameViewer(player, this.entity.getId());
+         }
+     }

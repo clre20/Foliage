@@ -27,16 +27,19 @@
 threaded-regions:
   light-cone:
     enabled: true            # 啟用光錐區域
-    section-exponent: 2      # 區段大小：2 = 4×4 區塊（關閉時用 grid-exponent）
-    lookahead-ticks: 20      # 實體速度往前推算幾 tick
-    buffer-blocks: 32        # 推算距離再加幾格
-    decouple-after: 5        # 連續幾次更新都不需要那麼遠，才縮回去（避免反覆合併拆開）
-    update-interval-ticks: 20
+    gap-chunks: 2            # 每個區域在已載入範圍外保留幾個空區塊，兩區的留白會碰到就合併（Folia 固定為 8）
+    section-exponent: 2      # 區段大小上限：2 = 4×4 區塊；gap-chunks 較小時會自動用更小的區段
+    lookahead-ticks: 10      # 最快的實體往前推算幾 tick
+    margin-blocks: 8         # 推算距離再加幾格
+    decouple-after: 20       # 連續幾次更新都不需要那麼遠，才縮回去（避免反覆合併拆開）
+    update-interval-ticks: 5
 ```
-- 區段縮成 4×4 區塊，玩家分散時能分出更多區域。
-- 區段裡有快速移動的實體（例如 TNT、大砲、礦車）時，區段的範圍會往外延伸「速度 × lookahead + buffer」，讓它在 lookahead 內可能碰到的區域先合併；最遠不超過模擬距離。實體慢下來後，連續 decouple-after 次更新都不需要時才縮回，區域再拆開。
-- 一般玩家走路、鞘翅飛行不會觸發延伸（速度不夠）。
-- `/foliage` 的「光錐區域」一行顯示區段大小、正在延伸的區段數與最遠延伸距離、最快實體速度、累計合併與解耦次數。
+- 是否合併看的是「區域內最快的東西會不會碰到另一邊」：每個區段依裡面最快實體的「速度 × lookahead + margin」往外延伸，碰到另一個區域就先合併；最遠不超過模擬距離。實體慢下來後，連續 decouple-after 次更新都不需要時才縮回，區域再拆開。
+- 不會動但看得很遠的東西（烽火台、潮湧核心、呼叫同伴的生物）搜尋到另一個區域時，兩區也會合併，10 秒沒有再搜尋才拆開。
+- 只為了產生地形而存在、不會 tick 的外圍區塊不再把兩個區域連在一起（Folia 會），所以玩家距離近很多就能分成不同區域。
+- 機器的運作範圍不受影響：會 tick 的區塊與 Paper 相同（由 `simulation-distance` 決定），需要跨過未載入區塊的插件（例如粘液科技的長距離物流）會照常運作。
+- `gap-chunks: 8` 等於 Folia 原本的規則。
+- `/foliage` 的「光錐區域」一行顯示留白、區段大小、正在延伸的區段數與最遠延伸距離、最快實體速度、累計延伸／縮回與實際合併／拆開次數。
 
 ## 下載與安裝
 1. 到 [Releases](https://github.com/clre20/Foliage/releases) 下載 `Foliage-<Minecraft 版本>-<build>.jar`，例如 `Foliage-26.3-12.jar`。

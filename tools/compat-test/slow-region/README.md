@@ -2,6 +2,8 @@
 
 一般 Paper 插件，在四個相距 6000 格的區域各跑計數，第四個區域每 tick 固定佔用 `-Dslow.ms`（預設 100）毫秒，20 秒後印出每個區域與全域定時任務的 TPS：`SLOW mode=… r0= r1= r2= r3= global=`。
 
+分成兩個插件：`Slow`（一般 Paper 插件）與 `Load`（`folia-supported: true`，只當區域任務的擁有者，讓四個區域真的同時跑）。加 `-Dslow.own=true` 改由 `Slow` 自己擁有，區域任務會拿同一把插件鎖，全部只會跟慢區域一樣快，但 `early`、`order` 仍必須是 0。
+
 | `-Dslow.mode=` | 每 tick 的定時任務 | 應該看到 |
 |---|---|---|
 | 0 | 不碰任何區域 | r0–r2 與 global 都是 20 |
@@ -14,3 +16,9 @@
 | 7 | 區域在事件裡停下全部區域，同時有大量跨區讀取 | `borrows=` 很小（每個任務只借一次） |
 | 8 | 光錐：高速實體讓兩個區域合併、停下後拆開（6 輪），再放 200 個 TNT | `fast regions=1`、`calm regions=2`、`errs=0`。要先開 `light-cone.enabled` 並把模擬距離設為 32 |
 | 9 | 三個各有 500 隻生物的區域，任務每 tick 輪流讀它們（加 `-Dslow.ms=1`） | r0–r2 接近 20；`early` ÷ `runs` 是任務平均微秒數，`order` 是最久的一次 |
+| 10 | 區域切分隨機測試：直接對分區器隨機加入、移除區塊與 tick，逐步檢查規則（`-Dfuzz.n=` 次數） | 每一行 `errors=0`，最後的區域數等於預期值 |
+| 11 | 存檔：60 個相鄰但各自獨立的區域寫方塊、箱子與實體，重開後核對（`-Dkeep.round=` 從 0 開始遞增；奇數輪可直接 kill -9） | `KEEP` 行 `lost=0` |
+| 12 | 插件用方法參照（`Entity::setCustomName` 等）跨區操作 | `REF ok=7`、`API ok=10`、`ASYNC ok` |
+| 13 | 邊界：兩區貼到最近，邊緣放滿所有種類的生物、烽火台、潮湧核心（`-Dborder.dist=` 區塊距離，`-Dborder.seconds=`） | 後台沒有例外；`BORDER DONE … wrong=0`（插件跨區搜尋每次都看到兩邊全部的牛） |
+| 14 | 區域 tick 生成實體（登記事件要等插件鎖），同時定時任務在同一區塊生成與移除實體 | `ADD … bad=0 timeouts=0`，後台沒有 `receiving update` |
+| 15 | 看著地圖展示框的玩家在區域內被傳走，區域隨即拆開（要 ViaVersion 與假玩家：`node ../farm/afk.js <連接埠> 3 290`） | `FRAME DONE`，`splits` 大於 0，後台沒有 `failed to tick` |

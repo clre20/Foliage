@@ -1,0 +1,5 @@
+name: Load
+version: 1
+main: l.Load
+api-version: "26.1"
+folia-supported: true

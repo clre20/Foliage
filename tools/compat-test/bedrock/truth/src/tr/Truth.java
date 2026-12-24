@@ -1,0 +1,11 @@
+package tr;
+import net.kyori.adventure.text.Component; import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer; import org.bukkit.*; import org.bukkit.command.*; import org.bukkit.entity.Player; import org.bukkit.inventory.*; import org.bukkit.plugin.java.JavaPlugin; import org.bukkit.scoreboard.*; import java.util.*;
+/** What the server itself says a player should see: open inventory and scoreboard, as one JSON line in the log. */
+public class Truth extends JavaPlugin {
+    static String q(String s) { StringBuilder b = new StringBuilder("\""); for (char c : s.toCharArray()) if (c == '"' || c == '\\') b.append('\\').append(c); else if (c < ' ' || c > 126) b.append(String.format("\\u%04x", (int) c)); else b.append(c); return b.append('"').toString(); }
+    static String p(Component c) { return PlainTextComponentSerializer.plainText().serialize(c); }
+    @Override public boolean onCommand(CommandSender s, Command c, String l, String[] a) { if (a.length == 5 && !(s instanceof Player)) { Base.watch(this, Bukkit.getWorld(a[0]), Integer.parseInt(a[1]), Integer.parseInt(a[2]), Integer.parseInt(a[3]), Integer.parseInt(a[4])); return true; } if (!(s instanceof Player x)) return true;
+        InventoryView v = x.getOpenInventory(); Inventory t = v.getTopInventory(); StringBuilder b = new StringBuilder("{\"player\":" + q(x.getName()) + ",\"type\":" + q(v.getType().name()) + ",\"title\":" + q(p(v.title())) + ",\"size\":" + t.getSize() + ",\"slots\":{"); boolean first = true;
+        for (int i = 0; i < t.getSize(); i++) { ItemStack it = t.getItem(i); if (it == null || it.isEmpty()) continue; b.append(first ? "" : ",").append(q("" + i)).append(":{\"id\":").append(q(it.getType().getKey().getKey())).append(",\"n\":").append(it.getAmount()).append(",\"name\":").append(it.hasItemMeta() && it.getItemMeta().hasDisplayName() ? q(p(it.getItemMeta().displayName())) : "null").append(",\"lore\":").append(it.lore() == null ? 0 : it.lore().size()).append('}'); first = false; }
+        Objective o = x.getScoreboard().getObjective(DisplaySlot.SIDEBAR); getLogger().info("TRUTH " + b + "},\"sidebar\":" + (o == null ? "null" : q(p(o.displayName()))) + ",\"pos\":[" + x.getX() + "," + x.getY() + "," + x.getZ() + "],\"world\":" + q(x.getWorld().getName()) + ",\"health\":" + x.getHealth() + "}"); return true; }
+}
