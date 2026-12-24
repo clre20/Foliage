@@ -1,0 +1,125 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clre20 <167730039+clre20@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 03:24:15 +0800
+Subject: [PATCH] Foliage r38
+
+
+diff --git a/io/papermc/paper/threadedregions/commands/CommandFoliage.java b/io/papermc/paper/threadedregions/commands/CommandFoliage.java
+index 6306947aac4d6cb1403c18b5578843866bc3771c..8f068b794654401afaa3990a7925d6dfda72f9dd 100644
+--- a/io/papermc/paper/threadedregions/commands/CommandFoliage.java
++++ b/io/papermc/paper/threadedregions/commands/CommandFoliage.java
+@@ -2,6 +2,7 @@ package io.papermc.paper.threadedregions.commands;
+ 
+ import io.github.clre20.foliage.compat.SerialMode;
+ import io.github.clre20.foliage.compat.SerialTickFrame;
++import io.github.clre20.foliage.launcher.HostInfo;
+ import io.papermc.paper.threadedregions.TickRegions;
+ import net.kyori.adventure.text.Component;
+ import net.kyori.adventure.text.TextComponent;
+@@ -31,7 +32,8 @@ import java.util.Map;
+  * <ul>
+  *     <li>{@code /foliage} (status): mode, CPUs, threads, server tick time, spacetimes (regions), felt TPS, lagging
+  *     players, worst regions, and the state of the later features (light cone regions, CPU pinning, entity parallelism);</li>
+- *     <li>{@code /foliage threads}: live threads grouped by name.</li>
++ *     <li>{@code /foliage threads}: live threads grouped by name;</li>
++ *     <li>{@code /foliage host}: container limits, memory and the load of the machine, measured over one second.</li>
+  * </ul>
+  * Everything is read on demand from data the server already keeps; nothing extra runs while nobody asks.
+  */
+@@ -50,7 +52,7 @@ public final class CommandFoliage extends Command {
+ 
+     public CommandFoliage() {
+         super("foliage");
+-        this.setUsage("/<command> [status|threads|plugins [插件]|ai [生物|reset]]");
++        this.setUsage("/<command> [status|threads|host|plugins [插件]|ai [生物|reset]]");
+         this.setDescription("Shows Foliage status: threads, spacetimes (regions) and felt TPS.");
+         this.setPermission(PERMISSION);
+         try {
+@@ -244,6 +246,69 @@ public final class CommandFoliage extends Command {
+     }
+ 
+     // Foliage - phase C: plugin analysis
++    private static final java.util.concurrent.atomic.AtomicBoolean HOST_RUNNING = new java.util.concurrent.atomic.AtomicBoolean();
++
++    /** The load needs two readings: takes them a second apart in the background, one request at a time. */
++    private static boolean host(final CommandSender sender) {
++        if (!HOST_RUNNING.compareAndSet(false, true)) {
++            sender.sendMessage(Component.text("正在測量母機狀態，請稍候", NamedTextColor.YELLOW));
++            return true;
++        }
++        final HostInfo.Load load = new HostInfo.Load();
++        load.sample();
++        java.util.concurrent.CompletableFuture.delayedExecutor(1L, java.util.concurrent.TimeUnit.SECONDS).execute(() -> {
++            try {
++                load.sample();
++                sender.sendMessage(hostText(load));
++            } finally {
++                HOST_RUNNING.set(false);
++            }
++        });
++        return true;
++    }
++
++    private static String gigabytes(final long bytes) {
++        return TWO.get().format(bytes / (double) (1L << 30)) + " GB";
++    }
++
++    private static Component hostText(final HostInfo.Load load) {
++        final TextComponent.Builder out = Component.text().append(Component.text("母機狀態\n", HEADER, TextDecoration.BOLD));
++        final long pid = ProcessHandle.current().pid();
++        final long[] process = HostInfo.process(pid);
++        final long[] machine = HostInfo.machineMemory();
++        final long limit = HostInfo.memoryLimit();
++        final Runtime runtime = Runtime.getRuntime();
++        out.append(line("環境：", info(HostInfo.environment() + "｜Java " + System.getProperty("java.version"))));
++        out.append(line("CPU 型號：", info(HostInfo.cpuModel())));
++        out.append(line("可用 CPU：", info(HostInfo.cpu() + "｜伺服器使用 " + runtime.availableProcessors() + " 核")));
++        out.append(line("Java 堆積：", info(gigabytes(runtime.totalMemory() - runtime.freeMemory()) + " / 上限 " + gigabytes(runtime.maxMemory()))));
++        if (process != null) {
++            out.append(line("伺服器記憶體：", info(gigabytes(process[1]) + (limit > 0 ? " / 容器上限 " + gigabytes(limit) : "（沒有容器上限）") + "｜執行緒 " + process[0] + " 條")));
++        }
++        if (machine != null) {
++            out.append(line("母機可用記憶體：", info(gigabytes(machine[0]) + " / " + gigabytes(machine[1]))));
++        }
++        if (load.busy == null) {
++            out.append(line("母機 CPU：", Component.text("這個系統讀不到", MUTED)));
++        } else {
++            out.append(line("母機 CPU：", info("平均忙碌 " + ONE.get().format(load.averageBusy()) + "%")));
++            final StringBuilder each = new StringBuilder();
++            for (int i = 0; i < load.busy.length; i++) {
++                each.append(i == 0 ? "" : "｜").append(i).append(": ").append(load.busy[i]).append('%');
++            }
++            out.append(line("每顆 CPU 忙碌：", info(each.toString())));
++            if (load.interrupts != null) {
++                int most = 0;
++                for (int i = 1; i < load.interrupts.length; i++) {
++                    most = load.interrupts[i] > load.interrupts[most] ? i : most;
++                }
++                out.append(line("中斷最多：", info("CPU " + most + "，每秒 " + load.interrupts[most] + " 次")));
++            }
++        }
++        out.append(Component.text("內建啟動器：" + (Boolean.getBoolean("foliage.launcher.started") ? "使用中｜紀錄 logs/host/host.log" : "未使用｜設定 config/foliage-launcher.yml"), MUTED));
++        return out.build();
++    }
++
+     private static boolean plugins(final CommandSender sender, final String name) {
+         final java.util.Map<String, io.github.clre20.foliage.compat.PluginAnalyzer.Report> reports = io.github.clre20.foliage.compat.PluginAnalyzer.reports();
+         if (!io.github.clre20.foliage.compat.PluginAnalyzer.isFinished()) {
+@@ -406,6 +471,8 @@ public final class CommandFoliage extends Command {
+                 return status(sender);
+             case "threads":
+                 return threads(sender);
++            case "host":
++                return host(sender);
+             case "plugins":
+                 return plugins(sender, args.length >= 2 ? args[1] : null);
+             case "ai": // Foliage
+@@ -422,7 +489,7 @@ public final class CommandFoliage extends Command {
+             return new ArrayList<>();
+         }
+         if (args.length <= 1) {
+-            return CommandUtil.getSortedList(List.of("status", "threads", "plugins", "ai"), args.length == 0 ? "" : args[0]);
++            return CommandUtil.getSortedList(List.of("status", "threads", "host", "plugins", "ai"), args.length == 0 ? "" : args[0]);
+         }
+         if (args.length == 2 && "ai".equalsIgnoreCase(args[0])) { // Foliage
+             final List<String> types = new ArrayList<>(List.of("reset"));

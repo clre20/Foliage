@@ -1,5 +1,11 @@
 --- a/paper-server/build.gradle.kts
 +++ b/paper-server/build.gradle.kts
+@@ -1,3 +_,5 @@
++import java.nio.file.FileSystems
++import java.nio.file.Files
+ import io.papermc.fill.model.BuildChannel
+ import io.papermc.paperweight.attribute.DevBundleOutput
+ import io.papermc.paperweight.util.*
 @@ -21,15 +_,32 @@
  
  paperweight {
@@ -34,7 +40,7 @@
  }
  
  tasks.generateDevelopmentBundle {
-@@ -91,7 +_,19 @@
+@@ -91,7 +_,43 @@
      }
  }
  
@@ -42,11 +48,35 @@
 +sourceSets {
 +    main {
 +        java { srcDir("../paper-server/src/main/java") }
++        java { srcDir("../foliage-launcher/src/main/java") } // HostInfo, for /foliage host
 +        resources { srcDir("../paper-server/src/main/resources") }
 +    }
 +    test {
 +        java { srcDir("../paper-server/src/test/java") }
 +        resources { srcDir("../paper-server/src/test/resources") }
++    }
++}
++// The entry point of the final jar: starts Paperclip, or with config/foliage-launcher.yml the server in a JVM of its own
++val entryPoint = sourceSets.create("launcher") {
++    java { srcDir("../foliage-launcher/src/main/java") }
++}
++tasks.named<JavaCompile>(entryPoint.compileJavaTaskName) {
++    options.release = 17 // old enough for Paperclip to tell the user which Java the server needs
++}
++tasks.createPaperclipJar {
++    val classes = entryPoint.output.classesDirs
++    inputs.files(classes).withPropertyName("launcherClasses")
++    doLast {
++        FileSystems.newFileSystem(outputZip.get().asFile.toPath()).use { zip ->
++            classes.asFileTree.visit {
++                val target = zip.getPath("/$path")
++                if (isDirectory) Files.createDirectories(target) else Files.copy(file.toPath(), target)
++            }
++            val manifest = zip.getPath("/META-INF/MANIFEST.MF")
++            val text = Files.readString(manifest)
++            check(text.contains("Main-Class: io.papermc.paperclip.Main")) { "Paperclip has another main class" }
++            Files.writeString(manifest, text.replace("Main-Class: io.papermc.paperclip.Main", "Main-Class: io.github.clre20.foliage.launcher.Main"))
++        }
 +    }
 +}
 +val log4jPlugins = sourceSets.create("log4jPlugins") {

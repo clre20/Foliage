@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clre20 <167730039+clre20@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 03:42:45 +0800
+Subject: [PATCH] Foliage r38
+
+
+diff --git a/src/main/java/org/bukkit/craftbukkit/block/CraftBlock.java b/src/main/java/org/bukkit/craftbukkit/block/CraftBlock.java
+index b8dd8947f0e5abf72290202fa7d79cff1052bd85..5e3cd20c3e8ba4691cb2c4e9c3cffdb69c91ccf0 100644
+--- a/src/main/java/org/bukkit/craftbukkit/block/CraftBlock.java
++++ b/src/main/java/org/bukkit/craftbukkit/block/CraftBlock.java
+@@ -99,6 +99,21 @@ public class CraftBlock implements Block {
+                     return state;
+                 }
+             }
++            // the default methods of the API read blocks without a bridge, e.g. Entity#isInBubbleColumn of a player whose new
++            // chunk is not loaded yet: load it like Paper does
++            if (io.github.clre20.foliage.compat.SerialMode.ENABLED && serverWorld.isInValidBounds(this.position)
++                && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(serverWorld, this.position)
++                && io.papermc.paper.threadedregions.TickRegionScheduler.canSwapTickingRegion()) {
++                final Object token = io.github.clre20.foliage.compat.RegionContext.enterLevelChunk(serverWorld, this.position.getX() >> 4, this.position.getZ() >> 4);
++                try {
++                    final net.minecraft.world.level.chunk.LevelChunk chunk = serverWorld.getChunkSource().getChunkNow(this.position.getX() >> 4, this.position.getZ() >> 4);
++                    if (chunk != null) {
++                        return chunk.getBlockState(this.position);
++                    }
++                } finally {
++                    io.github.clre20.foliage.compat.RegionContext.exit(token);
++                }
++            }
+             // Foliage end - serial mode
+             ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(serverWorld, this.position, "Cannot read world asynchronously");
+         }

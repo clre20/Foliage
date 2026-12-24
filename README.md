@@ -52,12 +52,35 @@ threaded-regions:
 | `/version` | 顯示 Foliage 版本，並向 GitHub Releases 比對同一個 Minecraft 版本的最新 build（結果快取 10 分鐘） |
 | `/foliage` | 狀態總覽：模式、可用 CPU（含容器額度）、執行緒數、伺服器 tick 時間、時空（區域）數與每個時空平均人數、體感 TPS（玩家所在區域依人數平均）、卡頓玩家比例（所在區域低於 15 TPS）、第 1／5／10／20 差的區域 TPS，以及光錐區域、CPU 綁定、區域內實體平行的狀態。權限 `foliage.command.status`（預設 OP） |
 | `/foliage threads` | 目前所有執行緒依名稱分組統計（前 20 組） |
+| `/foliage host` | 母機狀態：環境（容器或直接執行）、CPU 型號、CPU 額度、Java 堆積、伺服器實體記憶體與容器上限、母機可用記憶體、每顆 CPU 的忙碌率（量 1 秒） |
 | `/foliage plugins [插件]` | 插件分析（階段 C）：開服後在背景讀每個插件的位元組碼（依 jar 的 SHA-256 快取），每個事件處理各自沿呼叫圖分類成「不需鎖／自己的插件鎖／自己＋被呼叫插件的鎖／全域鎖」並列出原因，插件整體再分成「可平行（已支援 Folia）」「可平行（各自加鎖）」「需排隊（全域鎖）」；平行模式會另外列出全域 tick 裡最花時間的插件定時任務；檔案在 `foliage/analysis/`。`threaded-regions.plugin-locks.enabled: true` 時，事件處理、排程任務、指令，以及伺服器從其他入口呼叫的插件程式碼（插件自訂的實體與 AI 目標、地圖繪製器、對話、點擊回呼、非同步結果的後續動作、地形裝飾）執行時會照分類加鎖（預設關閉；單執行緒模式下不會互搶，只用來量成本） |
 | `/foliage ai [生物\|reset]` | 各種生物的 AI 花費（每秒毫秒數、隻數、尋路次數與成功率）；指定生物時列出目前設定與 AI 目標名稱；`reset` 重新計算 |
 | `/tps` | 區域健康報告（Folia 原有），另加體感 TPS、卡頓玩家比例與最差區域 TPS。權限 `bukkit.command.tps` |
 
 開服時也會非同步檢查一次；兩者都可用 `paper-global.yml` 的 `update-checker.enabled` 關閉。
 
+
+### 內建啟動器（預設停用）
+
+第一次開服會產生 `config/foliage-launcher.yml`。把 `enabled` 改成 `true` 後，核心會先用很小的 Java 啟動，再依設定開啟真正的伺服器，不必在面板寫一長串參數。面板的啟動指令請用：
+
+```
+java -Xmx32m -jar Foliage-26.3-12.jar
+```
+
+| 設定 | 預設 | 說明 |
+|---|---|---|
+| `enabled` | `false` | 是否啟用；停用時照面板的指令開服，其他設定都不生效 |
+| `max-ram-percentage` | `auto` | Java 堆積佔容器記憶體的上限。`auto` 會留 3 GB 或 25% 給堆積以外的記憶體，避免超過容器上限被強制結束（結束碼 137） |
+| `processors` | `auto` | 使用的核心數。`auto` 依容器的 CPU 額度計算（cgroup v1／v2） |
+| `optimized-flags` | `true` | 是否加上內建的 G1GC 最佳化參數 |
+| `jvm-args`、`server-args` | 空 | 自訂的 Java 參數與伺服器參數，一行一個；`jvm-args` 放在內建參數後面，相同時以自訂的為準 |
+| `java-path`、`server-jar` | 空 | 改用別的 java、改開根目錄的另一個核心檔（換版不必改面板） |
+| `join-uploaded-jar` | `false` | 開服前合併分塊上傳的核心（`scratch/up/part.*` 與 `join.txt`），雜湊不符就不使用 |
+| `monitor`、`monitor-interval-seconds`、`monitor-cpus` | `true`、`60`、`true` | 定時把執行緒數、記憶體、母機每顆 CPU 的忙碌率與中斷次數寫到 `logs/host/host.log`，可在執行中修改 |
+| `keep-logs` | `30` | `logs/host` 最多保留幾個壓縮過的舊紀錄 |
+
+面板指令裡的 `-D` 參數與 jar 後面的參數會帶給伺服器；主控台輸入、關閉指令與結束碼都照常傳遞。每次開服也會記下 CPU 拓撲與實際啟動指令，關服時記下執行時間與結束碼。
 
 ### 生物 AI 設定
 
