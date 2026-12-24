@@ -561,7 +561,7 @@ index 34add668cbc1d3a43d973b65f33988c58142fff0..dc2bdc441828095b0cbf0364e66b66d9
              ret.setUncaughtExceptionHandler((final Thread thread, final Throwable thr) -> {
                  LOGGER.error("Uncaught exception in thread: " + thread.getName(), thr);
 diff --git a/src/main/java/org/bukkit/craftbukkit/CraftServer.java b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
-index 2cc1b8c44e1f76f3e058d631f101aa06ee5edc2a..b184a6ef4b26bc2d6528a13e46819d02783cc6ca 100644
+index 25fb3d3fd8626ae6a5f24b2ff334e0100b629e9a..0f935132a36f127cfb71af532f959c60d67a0842 100644
 --- a/src/main/java/org/bukkit/craftbukkit/CraftServer.java
 +++ b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
 @@ -1180,7 +1180,7 @@ public final class CraftServer implements Server {

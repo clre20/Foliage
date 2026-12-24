@@ -25,10 +25,10 @@ index 9ef9139941ca55ac585ba2cc50a3af6fb63411c7..4a5200e09f174fd9eded35a3e2169caf
          }
      }
 diff --git a/net/minecraft/server/network/ServerCommonPacketListenerImpl.java b/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
-index 010180899d69d0457dcc9feee4f1c062c5354995..54bed5f6eff657bb02b2ea214ee46e4669dd07d0 100644
+index 437a35431eb173a6a965934aa3764756c8da0883..4d088dd02cf125a32c9d886717f2cbfd51eef8fb 100644
 --- a/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
 +++ b/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
-@@ -176,7 +176,14 @@ public abstract class ServerCommonPacketListenerImpl implements ServerCommonPack
+@@ -183,7 +183,14 @@ public abstract class ServerCommonPacketListenerImpl implements ServerCommonPack
                  this.clientBrand = new net.minecraft.network.FriendlyByteBuf(io.netty.buffer.Unpooled.wrappedBuffer(data)).readUtf(256);
              }
  

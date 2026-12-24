@@ -5,7 +5,7 @@ Subject: [PATCH] Remove Paper branding from messages
 
 
 diff --git a/src/main/java/ca/spottedleaf/moonrise/common/util/FMA.java b/src/main/java/ca/spottedleaf/moonrise/common/util/FMA.java
-index 37bc6db16b4618ba90641c2140fdc15b046d087f..1eaaa4fba134da1524ef61debb695710ac7e9f02 100644
+index bb5c5f4cd017b47b47b8268b0b5ab77b6e35c7cd..969092f66adf2da21930087b3b554c06fb035551 100644
 --- a/src/main/java/ca/spottedleaf/moonrise/common/util/FMA.java
 +++ b/src/main/java/ca/spottedleaf/moonrise/common/util/FMA.java
 @@ -18,7 +18,7 @@ public final class FMA {
@@ -101,7 +101,7 @@ index 48a43341b17247355a531164019d5cc9c5555f26..f56591d7d3e5b75e488ab8dfa33b0e8b
      }
  }
 diff --git a/src/main/java/io/papermc/paper/configuration/Configurations.java b/src/main/java/io/papermc/paper/configuration/Configurations.java
-index b2c5e5cc2e798ac10c1c9cded65e1f8171a6cf98..971b6a9a48ad345a1598db84e8a3db5157e64f6b 100644
+index 807169f25e47ec6782ca4f8395da32ddccc69a96..54d220c3787654d5c4f3ce102793ca59cff865bc 100644
 --- a/src/main/java/io/papermc/paper/configuration/Configurations.java
 +++ b/src/main/java/io/papermc/paper/configuration/Configurations.java
 @@ -112,7 +112,7 @@ public abstract class Configurations<G, W> {
@@ -114,10 +114,10 @@ index b2c5e5cc2e798ac10c1c9cded65e1f8171a6cf98..971b6a9a48ad345a1598db84e8a3db51
          }
      }
 diff --git a/src/main/java/io/papermc/paper/configuration/PaperConfigurations.java b/src/main/java/io/papermc/paper/configuration/PaperConfigurations.java
-index 0b42ade71258a53dcc65dab932cc1a48802135fc..3af731b227b9d05d1eb7a8913dc1001d030abfeb 100644
+index 53ff8437661cfe35729598b8665cbc44d59ae087..ee41f24f69bf24dab645ef2ed31ca00f168d1e20 100644
 --- a/src/main/java/io/papermc/paper/configuration/PaperConfigurations.java
 +++ b/src/main/java/io/papermc/paper/configuration/PaperConfigurations.java
-@@ -99,43 +99,29 @@ public class PaperConfigurations extends Configurations<GlobalConfiguration, Wor
+@@ -100,43 +100,29 @@ public class PaperConfigurations extends Configurations<GlobalConfiguration, Wor
      private static final String BACKUP_DIR ="legacy-backup";
  
      private static final String GLOBAL_HEADER = String.format("""
@@ -166,7 +166,7 @@ index 0b42ade71258a53dcc65dab932cc1a48802135fc..3af731b227b9d05d1eb7a8913dc1001d
          World: %s""",
          PaperConfigurations.CONFIG_DIR,
          PaperConfigurations.WORLD_DEFAULTS_CONFIG_FILE_NAME,
-@@ -147,7 +133,6 @@ public class PaperConfigurations extends Configurations<GlobalConfiguration, Wor
+@@ -148,7 +134,6 @@ public class PaperConfigurations extends Configurations<GlobalConfiguration, Wor
          and the world-specific configuration file has been moved inside
          the respective world folder.
  
@@ -174,7 +174,7 @@ index 0b42ade71258a53dcc65dab932cc1a48802135fc..3af731b227b9d05d1eb7a8913dc1001d
          """;
  
      @VisibleForTesting
-@@ -369,17 +354,17 @@ public class PaperConfigurations extends Configurations<GlobalConfiguration, Wor
+@@ -371,17 +356,17 @@ public class PaperConfigurations extends Configurations<GlobalConfiguration, Wor
              final String legacyFileName = legacyConfig.getFileName().toString();
              try {
                  if (Files.exists(configDir) && !Files.isDirectory(configDir)) {

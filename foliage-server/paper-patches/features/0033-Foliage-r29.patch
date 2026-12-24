@@ -725,7 +725,7 @@ index 5fde82931a232a76b122152e7e9bd8f40aa165ae..920571a052f8b610fbba6ff5a6103bf6
      private static final Object NO_REGION = new Object();
  
 diff --git a/src/main/java/org/bukkit/craftbukkit/CraftServer.java b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
-index 02d87a94fcff2e485346fb15e08cf6a749fc153a..d4e82386f5c5eb050b5d364d2280481be5230c28 100644
+index bd0cc37cae68217ef530d12efd7e3256773a6ff0..7300640b669b12e1e6333d2b760d67821cfd0e3a 100644
 --- a/src/main/java/org/bukkit/craftbukkit/CraftServer.java
 +++ b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
 @@ -381,7 +381,7 @@ public final class CraftServer implements Server {

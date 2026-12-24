@@ -5,6 +5,7 @@ public class Slow extends JavaPlugin {
     final AtomicLong[] n = new AtomicLong[4]; final AtomicLong g = new AtomicLong(); int mode = Integer.getInteger("slow.mode", 0); int slowMs = Integer.getInteger("slow.ms", 100);
     @Override public void onEnable() { if (mode == 10) { long t = System.nanoTime(); int n = Integer.getInteger("fuzz.n", 300); for (int i = 0; i < n; i++) try { Fuzz.run(getLogger(), 1000L + i, 400, i % 3, i % 3 == 0 ? 1 + i % 2 : 1); } catch (Throwable th) { getLogger().log(java.util.logging.Level.SEVERE, "FUZZ seed=" + (1000 + i), th); } getLogger().info("FUZZ DONE used=" + Fuzz.used + " runs=" + Fuzz.done + "/" + n + " most regions=" + Fuzz.max + " s=" + (System.nanoTime() - t) / 1000000000L); getLogger().info("SLOW mode=10"); return; }
         org.bukkit.plugin.Plugin other = getServer().getPluginManager().getPlugin("Load"), load = other == null || Boolean.getBoolean("slow.own") ? this : other; // -Dslow.own=true: the region tasks take this plugin's lock
+        if (mode == 16) { Call.run(this, load); return; }
         if (mode == 15) { Frame.run(this, load); return; }
         if (mode == 14) { Add.run(this, load); return; }
         if (mode == 13) { Border.run(this); return; }

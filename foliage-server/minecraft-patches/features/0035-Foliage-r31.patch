@@ -339,7 +339,7 @@ index 5e2937451a74d4313531a2d704a3594382a32248..f89d7c0effd6d7422ca724fb51d9019b
              });
              return;
 diff --git a/net/minecraft/server/network/ServerConfigurationPacketListenerImpl.java b/net/minecraft/server/network/ServerConfigurationPacketListenerImpl.java
-index 5ebd8a4df92f06e021c970d01ceaabc3e78df76f..c9886caba75253995154d1d47613707e17b3df71 100644
+index b26995e981bb5e4dbaaaee9e8599425edec33788..0d97b9e59fe65a403ce71ccebae15245453c466e 100644
 --- a/net/minecraft/server/network/ServerConfigurationPacketListenerImpl.java
 +++ b/net/minecraft/server/network/ServerConfigurationPacketListenerImpl.java
 @@ -311,7 +311,7 @@ public class ServerConfigurationPacketListenerImpl extends ServerCommonPacketLis
@@ -416,10 +416,10 @@ index 78d799c9372d882ef8331fe7542a413e929f6312..b2cae8848f9d9251bacb5af1f6e4f1c2
      }
  
 diff --git a/net/minecraft/world/level/Level.java b/net/minecraft/world/level/Level.java
-index 25cb51d0f2da88a43dcf4f377f1cd417d7245332..8c85260160378cf0f2baf4b1e3ba40ab79baa3f0 100644
+index 191724502b4957a514aa811ff71a9f2d8ee8eac4..9074628c8ab9283e15ba96a4db830cbc9b6b03ca 100644
 --- a/net/minecraft/world/level/Level.java
 +++ b/net/minecraft/world/level/Level.java
-@@ -1591,6 +1591,7 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+@@ -1596,6 +1596,7 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
                      ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemLevel)(Level)(Object)this).moonrise$midTickTasks();
                  }
                  // Paper end - rewrite chunk system

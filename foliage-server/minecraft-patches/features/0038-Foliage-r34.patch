@@ -1,0 +1,269 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clre20 <167730039+clre20@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 12:23:02 +0800
+Subject: [PATCH] Foliage r34
+
+
+diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
+index 9db3a1e8d834f134d39e0b681d3f1c8054279cf4..ff4ca7c87ee8642dc75bf177e18ff4f14e6e1b33 100644
+--- a/net/minecraft/server/level/ServerLevel.java
++++ b/net/minecraft/server/level/ServerLevel.java
+@@ -1487,6 +1487,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+     public void tickNonPassenger(final Entity entity) {
+         // Paper start - log detailed entity tick information
+         ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread("Cannot tick an entity off-main");
++        final Object foliage$locks = io.github.clre20.foliage.compat.PluginLocks.enterCallback(entity.getClass(), "實體"); // Foliage - an entity class of a plugin (NPC)
+         try {
+             // Folia - region threading
+             // Paper end - log detailed entity tick information
+@@ -1522,6 +1523,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+         }
+         // Paper start - log detailed entity tick information
+         } finally {
++            io.github.clre20.foliage.compat.PluginLocks.exit(foliage$locks); // Foliage
+             // Folia - region threading
+         }
+         // Paper end - log detailed entity tick information
+@@ -1535,6 +1537,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+             final int timerId = isActive ? entity.getType().tickTimerId : entity.getType().inactiveTickTimerId;
+             final ca.spottedleaf.leafprofiler.RegionizedProfiler.Handle foliaProfiler = io.papermc.paper.threadedregions.TickRegionScheduler.getProfiler();
+             foliaProfiler.startTimer(timerId);
++            final Object foliage$locks = io.github.clre20.foliage.compat.PluginLocks.enterCallback(entity.getClass(), "實體"); // Foliage - an entity class of a plugin (NPC)
+             try {
+                 // Folia end - profiler
+             ProfilerFiller profiler = Profiler.get();
+@@ -1566,7 +1569,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+             for (Entity passenger : entity.getPassengers()) {
+                 this.tickPassenger(entity, passenger, isActive); // Paper - EAR 2
+             }
+-            } finally { foliaProfiler.stopTimer(timerId); } // Folia - profiler
++            } finally { io.github.clre20.foliage.compat.PluginLocks.exit(foliage$locks); foliaProfiler.stopTimer(timerId); } // Folia - profiler // Foliage
+         }
+     }
+ 
+diff --git a/net/minecraft/server/waypoints/ServerWaypointManager.java b/net/minecraft/server/waypoints/ServerWaypointManager.java
+index b2cae8848f9d9251bacb5af1f6e4f1c21718560a..bb0e41a775fe382ddc22798aec0e81b01a132e3f 100644
+--- a/net/minecraft/server/waypoints/ServerWaypointManager.java
++++ b/net/minecraft/server/waypoints/ServerWaypointManager.java
+@@ -10,7 +10,7 @@ import net.minecraft.world.waypoints.WaypointManager;
+ import net.minecraft.world.waypoints.WaypointTransmitter;
+ 
+ public class ServerWaypointManager implements WaypointManager<WaypointTransmitter> {
+-    private final Set<WaypointTransmitter> waypoints = new HashSet<>();
++    private final Set<WaypointTransmitter> waypoints = java.util.concurrent.ConcurrentHashMap.newKeySet(); // Foliage - read by plugins from any region
+     private final Set<ServerPlayer> players = new HashSet<>();
+     private final Table<ServerPlayer, WaypointTransmitter, WaypointTransmitter.Connection> connections = HashBasedTable.create();
+     // Paper start - optimize ServerWaypointManager with locator bar disabled
+@@ -175,7 +175,7 @@ public class ServerWaypointManager implements WaypointManager<WaypointTransmitte
+ 
+     // /waypoint list
+     public Set<WaypointTransmitter> transmitters() {
+-        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) {
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED && !FOLIAGE_QUEUE.isEmpty()) {
+             io.github.clre20.foliage.compat.ParallelTicks.needWorld();
+             foliage$applyQueue();
+         }
+diff --git a/net/minecraft/world/entity/LivingEntity.java b/net/minecraft/world/entity/LivingEntity.java
+index 63390cb82b61bc288e5a0ba6ab47d946ae3122c6..b760626c2fdeeac68e257ffbe86e1ae6f1ab003c 100644
+--- a/net/minecraft/world/entity/LivingEntity.java
++++ b/net/minecraft/world/entity/LivingEntity.java
+@@ -329,7 +329,7 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+     protected LivingEntity(final EntityType<? extends LivingEntity> type, final Level level) {
+         super(type, level);
+         this.attributes = new AttributeMap(DefaultAttributes.getSupplier(type));
+-        this.craftAttributes = new org.bukkit.craftbukkit.attribute.CraftAttributeMap(this.attributes); // CraftBukkit
++        this.craftAttributes = new org.bukkit.craftbukkit.attribute.CraftAttributeMap(this.attributes, this); // Foliage - owner // // CraftBukkit
+         // CraftBukkit - this.setHealth(this.getMaxHealth()) inlined and simplified to skip the instanceof check for Player, as getBukkitEntity() is not initialized in constructor
+         this.entityData.set(LivingEntity.DATA_HEALTH_ID, this.getMaxHealth());
+         this.equipment = this.createEquipment();
+diff --git a/net/minecraft/world/entity/Mob.java b/net/minecraft/world/entity/Mob.java
+index dd5078c5d11e602588606eb3715e3a7d6a4f5487..b0e440c62eadf7cda2a8a5b74e9ffb00a5df9f2e 100644
+--- a/net/minecraft/world/entity/Mob.java
++++ b/net/minecraft/world/entity/Mob.java
+@@ -161,6 +161,7 @@ public abstract class Mob extends LivingEntity implements Targeting, EquipmentUs
+         super(type, level);
+         this.goalSelector = new GoalSelector();
+         this.targetSelector = new GoalSelector();
++        this.goalSelector.foliage$mob = this.targetSelector.foliage$mob = this; // Foliage
+         this.lookControl = new LookControl(this);
+         this.moveControl = new MoveControl<>(this);
+         this.jumpControl = new JumpControl(this);
+diff --git a/net/minecraft/world/entity/ai/goal/GoalSelector.java b/net/minecraft/world/entity/ai/goal/GoalSelector.java
+index 0439543fbb25ddb974550fe9dbdaa479e330937d..f68795a9ab92427e140014cef01792c58b7a3270 100644
+--- a/net/minecraft/world/entity/ai/goal/GoalSelector.java
++++ b/net/minecraft/world/entity/ai/goal/GoalSelector.java
+@@ -21,6 +21,7 @@ public class GoalSelector {
+             return false;
+         }
+     };
++    public net.minecraft.world.entity.@org.jspecify.annotations.Nullable Mob foliage$mob; // Foliage - whose goals these are, see InternalAccess
+     private final Map<Goal.Flag, WrappedGoal> lockedFlags = new EnumMap<>(Goal.Flag.class);
+     private final Set<WrappedGoal> availableGoals = new ObjectLinkedOpenHashSet<>();
+     private static final Goal.Flag[] GOAL_FLAG_VALUES = Goal.Flag.values(); // Paper - remove streams from GoalSelector
+diff --git a/net/minecraft/world/entity/ai/goal/WrappedGoal.java b/net/minecraft/world/entity/ai/goal/WrappedGoal.java
+index 0203405b8abefa82cf9cafd9bc0ab2a3ee866240..b175585a12e528edb27bcc287a651ff11dd91714 100644
+--- a/net/minecraft/world/entity/ai/goal/WrappedGoal.java
++++ b/net/minecraft/world/entity/ai/goal/WrappedGoal.java
+@@ -7,10 +7,19 @@ public class WrappedGoal extends Goal {
+     private final Goal goal;
+     private final int priority;
+     private boolean isRunning;
++    private final @Nullable Class<?> foliage$plugin; // Foliage - class of a goal a plugin defines
+ 
+     public WrappedGoal(final int priority, final Goal goal) {
+         this.priority = priority;
+         this.goal = goal;
++        // Foliage start
++        final Class<?> type = (goal instanceof com.destroystokyo.paper.entity.ai.PaperCustomGoal<?> custom ? custom.getHandle() : goal).getClass();
++        this.foliage$plugin = type.getClassLoader() == Goal.class.getClassLoader() ? null : type;
++    }
++
++    private @Nullable Object foliage$enter() {
++        return this.foliage$plugin == null ? null : io.github.clre20.foliage.compat.PluginLocks.enterCallback(this.foliage$plugin, "AI 目標");
++        // Foliage end
+     }
+ 
+     public boolean canBeReplacedBy(final WrappedGoal goal) {
+@@ -19,24 +28,36 @@ public class WrappedGoal extends Goal {
+ 
+     @Override
+     public boolean canUse() {
++        final Object foliage$locks = this.foliage$enter(); // Foliage - plugin locks
++        try {
+         return this.goal.canUse();
++        } finally { if (foliage$locks != null) io.github.clre20.foliage.compat.PluginLocks.exit(foliage$locks); } // Foliage - plugin locks
+     }
+ 
+     @Override
+     public boolean canContinueToUse() {
++        final Object foliage$locks = this.foliage$enter(); // Foliage - plugin locks
++        try {
+         return this.goal.canContinueToUse();
++        } finally { if (foliage$locks != null) io.github.clre20.foliage.compat.PluginLocks.exit(foliage$locks); } // Foliage - plugin locks
+     }
+ 
+     @Override
+     public boolean isInterruptable() {
++        final Object foliage$locks = this.foliage$enter(); // Foliage - plugin locks
++        try {
+         return this.goal.isInterruptable();
++        } finally { if (foliage$locks != null) io.github.clre20.foliage.compat.PluginLocks.exit(foliage$locks); } // Foliage - plugin locks
+     }
+ 
+     @Override
+     public void start() {
+         if (!this.isRunning) {
+             this.isRunning = true;
++            final Object foliage$locks = this.foliage$enter(); // Foliage - plugin locks
++            try {
+             this.goal.start();
++            } finally { if (foliage$locks != null) io.github.clre20.foliage.compat.PluginLocks.exit(foliage$locks); } // Foliage - plugin locks
+         }
+     }
+ 
+@@ -44,13 +65,19 @@ public class WrappedGoal extends Goal {
+     public void stop() {
+         if (this.isRunning) {
+             this.isRunning = false;
++            final Object foliage$locks = this.foliage$enter(); // Foliage - plugin locks
++            try {
+             this.goal.stop();
++            } finally { if (foliage$locks != null) io.github.clre20.foliage.compat.PluginLocks.exit(foliage$locks); } // Foliage - plugin locks
+         }
+     }
+ 
+     @Override
+     public boolean requiresUpdateEveryTick() {
++        final Object foliage$locks = this.foliage$enter(); // Foliage - plugin locks
++        try {
+         return this.goal.requiresUpdateEveryTick();
++        } finally { if (foliage$locks != null) io.github.clre20.foliage.compat.PluginLocks.exit(foliage$locks); } // Foliage - plugin locks
+     }
+ 
+     @Override
+@@ -60,7 +87,10 @@ public class WrappedGoal extends Goal {
+ 
+     @Override
+     public void tick() {
++        final Object foliage$locks = this.foliage$enter(); // Foliage - plugin locks
++        try {
+         this.goal.tick();
++        } finally { if (foliage$locks != null) io.github.clre20.foliage.compat.PluginLocks.exit(foliage$locks); } // Foliage - plugin locks
+     }
+ 
+     @Override
+diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
+index 0ab63f71f8ab3c33c05158c28f249f2842cd5ed5..72d064676fabec23af743a6c53999a29c8e15e35 100644
+--- a/net/minecraft/world/level/chunk/LevelChunk.java
++++ b/net/minecraft/world/level/chunk/LevelChunk.java
+@@ -667,7 +667,10 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+                     this.level.getCurrentWorldData().populating = true; // Folia - region threading
+                     try {
+                         for (org.bukkit.generator.BlockPopulator populator : world.getPopulators()) {
++                            final Object foliage$locks = io.github.clre20.foliage.compat.PluginLocks.enterCallback(populator.getClass(), "地形裝飾"); // Foliage - plugin locks
++                            try {
+                             populator.populate(world, random, bukkitChunk);
++                            } finally { io.github.clre20.foliage.compat.PluginLocks.exit(foliage$locks); } // Foliage - plugin locks
+                         }
+                     } finally {
+                         this.level.getCurrentWorldData().populating = false; // Folia - region threading
+diff --git a/net/minecraft/world/level/saveddata/maps/MapItemSavedData.java b/net/minecraft/world/level/saveddata/maps/MapItemSavedData.java
+index e79688093f0696c3808bae0a90529bcbb3fafc00..4d19ec7719773db57d4c644246ff325dc423cdd1 100644
+--- a/net/minecraft/world/level/saveddata/maps/MapItemSavedData.java
++++ b/net/minecraft/world/level/saveddata/maps/MapItemSavedData.java
+@@ -521,10 +521,24 @@ public class MapItemSavedData extends SavedData {
+         }
+     }
+ 
+-    public synchronized @Nullable Packet<?> getUpdatePacket(final MapId id, final Player player) { // Folia - make map data thread-safe
+-        MapItemSavedData.HoldingPlayer holdingPlayer = this.carriedByPlayers.get(player);
+-        return holdingPlayer == null ? null : holdingPlayer.nextUpdatePacket(id);
++    // Foliage start - never hold the monitor while a plugin's renderer runs: it may wait for a region that waits for this map
++    public @Nullable Packet<?> getUpdatePacket(final MapId id, final Player player) { // Folia - make map data thread-safe
++        final MapItemSavedData.HoldingPlayer holdingPlayer;
++        synchronized (this) {
++            holdingPlayer = this.carriedByPlayers.get(player);
++            if (holdingPlayer == null || !holdingPlayer.isUpdateDue()) {
++                return null; // this won't end up sending, so don't render it!
++            }
++            if (holdingPlayer.shouldUseVanillaMap()) {
++                return holdingPlayer.nextUpdatePacket(id, null);
++            }
++        }
++        final org.bukkit.craftbukkit.map.RenderData render = this.mapView.render((org.bukkit.craftbukkit.entity.CraftPlayer) player.getBukkitEntity());
++        synchronized (this) {
++            return holdingPlayer.nextUpdatePacket(id, render);
++        }
+     }
++    // Foliage end
+ 
+     private void setColorsDirty(final int x, final int y) {
+     // Paper start - Fix unnecessary map data saves
+@@ -685,10 +699,16 @@ public class MapItemSavedData extends SavedData {
+             return new MapItemSavedData.MapPatch(startX, startY, width, height, patch);
+         }
+ 
+-        private @Nullable Packet<?> nextUpdatePacket(final MapId id) {
++        // Foliage start
++        private boolean isUpdateDue() {
++            return this.dirtyData && this.isPixelUpdateDue() || (this.dirtyDecorations || !this.shouldUseVanillaMap()) && this.isDecorationUpdateDue();
++        }
++
++        private @Nullable Packet<?> nextUpdatePacket(final MapId id, final org.bukkit.craftbukkit.map.@Nullable RenderData rendered) { // null: the vanilla map
++            // Foliage end
+             MapItemSavedData.MapPatch patch;
+             // Paper start
+-            final boolean vanillaMaps = this.shouldUseVanillaMap();
++            final boolean vanillaMaps = rendered == null; // Foliage
+             // Paper - Rework map holder tracking - pixels and decorations are each sent at most once per interval, instead of on every fifth call, which depended on how many copies of the map the player has or sees
+             final boolean decorationsDue = (!vanillaMaps || this.dirtyDecorations) && this.isDecorationUpdateDue(); // Paper - bypass dirtyDecorations for custom maps // Paper - Rework map holder tracking
+             if (!(this.dirtyData && this.isPixelUpdateDue()) && !decorationsDue) { // Paper - Rework map holder tracking
+@@ -697,7 +717,7 @@ public class MapItemSavedData extends SavedData {
+             }
+ 
+             // Use Vanilla map renderer when possible - much simpler/faster than the CB rendering
+-            org.bukkit.craftbukkit.map.RenderData render = !vanillaMaps ? MapItemSavedData.this.mapView.render((org.bukkit.craftbukkit.entity.CraftPlayer) this.player.getBukkitEntity()) : MapItemSavedData.this.vanillaRender;
++            org.bukkit.craftbukkit.map.RenderData render = !vanillaMaps ? rendered : MapItemSavedData.this.vanillaRender; // Foliage - rendered by the caller
+             // Paper end
+             if (this.dirtyData && this.isPixelUpdateDue()) { // Paper - Rework map holder tracking - rendering may have marked the pixels dirty
+                 this.lastPixelUpdate = this.player.mapUpdateTick; // Paper - Rework map holder tracking

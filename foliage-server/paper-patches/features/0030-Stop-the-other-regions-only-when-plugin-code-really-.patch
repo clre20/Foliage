@@ -441,7 +441,7 @@ index 124420f4adf0bd27e9b84b81f9d5e10eeab2d7e0..90ebb391f7fc4dd5499ac58567b0a587
  
          this.getNMSEntities().forEach(entity -> {
 diff --git a/src/main/java/org/bukkit/craftbukkit/CraftServer.java b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
-index 3aa19bfc085215196edd03b112c25fad0a05dd23..02d87a94fcff2e485346fb15e08cf6a749fc153a 100644
+index 11b8303b6cc3e55d1dbe26da6e96f4fc2dff7520..bd0cc37cae68217ef530d12efd7e3256773a6ff0 100644
 --- a/src/main/java/org/bukkit/craftbukkit/CraftServer.java
 +++ b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
 @@ -919,6 +919,7 @@ public final class CraftServer implements Server {

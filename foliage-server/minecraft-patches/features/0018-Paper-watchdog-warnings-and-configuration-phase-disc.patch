@@ -27,7 +27,7 @@ index c8a3d87f3688b226ed3b244f1a5fe3360b973bd8..3bd757d5a39e2163e5d5b27ec1fcb124
  
                  final double totalElapsedS = (double)(now - tick.start) / 1.0E9;
 diff --git a/net/minecraft/server/network/ServerConfigurationPacketListenerImpl.java b/net/minecraft/server/network/ServerConfigurationPacketListenerImpl.java
-index 77c4670868a95dc7b13461dfa67af34b0a3c329a..5ebd8a4df92f06e021c970d01ceaabc3e78df76f 100644
+index 5a6759c360aecc3e55971a8cc6669ca3c171849b..b26995e981bb5e4dbaaaee9e8599425edec33788 100644
 --- a/net/minecraft/server/network/ServerConfigurationPacketListenerImpl.java
 +++ b/net/minecraft/server/network/ServerConfigurationPacketListenerImpl.java
 @@ -305,9 +305,16 @@ public class ServerConfigurationPacketListenerImpl extends ServerCommonPacketLis

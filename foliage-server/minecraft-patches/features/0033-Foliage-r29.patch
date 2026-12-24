@@ -344,7 +344,7 @@ index f1c8e45fdc4d7c70c4c5c6d4d6533364b74dba97..0d0669ce4ccf87dc0ea51db61baa026b
  
      protected void setDirty() {
 diff --git a/net/minecraft/server/players/PlayerList.java b/net/minecraft/server/players/PlayerList.java
-index 2deda616c80503acc4ba2d0f542219557e3adb69..53d5ea396c7e4a56ea1a59be8696446d967b485c 100644
+index 65d0a4b1969703499d309d8bb0e1f7c8d13b9f84..04ebb5f9c34c552b25923b10dfee8661e9eb4b50 100644
 --- a/net/minecraft/server/players/PlayerList.java
 +++ b/net/minecraft/server/players/PlayerList.java
 @@ -409,6 +409,7 @@ public abstract class PlayerList {

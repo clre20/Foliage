@@ -106,10 +106,10 @@ index 04cf77b77516fc3eae7231586a9519c24bc1fcf8..0477e9ff89588a680182b300be959756
          }
  
 diff --git a/net/minecraft/server/level/ServerPlayer.java b/net/minecraft/server/level/ServerPlayer.java
-index f6b1d7077cdc305a6a623c469ced22082983cd83..382f795d0e23536cb76dbf54a60d2024fa81d189 100644
+index 75f4d1c81db8ebdcd59ca2e41c2e7c9c080da9b7..1fc19953e7f708d901e8603ec72f391c743fc339 100644
 --- a/net/minecraft/server/level/ServerPlayer.java
 +++ b/net/minecraft/server/level/ServerPlayer.java
-@@ -441,6 +441,7 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+@@ -454,6 +454,7 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
      public double maxHealthCache;
      public boolean joining = true;
      public boolean sentListPacket = false;
@@ -118,10 +118,10 @@ index f6b1d7077cdc305a6a623c469ced22082983cd83..382f795d0e23536cb76dbf54a60d2024
      // CraftBukkit end
      public boolean isRealPlayer; // Paper
 diff --git a/net/minecraft/server/network/ServerGamePacketListenerImpl.java b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
-index 1bc39cc63b6f9bcaaadb29cfaeb73b4ac05bec4f..0e32b1df2635c2af277035cf67414785620e88f2 100644
+index 914a47b780b84087274b7e925b0fdec0155a8050..0e9672eed21df87bdc0f56732b5d8edc4cf92458 100644
 --- a/net/minecraft/server/network/ServerGamePacketListenerImpl.java
 +++ b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
-@@ -742,6 +742,11 @@ public class ServerGamePacketListenerImpl
+@@ -745,6 +745,11 @@ public class ServerGamePacketListenerImpl
                      Location oldTo = to.clone();
                      PlayerMoveEvent event = new PlayerMoveEvent(player, from, to);
                      this.cserver.getPluginManager().callEvent(event);
@@ -133,7 +133,7 @@ index 1bc39cc63b6f9bcaaadb29cfaeb73b4ac05bec4f..0e32b1df2635c2af277035cf67414785
  
                      // If the event is cancelled we move the player back to their old location.
                      if (event.isCancelled()) {
-@@ -1779,6 +1784,11 @@ public class ServerGamePacketListenerImpl
+@@ -1784,6 +1789,11 @@ public class ServerGamePacketListenerImpl
                          Location oldTo = to.clone();
                          PlayerMoveEvent event = new PlayerMoveEvent(player, from, to);
                          this.cserver.getPluginManager().callEvent(event);

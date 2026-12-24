@@ -76,7 +76,7 @@ index 6216147f4d4c04ba616375430a91232d5ebe838a..8886f4230264f522d21080510518fd9d
          COMMANDS.forEach((s, command) -> {
              server.server.getCommandMap().register(s, "Paper", command);
 diff --git a/src/main/java/org/bukkit/craftbukkit/CraftServer.java b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
-index b184a6ef4b26bc2d6528a13e46819d02783cc6ca..7b5d015db7f443201d13b9ea54ba4c56d7073ba1 100644
+index 0f935132a36f127cfb71af532f959c60d67a0842..decda84fb53a76b2f46ad820964bf777e2cf60ac 100644
 --- a/src/main/java/org/bukkit/craftbukkit/CraftServer.java
 +++ b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
 @@ -2739,12 +2739,14 @@ public final class CraftServer implements Server {

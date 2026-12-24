@@ -22,3 +22,4 @@
 | 13 | 邊界：兩區貼到最近，邊緣放滿所有種類的生物、烽火台、潮湧核心（`-Dborder.dist=` 區塊距離，`-Dborder.seconds=`） | 後台沒有例外；`BORDER DONE … wrong=0`（插件跨區搜尋每次都看到兩邊全部的牛） |
 | 14 | 區域 tick 生成實體（登記事件要等插件鎖），同時定時任務在同一區塊生成與移除實體 | `ADD … bad=0 timeouts=0`，後台沒有 `receiving update` |
 | 15 | 看著地圖展示框的玩家在區域內被傳走，區域隨即拆開（要 ViaVersion 與假玩家：`node ../farm/afk.js <連接埠> 3 290`） | `FRAME DONE`，`splits` 大於 0，後台沒有 `failed to tick` |
+| 16 | 伺服器從事件、排程、指令以外的入口呼叫插件程式碼時，不能和同插件的其他程式碼重疊；屬性、尋路、AI 目標、物品等「屬於別區實體」的物件，操作時要在該區執行 | `PARTS ok=10 of 10`，`STOPS for own parts` 全部為 0，`CALL ... overlaps={}` |

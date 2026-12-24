@@ -417,10 +417,10 @@ index 0000000000000000000000000000000000000000..48223704c769b1920e5b7ad444f0ffea
 +    ) {}
 +}
 diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
-index af4f5ea1e2a553d098c7d90953bd98b44992ea08..3c29be8be0ae20100a946238bb71aab23240e4ff 100644
+index addb8c21cbdc71293f84ffcf7baf61f7d1af9409..68a9fda32c09c067c0bdb3436be5a33852392d46 100644
 --- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
 +++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
-@@ -1628,6 +1628,7 @@ public final class ChunkHolderManager {
+@@ -1629,6 +1629,7 @@ public final class ChunkHolderManager {
      }
  
      public boolean processTicketUpdates() {
@@ -428,7 +428,7 @@ index af4f5ea1e2a553d098c7d90953bd98b44992ea08..3c29be8be0ae20100a946238bb71aab2
          if (BLOCK_TICKET_UPDATES.get() == Boolean.TRUE) {
              throw new IllegalStateException("Cannot update ticket level while unloading chunks or updating entity manager");
          }
-@@ -1665,6 +1666,7 @@ public final class ChunkHolderManager {
+@@ -1666,6 +1667,7 @@ public final class ChunkHolderManager {
          }
  
          return ret;
@@ -1271,7 +1271,7 @@ index 603e2937eb1634466d2d91792dc7ed3c141d192f..0c3993cabba01bc84333d250b221f55a
      }
  
 diff --git a/net/minecraft/server/players/PlayerList.java b/net/minecraft/server/players/PlayerList.java
-index c6274aed46e3e3a9b6a61119e87e7c88f5b73cad..8bc6dd5163861d2e10380acf07e6b3ed097f79b3 100644
+index 2aff9949be20a794730e48c150945456feec1a32..538040567152809f1e614969b858fa6cf42fe358 100644
 --- a/net/minecraft/server/players/PlayerList.java
 +++ b/net/minecraft/server/players/PlayerList.java
 @@ -1038,6 +1038,7 @@ public abstract class PlayerList {
@@ -1336,7 +1336,7 @@ index 9cd12e7781349a2d0b1dd2c41651409af1684db5..1dd323e48ac85e607051026b16170aab
          }
      }
 diff --git a/net/minecraft/world/level/Level.java b/net/minecraft/world/level/Level.java
-index 40f5246fd9505a2ada5351fa7f9ae83e45bb734c..cb569d164a29e4d910d47644a4d1691e6b15eeea 100644
+index 209769192be4d333844e51fb5b0737c5c1ff3167..7f48e114be6dc20150f2c595f2b841f9d65740e6 100644
 --- a/net/minecraft/world/level/Level.java
 +++ b/net/minecraft/world/level/Level.java
 @@ -197,6 +197,9 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
@@ -1349,7 +1349,7 @@ index 40f5246fd9505a2ada5351fa7f9ae83e45bb734c..cb569d164a29e4d910d47644a4d1691e
  
      @Override
      public final void moonrise$setEntityLookup(final ca.spottedleaf.moonrise.patches.chunk_system.level.entity.EntityLookup entityLookup) {
-@@ -889,6 +892,9 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+@@ -894,6 +897,9 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
          this.damageSources = new DamageSources(registryAccess);
          this.entityLookup = new ca.spottedleaf.moonrise.patches.chunk_system.level.entity.dfl.DefaultEntityLookup(this); // Paper - rewrite chunk system
          this.chunkPacketBlockController = this.paperConfig().anticheat.antiXray.enabled ? new io.papermc.paper.antixray.ChunkPacketBlockControllerAntiXray(this, executor) : io.papermc.paper.antixray.ChunkPacketBlockController.NO_OPERATION_INSTANCE; // Paper - Anti-Xray
@@ -1359,7 +1359,7 @@ index 40f5246fd9505a2ada5351fa7f9ae83e45bb734c..cb569d164a29e4d910d47644a4d1691e
      }
  
      public int getNextEntityId() {
-@@ -1527,11 +1533,15 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+@@ -1532,11 +1538,15 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
      }
  
      public void tickBlockEntities() {
@@ -1375,7 +1375,7 @@ index 40f5246fd9505a2ada5351fa7f9ae83e45bb734c..cb569d164a29e4d910d47644a4d1691e
          // Paper - Fix MC-117075 use removeAll - remove iterator in favour of indexed for loop, ensuring compile error if something uses iter incorrectly
          boolean tickBlockEntities = this.tickRateManager().runsNormally();
  
-@@ -1555,6 +1565,7 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+@@ -1560,6 +1570,7 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
          }
  
          blockEntityTickers.removeAll(toRemove); // Paper - Fix MC-117075 use removeAll // Folia - regionised ticking

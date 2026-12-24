@@ -122,10 +122,10 @@ index ff6d0b83db376e7cfe0d2a5e61270b76a4c73c49..e0408e369c2a628dc9a868c1ddffd9f1
          final long key = CoordinateUtils.getChunkKey(chunkX >> REGION_SHIFT, chunkZ >> REGION_SHIFT);
          final int relIndex = (chunkX & REGION_MASK) | ((chunkZ & REGION_MASK) << REGION_SHIFT);
 diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
-index 1247abc2e6b0ec4f39fc0912d248e571dc86971b..b83e0240408ce6c4909b27afa4a26e91953f6860 100644
+index 80b21a680b4c2432f94c6a42f9f056731c55e46d..9094f6d1e79c24cf0b7f1a6b27e3c6fd6c536f64 100644
 --- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
 +++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
-@@ -1337,6 +1337,7 @@ public final class ChunkHolderManager {
+@@ -1338,6 +1338,7 @@ public final class ChunkHolderManager {
          holder.onUnload();
          this.getCurrentRegionData().autoSaveQueue.remove(holder); // Folia - region threading
          ((ChunkSystemServerChunkCache)this.world.getChunkSource()).moonrise$chunkHolderUnload(holder);
@@ -820,10 +820,10 @@ index f89d7c0effd6d7422ca724fb51d9019b548d0b66..9db3a1e8d834f134d39e0b681d3f1c80
                  io.papermc.paper.threadedregions.TickRegions.getRegionChunkShift(),
                  this,
 diff --git a/net/minecraft/server/network/ServerGamePacketListenerImpl.java b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
-index b0863a18aa15cfe88f12b304214870957baeaa3b..0c7622753e87716ba04fa97b0df8bbcca6e3c878 100644
+index 0d72aed58b6321042239bc1939b6692fc3576177..dd3fc044107c0861beec53a4487dbceed552670d 100644
 --- a/net/minecraft/server/network/ServerGamePacketListenerImpl.java
 +++ b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
-@@ -2156,7 +2156,7 @@ public class ServerGamePacketListenerImpl
+@@ -2161,7 +2161,7 @@ public class ServerGamePacketListenerImpl
                  case ABORT_DESTROY_BLOCK:
                  case STOP_DESTROY_BLOCK:
                      // Paper start - Don't allow digging into unloaded chunks
@@ -832,7 +832,7 @@ index b0863a18aa15cfe88f12b304214870957baeaa3b..0c7622753e87716ba04fa97b0df8bbcc
                          this.player.connection.ackBlockChangesUpTo(packet.getSequence());
                          return;
                      }
-@@ -2245,7 +2245,7 @@ public class ServerGamePacketListenerImpl
+@@ -2250,7 +2250,7 @@ public class ServerGamePacketListenerImpl
                  }
                  // Paper end - improve distance check
                  BlockPos pos = blockHit.getBlockPos();
@@ -890,7 +890,7 @@ index 32e20979b9343efa6b5903c7b6baf351205654a0..cbe5e656e4de0cddb8421f765792e648
      // Folia end - make raids thread-safe
  
 diff --git a/net/minecraft/world/level/Level.java b/net/minecraft/world/level/Level.java
-index 8c85260160378cf0f2baf4b1e3ba40ab79baa3f0..3981fd1ec6b6fdd414af520397789092f43a4cd5 100644
+index 9074628c8ab9283e15ba96a4db830cbc9b6b03ca..2515cc0939fb29d678dabb6755098de7dd7922e9 100644
 --- a/net/minecraft/world/level/Level.java
 +++ b/net/minecraft/world/level/Level.java
 @@ -218,7 +218,10 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
@@ -904,7 +904,7 @@ index 8c85260160378cf0f2baf4b1e3ba40ab79baa3f0..3981fd1ec6b6fdd414af520397789092
  
          return ret;
      }
-@@ -1857,7 +1860,8 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+@@ -1862,7 +1865,8 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
  
      @Override
      public List<Entity> getEntities(final @Nullable Entity except, final AABB bb, final Predicate<? super Entity> selector) {
@@ -914,7 +914,7 @@ index 8c85260160378cf0f2baf4b1e3ba40ab79baa3f0..3981fd1ec6b6fdd414af520397789092
          Profiler.get().incrementCounter("getEntities");
          // Paper start - rewrite chunk system
          final List<Entity> ret = new java.util.ArrayList<>();
-@@ -1867,6 +1871,7 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+@@ -1872,6 +1876,7 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
          ca.spottedleaf.moonrise.common.PlatformHooks.get().addToGetEntities((Level)(Object)this, except, bb, selector, ret);
  
          return ret;
@@ -922,7 +922,7 @@ index 8c85260160378cf0f2baf4b1e3ba40ab79baa3f0..3981fd1ec6b6fdd414af520397789092
          // Paper end - rewrite chunk system
      }
  
-@@ -1887,7 +1892,19 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+@@ -1892,7 +1897,19 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
      public <T extends Entity> void getEntities(final EntityTypeTest<Entity, T> entityTypeTest,
                                                 final AABB boundingBox, final Predicate<? super T> predicate,
                                                 final List<? super T> into, final int maxCount) {

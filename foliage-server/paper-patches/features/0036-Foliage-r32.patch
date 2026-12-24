@@ -619,7 +619,7 @@ index 45cf8599aa5d5c7f1b44702da26fa9869e952eec..100c1c7c622c3d1e06d3608bfd7165cb
                  if (!repeating && !retired) {
                      this.setStateVolatile(STATE_FINISHED);
 diff --git a/src/main/java/org/bukkit/craftbukkit/CraftServer.java b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
-index d4e82386f5c5eb050b5d364d2280481be5230c28..c6264e13c42e510856ff713e0e175f41d01f2292 100644
+index 7300640b669b12e1e6333d2b760d67821cfd0e3a..2d2da4184e280808fb6a3019337cde7f27621d23 100644
 --- a/src/main/java/org/bukkit/craftbukkit/CraftServer.java
 +++ b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
 @@ -1378,6 +1378,7 @@ public final class CraftServer implements Server {

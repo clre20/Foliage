@@ -5,10 +5,10 @@ Subject: [PATCH] Foliage r30
 
 
 diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
-index 3c29be8be0ae20100a946238bb71aab23240e4ff..1247abc2e6b0ec4f39fc0912d248e571dc86971b 100644
+index 68a9fda32c09c067c0bdb3436be5a33852392d46..80b21a680b4c2432f94c6a42f9f056731c55e46d 100644
 --- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
 +++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
-@@ -347,6 +347,17 @@ public final class ChunkHolderManager {
+@@ -348,6 +348,17 @@ public final class ChunkHolderManager {
          // Folia start - region threading
          this.saveAllChunksRegionised(flush, shutdown, logProgress, emergency, true, true, true);
      }
@@ -26,7 +26,7 @@ index 3c29be8be0ae20100a946238bb71aab23240e4ff..1247abc2e6b0ec4f39fc0912d248e571
      public void saveAllChunksRegionised(final boolean flush, final boolean shutdown, final boolean logProgress,
                                          final boolean emergency, final boolean first, final boolean last, final boolean checkRegion) {
          final List<NewChunkHolder> holders = new java.util.ArrayList<>(this.chunkHolders.size() / 10);
-@@ -448,12 +459,7 @@ public final class ChunkHolderManager {
+@@ -449,12 +460,7 @@ public final class ChunkHolderManager {
              }
          }
          if (last && flush) { // Folia - region threading
@@ -2273,7 +2273,7 @@ index 644b8620c2e9a68d677eba0196cf434c6ae5ecd0..5e2937451a74d4313531a2d704a35943
  
          @Override
 diff --git a/net/minecraft/server/level/ServerPlayer.java b/net/minecraft/server/level/ServerPlayer.java
-index 382f795d0e23536cb76dbf54a60d2024fa81d189..bab511214a7c43613823dbace486615c003ac7f1 100644
+index 1fc19953e7f708d901e8603ec72f391c743fc339..79adffd254d4ae5f999b4ef3ff7a6042587d74c0 100644
 --- a/net/minecraft/server/level/ServerPlayer.java
 +++ b/net/minecraft/server/level/ServerPlayer.java
 @@ -279,7 +279,7 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
@@ -2285,7 +2285,7 @@ index 382f795d0e23536cb76dbf54a60d2024fa81d189..bab511214a7c43613823dbace486615c
      private boolean postEffectsDirty = true;
      private long timeEntitySatOnShoulder;
      private CompoundTag shoulderEntityLeft = new CompoundTag();
-@@ -788,7 +788,14 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+@@ -801,7 +801,14 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
                      LOGGER.warn("Trying to save removed ender pearl, skipping");
                  } else {
                      ValueOutput pearlTag = pearlsOutput.addChild();
@@ -2300,7 +2300,7 @@ index 382f795d0e23536cb76dbf54a60d2024fa81d189..bab511214a7c43613823dbace486615c
                      pearlTag.store("ender_pearl_dimension", Level.RESOURCE_KEY_CODEC, enderPearl.level().dimension());
                  }
              }
-@@ -1721,6 +1728,12 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+@@ -1735,6 +1742,12 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
              return;
          }
          this.wonGame = false;
@@ -2313,7 +2313,7 @@ index 382f795d0e23536cb76dbf54a60d2024fa81d189..bab511214a7c43613823dbace486615c
  
          this.respawn((player) -> {
              CriteriaTriggers.CHANGED_DIMENSION.trigger(player, Level.END, Level.OVERWORLD);
-@@ -1768,9 +1781,32 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+@@ -1782,9 +1795,32 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
          ca.spottedleaf.concurrentutil.completable.CallbackCompletable<org.bukkit.Location> spawnPosComplete =
              new ca.spottedleaf.concurrentutil.completable.CallbackCompletable<>();
          boolean[] usedRespawnAnchor = new boolean[1];
@@ -2347,7 +2347,7 @@ index 382f795d0e23536cb76dbf54a60d2024fa81d189..bab511214a7c43613823dbace486615c
              // update pos and velocity
              ServerPlayer.this.setPosRaw(spawnLoc.getX(), spawnLoc.getY(), spawnLoc.getZ());
              ServerPlayer.this.setYRot(spawnLoc.getYaw());
-@@ -1799,6 +1835,13 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+@@ -1813,6 +1849,13 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
                      }
                      ServerPlayer.this.connection.restartClientLoadTimerAfterRespawn();
                      // now the respawn logic is complete
@@ -2361,7 +2361,7 @@ index 382f795d0e23536cb76dbf54a60d2024fa81d189..bab511214a7c43613823dbace486615c
  
                      // last, call the function callback
                      if (respawnComplete != null) {
-@@ -1824,6 +1867,7 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+@@ -1838,6 +1881,7 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
                      ).orElse(null);
                      if (spawnPos == null) {
                          // no spawn
@@ -2369,7 +2369,7 @@ index 382f795d0e23536cb76dbf54a60d2024fa81d189..bab511214a7c43613823dbace486615c
                          ServerPlayer.this.connection.send(
                              new ClientboundGameEventPacket(ClientboundGameEventPacket.NO_RESPAWN_BLOCK_AVAILABLE, 0.0F)
                          );
-@@ -1838,6 +1882,10 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+@@ -1852,6 +1896,10 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
                      boolean isRespawnAnchor = respawnWorld.getBlockState(respawnConfig.respawnData.pos()).is(net.minecraft.world.level.block.Blocks.RESPAWN_ANCHOR);
                      boolean isBed = respawnWorld.getBlockState(respawnConfig.respawnData.pos()).is(net.minecraft.tags.BlockTags.BEDS);
                      usedRespawnAnchor[0] = !alive && isRespawnAnchor;
@@ -2380,7 +2380,7 @@ index 382f795d0e23536cb76dbf54a60d2024fa81d189..bab511214a7c43613823dbace486615c
  
                      // finished now, pass the location on
                      spawnPosComplete.complete(
-@@ -1999,6 +2047,18 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+@@ -2013,6 +2061,18 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
              if (!this.canPortalAsync(null, false)) {
                  return false;
              }
@@ -2399,7 +2399,7 @@ index 382f795d0e23536cb76dbf54a60d2024fa81d189..bab511214a7c43613823dbace486615c
              this.wonGame = true;
              // TODO is there a better solution to this that DOESN'T skip the credits?
              this.seenCredits = true;
-@@ -2021,6 +2081,28 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+@@ -2035,6 +2095,28 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
      }
      // Folia end - region threading
  
@@ -2428,7 +2428,7 @@ index 382f795d0e23536cb76dbf54a60d2024fa81d189..bab511214a7c43613823dbace486615c
      @Override
      public @Nullable ServerPlayer teleport(TeleportTransition transition) { // Paper - make non-final
          // Folia start - region threading
-@@ -2032,7 +2114,7 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+@@ -2046,7 +2128,7 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
          }
          // Folia end - region threading
          if (this.isSleeping()) return null; // CraftBukkit - SPIGOT-3154
@@ -2437,7 +2437,7 @@ index 382f795d0e23536cb76dbf54a60d2024fa81d189..bab511214a7c43613823dbace486615c
              return null;
          }
  
-@@ -2307,7 +2389,7 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+@@ -2321,7 +2403,7 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
      @Override
      public boolean isInvulnerableTo(final ServerLevel level, final DamageSource source) {
          // Paper start - disable player cramming
@@ -2446,7 +2446,7 @@ index 382f795d0e23536cb76dbf54a60d2024fa81d189..bab511214a7c43613823dbace486615c
              || (!this.level().paperConfig().collisions.allowPlayerCrammingDamage && source.is(DamageTypes.CRAMMING));
          // Paper end - disable player cramming
      }
-@@ -3482,11 +3564,11 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+@@ -3496,11 +3578,11 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
      }
  
      public void registerEnderPearl(final ThrownEnderpearl enderPearl) {
@@ -2460,7 +2460,7 @@ index 382f795d0e23536cb76dbf54a60d2024fa81d189..bab511214a7c43613823dbace486615c
      }
  
      public Set<ThrownEnderpearl> getEnderPearls() {
-@@ -3667,7 +3749,7 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+@@ -3681,7 +3763,7 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
  
      @Override
      public boolean isImmobile() {
@@ -2470,7 +2470,7 @@ index 382f795d0e23536cb76dbf54a60d2024fa81d189..bab511214a7c43613823dbace486615c
  
      public void reset() {
 diff --git a/net/minecraft/server/network/ServerGamePacketListenerImpl.java b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
-index 0e32b1df2635c2af277035cf67414785620e88f2..b0863a18aa15cfe88f12b304214870957baeaa3b 100644
+index 0e9672eed21df87bdc0f56732b5d8edc4cf92458..0d72aed58b6321042239bc1939b6692fc3576177 100644
 --- a/net/minecraft/server/network/ServerGamePacketListenerImpl.java
 +++ b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
 @@ -376,6 +376,16 @@ public class ServerGamePacketListenerImpl
@@ -2490,7 +2490,7 @@ index 0e32b1df2635c2af277035cf67414785620e88f2..b0863a18aa15cfe88f12b30421487095
              return;
          }
          // Folia end - region threading
-@@ -2741,7 +2751,7 @@ public class ServerGamePacketListenerImpl
+@@ -2756,7 +2766,7 @@ public class ServerGamePacketListenerImpl
          if (rawMessage.isEmpty()) {
              LOGGER.warn("{} tried to send an empty message", this.player.getScoreboardName());
          } else if (this.getCraftPlayer().isConversing()) {
@@ -2500,7 +2500,7 @@ index 0e32b1df2635c2af277035cf67414785620e88f2..b0863a18aa15cfe88f12b30421487095
              this.server.processQueue.add(() -> ServerGamePacketListenerImpl.this.getCraftPlayer().acceptConversationInput(conversationInput));
          } else if (this.player.getChatVisibility() == ChatVisiblity.SYSTEM) { // Re-add "Command Only" flag check
 diff --git a/net/minecraft/server/network/ServerLoginPacketListenerImpl.java b/net/minecraft/server/network/ServerLoginPacketListenerImpl.java
-index eae5096f5ce28aa4bbe1cde689cb6de93fe53038..b1aa33949ae443e4f7090345af6a3504708ca19d 100644
+index 0280c03c3ac0de50a830944915c29efb4e50a0bc..776086ba26644908d434d1f253b28387e9339b2f 100644
 --- a/net/minecraft/server/network/ServerLoginPacketListenerImpl.java
 +++ b/net/minecraft/server/network/ServerLoginPacketListenerImpl.java
 @@ -347,7 +347,7 @@ public class ServerLoginPacketListenerImpl implements ServerLoginPacketListener,
@@ -2526,7 +2526,7 @@ index a9972c5e32abf69fd6542332fdaedceb5fe5f827..bee70c75cae35638bff6e177660c60d8
                      if (PrepareSpawnTask.this.listener.connection.savedPlayerForLegacyEvents != null) {
                          player = PrepareSpawnTask.this.listener.connection.savedPlayerForLegacyEvents;
 diff --git a/net/minecraft/server/players/PlayerList.java b/net/minecraft/server/players/PlayerList.java
-index 53d5ea396c7e4a56ea1a59be8696446d967b485c..c40ba413b1eb4b02e2e048d33cdf853735284bb0 100644
+index 04ebb5f9c34c552b25923b10dfee8661e9eb4b50..b7ff98c9fe037dc37c01e9531a3b139f92c095c3 100644
 --- a/net/minecraft/server/players/PlayerList.java
 +++ b/net/minecraft/server/players/PlayerList.java
 @@ -380,7 +380,7 @@ public abstract class PlayerList {

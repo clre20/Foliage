@@ -20,7 +20,7 @@ index 0c3993cabba01bc84333d250b221f55aaf36832a..008c739fbf190ee7d8d5083dab9dc469
      //private final PathTypeCache pathTypesByPosCache = new PathTypeCache(); // Folia - region threading
      //private final Set<Mob> navigatingMobs = new ObjectOpenHashSet<>(); // Folia - region threading
 diff --git a/net/minecraft/world/level/Level.java b/net/minecraft/world/level/Level.java
-index cb569d164a29e4d910d47644a4d1691e6b15eeea..144ebddf134315fd625900ba54579bdcc005586d 100644
+index 7f48e114be6dc20150f2c595f2b841f9d65740e6..ee6942d1b4f1ee354836d56aaff5487c4ccd1144 100644
 --- a/net/minecraft/world/level/Level.java
 +++ b/net/minecraft/world/level/Level.java
 @@ -119,6 +119,10 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
@@ -34,7 +34,7 @@ index cb569d164a29e4d910d47644a4d1691e6b15eeea..144ebddf134315fd625900ba54579bdc
      //private final List<TickingBlockEntity> pendingBlockEntityTickers = Lists.newArrayList(); // Folia - region threading
      //private boolean tickingBlockEntities; // Folia - region threading
      protected final Thread thread;
-@@ -887,6 +891,7 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+@@ -892,6 +896,7 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
          this.biomeManager = new BiomeManager(this, biomeZoomSeed);
          this.isDebug = isDebug;
          this.neighbourUpdateMax = maxChainedNeighborUpdates; // Folia - region threading

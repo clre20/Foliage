@@ -362,7 +362,7 @@ index 9ea01d6fe27faa74faa92770e90c3ea55eca0334..644b8620c2e9a68d677eba0196cf434c
      }
  
 diff --git a/net/minecraft/server/players/PlayerList.java b/net/minecraft/server/players/PlayerList.java
-index 8bc6dd5163861d2e10380acf07e6b3ed097f79b3..2deda616c80503acc4ba2d0f542219557e3adb69 100644
+index 538040567152809f1e614969b858fa6cf42fe358..65d0a4b1969703499d309d8bb0e1f7c8d13b9f84 100644
 --- a/net/minecraft/server/players/PlayerList.java
 +++ b/net/minecraft/server/players/PlayerList.java
 @@ -274,7 +274,7 @@ public abstract class PlayerList {
@@ -375,10 +375,10 @@ index 8bc6dd5163861d2e10380acf07e6b3ed097f79b3..2deda616c80503acc4ba2d0f54221955
          MutableComponent component;
          if (player.getGameProfile().name().equalsIgnoreCase(oldName)) {
 diff --git a/net/minecraft/world/level/Level.java b/net/minecraft/world/level/Level.java
-index 2ba5e3a61f2bfb240b96f538c0d16956f2ed5dd5..25cb51d0f2da88a43dcf4f377f1cd417d7245332 100644
+index 4c64f1605fe587ac06954940c7d78ed57ea64f94..191724502b4957a514aa811ff71a9f2d8ee8eac4 100644
 --- a/net/minecraft/world/level/Level.java
 +++ b/net/minecraft/world/level/Level.java
-@@ -1086,6 +1086,18 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+@@ -1091,6 +1091,18 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
  
      @Override
      public boolean setBlock(final BlockPos pos, final BlockState blockState, final @Block.UpdateFlags int updateFlags, final int updateLimit) {

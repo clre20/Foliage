@@ -135,10 +135,10 @@ index a6ab9cb01f4f49f5f44b6ed324fa6d51139aabb6..a60e4bf4e64a7423cd02e369d03d6898
  
      public static void start() {
 diff --git a/net/minecraft/server/level/ServerPlayer.java b/net/minecraft/server/level/ServerPlayer.java
-index feb1a72f3d2765dacb354f34723ababec458a27e..f6b1d7077cdc305a6a623c469ced22082983cd83 100644
+index d3a89118717a96b241a290f02c4c3f25cb76e189..75f4d1c81db8ebdcd59ca2e41c2e7c9c080da9b7 100644
 --- a/net/minecraft/server/level/ServerPlayer.java
 +++ b/net/minecraft/server/level/ServerPlayer.java
-@@ -2023,7 +2023,10 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+@@ -2037,7 +2037,10 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
      @Override
      public @Nullable ServerPlayer teleport(TeleportTransition transition) { // Paper - make non-final
          // Folia start - region threading
