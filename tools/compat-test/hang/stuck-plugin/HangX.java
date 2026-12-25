@@ -1,0 +1,1 @@
+public class HangX extends org.bukkit.plugin.java.JavaPlugin { public void onDisable(){ if(new java.io.File("hangx").exists()){ getLogger().info("HangX 關閉時卡住"); new java.util.concurrent.CompletableFuture<Void>().join(); } } }

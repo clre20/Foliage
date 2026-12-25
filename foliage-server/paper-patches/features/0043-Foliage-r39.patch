@@ -1,0 +1,359 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clre20 <167730039+clre20@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 12:00:28 +0800
+Subject: [PATCH] Foliage r39
+
+
+diff --git a/src/main/java/io/github/clre20/foliage/compat/HangShutdown.java b/src/main/java/io/github/clre20/foliage/compat/HangShutdown.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..d704f813a4237ba4b92e904bce1c1456d756c2ba
+--- /dev/null
++++ b/src/main/java/io/github/clre20/foliage/compat/HangShutdown.java
+@@ -0,0 +1,248 @@
++package io.github.clre20.foliage.compat;
++
++import com.mojang.logging.LogUtils;
++import io.papermc.paper.threadedregions.RegionShutdownThread;
++import io.papermc.paper.threadedregions.TickRegionScheduler;
++import java.lang.management.ManagementFactory;
++import java.lang.management.ThreadInfo;
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.List;
++import java.util.concurrent.TimeUnit;
++import net.minecraft.server.MinecraftServer;
++import org.slf4j.Logger;
++import org.spigotmc.RestartCommand;
++import org.spigotmc.SpigotConfig;
++import org.spigotmc.WatchdogThread;
++
++/**
++ * Shutdown of a server with a tick that never ends. Like Paper the server stops after {@code timeout-time} (spigot.yml),
++ * but nothing may be lost: everything is saved once before the plugins are disabled, every plugin gets its own time
++ * limit so that one that hangs too does not keep the others from saving, and everything is saved again at the end.
++ * The stuck threads are left alone; should one wake up, it ends at its next call into the server (see {@link #check}).
++ */
++public final class HangShutdown {
++
++    private static final Logger LOGGER = LogUtils.getLogger();
++    private static final boolean DISABLED = Boolean.getBoolean("disable.watchdog"); // Paper's switch
++
++    /** How long the ticks that are not stuck get to finish. */
++    private static final long FINISH_SECONDS = 10L;
++    private static final int PLUGIN_QUIET_SECONDS = 20;
++    private static final int PLUGIN_MAX_SECONDS = 120;
++    private static final int SAVE_QUIET_SECONDS = 120;
++    private static final int SAVE_MAX_SECONDS = 1800;
++
++    private static volatile boolean requested;
++    private static volatile boolean stuck;
++    /** Volatile and almost never true: read at every event and entity. */
++    private static volatile boolean abandoned;
++    private static volatile boolean paused;
++
++    /** Steps that ran out of time and still run, see {@link #awaitLate}. Only used by the shutdown thread. */
++    private static final List<RegionShutdownThread> LATE = new ArrayList<>();
++    private static final List<String> UNSAVED = new ArrayList<>();
++
++    private HangShutdown() {
++    }
++
++    // ---------------------------------------------------------------- start
++
++    /** While plugins are reloaded, a long tick is expected. */
++    public static void pause(final boolean pause) {
++        paused = pause;
++    }
++
++    public static boolean isOver(final long nanos) {
++        return !DISABLED && !paused && SerialMode.ENABLED && nanos > TimeUnit.SECONDS.toNanos(SpigotConfig.timeoutTime <= 0 ? 300 : SpigotConfig.timeoutTime);
++    }
++
++    /** From the watchdog: a tick has run into {@code timeout-time}. */
++    public static void timeout(final String where) {
++        final MinecraftServer server = MinecraftServer.getServer();
++        if (requested || server.hasStopped()) {
++            return;
++        }
++        requested = true;
++        LOGGER.error("==============================================================");
++        LOGGER.error("{} 已超過 {} 秒沒有回應（spigot.yml 的 timeout-time），伺服器將完整存檔後關閉", where, SpigotConfig.timeoutTime);
++        LOGGER.error("以下是所有執行緒的狀態，請連同這份紀錄回報：https://github.com/clre20/Foliage/issues");
++        try {
++            for (final ThreadInfo thread : ManagementFactory.getThreadMXBean().dumpAllThreads(true, true)) {
++                WatchdogThread.dumpThread(thread, org.bukkit.Bukkit.getServer().getLogger());
++            }
++        } catch (final Throwable thr) {
++            LOGGER.error("無法列出執行緒", thr);
++        }
++        LOGGER.error("==============================================================");
++        server.abnormalExit = true; // exit code 70: panels and start scripts see a crash and start the server again
++        if (SpigotConfig.restartOnCrash) {
++            RestartCommand.addShutdownHook(SpigotConfig.restartScript);
++        }
++        ParallelTicks.stopping();
++        server.halt(false, SpigotConfig.restartOnCrash);
++    }
++
++    /** From the console: "stop" would wait in the queue of the tick that hangs. A normal exit, nobody wants a restart. */
++    public static boolean stopCommand(final String command) {
++        final String name = command.strip().toLowerCase(java.util.Locale.ROOT);
++        if (!SerialMode.ENABLED || !(name.equals("stop") || name.equals("/stop") || name.equals("minecraft:stop"))
++            || TickRegionScheduler.WATCHDOG_THREAD.longestNanos() < TimeUnit.SECONDS.toNanos(5L)) {
++            return false;
++        }
++        if (!requested) {
++            requested = true;
++            LOGGER.warn("有區域超過 5 秒沒有回應，stop 不排隊等它，直接完整存檔後關閉");
++            ParallelTicks.stopping();
++            MinecraftServer.getServer().halt(false);
++        }
++        return true;
++    }
++
++    // ---------------------------------------------------------------- shutdown thread
++
++    /** Waits until no region ticks any more; what still runs then is stuck. */
++    public static void awaitTicks() {
++        final long first = requested ? FINISH_SECONDS : 60L;
++        LOGGER.info("Awaiting scheduler termination for {}s...", first);
++        if (io.papermc.paper.threadedregions.TickRegions.getScheduler().halt(true, TimeUnit.SECONDS.toNanos(first))) {
++            LOGGER.info("Scheduler halted");
++            return;
++        }
++        if (!SerialMode.ENABLED) {
++            LOGGER.warn("Scheduler did not terminate within {}s, proceeding with shutdown anyways", first);
++            io.papermc.paper.threadedregions.TickRegions.getScheduler().foliage$dumpAliveThreadTraces("Did not shut down in time");
++            return;
++        }
++        if (!requested) { // the others may only have waited for the stuck one
++            ParallelTicks.stopping();
++            if (io.papermc.paper.threadedregions.TickRegions.getScheduler().halt(true, TimeUnit.SECONDS.toNanos(FINISH_SECONDS))) {
++                LOGGER.info("Scheduler halted");
++                return;
++            }
++        }
++        LOGGER.warn("仍有區域卡住，改用卡死存檔流程：先存世界與玩家，再逐一關閉插件，最後再存一次");
++        io.papermc.paper.threadedregions.TickRegions.getScheduler().foliage$dumpAliveThreadTraces("Did not shut down in time");
++        stuck = true;
++        abandoned = true;
++        final Thread guard = new Thread(HangShutdown::guard, "Foliage exit guard");
++        guard.setDaemon(true);
++        guard.start();
++    }
++
++    public static boolean isStuck() {
++        return stuck;
++    }
++
++    /** Everything is saved and closed: a shutdown hook that hangs must not keep the process alive. */
++    private static void guard() {
++        final MinecraftServer server = MinecraftServer.getServer();
++        try {
++            while (!server.hasFullyShutdown) {
++                Thread.sleep(1000L);
++            }
++            Thread.sleep(30_000L);
++        } catch (final InterruptedException ignored) {
++        }
++        Runtime.getRuntime().halt(server.abnormalExit ? 70 : 0);
++    }
++
++    /** Ends a tick thread that was given up and woke up again: the world is being saved, it must not change any more. */
++    public static void check() {
++        if (abandoned && TickRegionScheduler.foliage$isTickRunner()) {
++            throw new IllegalStateException("伺服器正在關閉，這個卡住過的 tick 不再繼續");
++        }
++    }
++
++    public static boolean save(final String name, final Runnable step) {
++        return step(name, SAVE_QUIET_SECONDS, SAVE_MAX_SECONDS, step);
++    }
++
++    public static boolean plugin(final String name, final Runnable step) {
++        return step(name, PLUGIN_QUIET_SECONDS, PLUGIN_MAX_SECONDS, step);
++    }
++
++    /**
++     * Runs a step of the shutdown. With a stuck tick it gets a thread of its own, and is left behind when it stands at the
++     * same place for {@code quiet} seconds or takes longer than {@code max}.
++     */
++    private static boolean step(final String name, final int quiet, final int max, final Runnable step) {
++        if (!stuck) {
++            step.run();
++            return true;
++        }
++        final RegionShutdownThread thread = new RegionShutdownThread("Region shutdown thread (" + name + ")", step);
++        thread.setDaemon(true);
++        thread.start();
++        StackTraceElement[] last = null;
++        int still = 0;
++        for (int second = 0; second < max; second++) {
++            if (join(thread, 1000L)) {
++                return true;
++            }
++            final StackTraceElement[] now = thread.getStackTrace();
++            still = thread.getState() != Thread.State.RUNNABLE && Arrays.equals(now, last) ? still + 1 : 0;
++            last = now;
++            if (still == quiet / 2) {
++                wakeOwner(thread);
++            }
++            if (still >= quiet) {
++                break;
++            }
++        }
++        final Throwable where = new Throwable(thread.getName());
++        where.setStackTrace(thread.getStackTrace());
++        LOGGER.error("「{}」沒有在時間內完成，先繼續後面的步驟，結束前會再等它", name, where);
++        LATE.add(thread);
++        UNSAVED.add(name);
++        return false;
++    }
++
++    private static boolean join(final Thread thread, final long millis) {
++        try {
++            thread.join(millis);
++        } catch (final InterruptedException ignored) {
++        }
++        return !thread.isAlive();
++    }
++
++    /** The step waits for a lock of a stuck tick thread that sleeps or waits: an interrupt makes that one let go, if it listens. */
++    private static void wakeOwner(final Thread waiting) {
++        final ThreadInfo info = ManagementFactory.getThreadMXBean().getThreadInfo(waiting.threadId());
++        if (info == null || info.getLockOwnerId() == -1L) {
++            return;
++        }
++        for (final Thread thread : Thread.getAllStackTraces().keySet()) {
++            if (thread.threadId() == info.getLockOwnerId() && TickRegionScheduler.foliage$isTickRunner(thread)
++                && (thread.getState() == Thread.State.WAITING || thread.getState() == Thread.State.TIMED_WAITING)) {
++                LOGGER.warn("{} 在等卡住的 {} 手上的鎖，嘗試中斷它", waiting.getName(), thread.getName());
++                thread.interrupt();
++            }
++        }
++    }
++
++    /** Gives the steps that were left behind (a plugin that empties a long queue) another chance. */
++    public static void awaitLate(final int seconds) {
++        final long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(seconds);
++        LATE.removeIf(thread -> {
++            if (!join(thread, Math.max(1L, TimeUnit.NANOSECONDS.toMillis(end - System.nanoTime())))) {
++                return false;
++            }
++            final String name = thread.getName().substring(thread.getName().indexOf('(') + 1, thread.getName().length() - 1);
++            UNSAVED.remove(name);
++            LOGGER.info("「{}」後來完成了", name);
++            return true;
++        });
++    }
++
++    public static void report() {
++        if (!stuck) {
++            return;
++        }
++        if (UNSAVED.isEmpty()) {
++            LOGGER.info("卡死存檔完成：世界、玩家與所有插件都已正常存檔");
++        } else {
++            LOGGER.error("卡死存檔完成，但這些步驟沒有做完，它們的資料可能停在上一次自動存檔：{}", String.join("、", UNSAVED));
++        }
++    }
++}
+diff --git a/src/main/java/io/github/clre20/foliage/compat/ParallelTicks.java b/src/main/java/io/github/clre20/foliage/compat/ParallelTicks.java
+index dc091aae113b46ce2ca99fdbe0aeae65cf5fad2e..ca2be9c4fff5282e7eddc8a544f3240a8d55d9eb 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/ParallelTicks.java
++++ b/src/main/java/io/github/clre20/foliage/compat/ParallelTicks.java
+@@ -628,6 +628,7 @@ public final class ParallelTicks {
+     }
+ 
+     private static Object acquire(final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> region, final int frame) {
++        HangShutdown.check();
+         final Thread me = Thread.currentThread();
+         if (OWNER.get(region) == me) {
+             final State mine = STATES.get(me);
+@@ -753,6 +754,7 @@ public final class ParallelTicks {
+      * plugin's event handler running at this point.
+      */
+     public static void safePoint() {
++        HangShutdown.check();
+         if (OVERTOOK.get() != 0) {
+             final State st = STATES.get(Thread.currentThread());
+             if (st != null && st.overtook && PluginLocks.depth() == 0) {
+@@ -923,6 +925,7 @@ public final class ParallelTicks {
+      * cross-region call); borrowing the lock instead would keep it parked for the rest of this region's tick.
+      */
+     static LockResult acquireLock(final PluginLocks.OwnedLock lock, final int frame, final long limitNanos) {
++        HangShutdown.check();
+         if (lock == LANE) {
+             return acquireLock0(lock, frame, limitNanos);
+         }
+diff --git a/src/main/java/io/github/clre20/foliage/compat/PluginLocks.java b/src/main/java/io/github/clre20/foliage/compat/PluginLocks.java
+index db08babb9db21e41b81780f969fa6436c2a97c75..8729336e2077e796428f010b0ed47cc91c8322d3 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/PluginLocks.java
++++ b/src/main/java/io/github/clre20/foliage/compat/PluginLocks.java
+@@ -136,6 +136,7 @@ public final class PluginLocks {
+ 
+     /** Takes the locks for one event handler; pass the result to {@link #exit}. Returns null when nothing was taken. */
+     public static Object enter(final RegisteredListener registration, final Event event) {
++        HangShutdown.check();
+         // Paper runs asynchronous events (chat, pre-login, plugin async events) concurrently with the main thread and
+         // without any lock; locking them here would only make the tick thread wait for them
+         if (!enabled || event.isAsynchronous() || !ca.spottedleaf.moonrise.common.util.TickThread.isTickThread()) {
+@@ -170,6 +171,7 @@ public final class PluginLocks {
+ 
+     /** Takes the locks for one BukkitScheduler task of the plugin (the plugin's whole-jar plan, see {@link PluginAnalyzer.Report#taskGlobal}). */
+     public static Object enterTask(final Plugin plugin) {
++        HangShutdown.check();
+         if (!enabled || plugin == null) {
+             return null;
+         }
+diff --git a/src/main/java/io/papermc/paper/plugin/manager/PaperPluginInstanceManager.java b/src/main/java/io/papermc/paper/plugin/manager/PaperPluginInstanceManager.java
+index 455e8c24d98fcd0ae0a349737a0e709a05ed9170..7315861398238f6009101bc8099dda9bff8e60d2 100644
+--- a/src/main/java/io/papermc/paper/plugin/manager/PaperPluginInstanceManager.java
++++ b/src/main/java/io/papermc/paper/plugin/manager/PaperPluginInstanceManager.java
+@@ -157,6 +157,15 @@ class PaperPluginInstanceManager {
+     public void disablePlugins() {
+         Plugin[] plugins = this.getPlugins();
+         for (int i = plugins.length - 1; i >= 0; i--) {
++            // Foliage start - shutdown of a server that hangs: without the lock, a stuck thread or plugin may hold it
++            if (io.github.clre20.foliage.compat.HangShutdown.isStuck()) {
++                final Plugin plugin = plugins[i];
++                if (plugin.isEnabled()) {
++                    io.github.clre20.foliage.compat.HangShutdown.plugin("插件 " + plugin.getName(), () -> this.foliage$disablePlugin(plugin));
++                }
++                continue;
++            }
++            // Foliage end - shutdown of a server that hangs
+             this.disablePlugin(plugins[i]);
+         }
+     }
+@@ -219,6 +228,10 @@ class PaperPluginInstanceManager {
+     }
+ 
+     public synchronized void disablePlugin(@NotNull Plugin plugin) {
++        this.foliage$disablePlugin(plugin); // Foliage - split out
++    }
++
++    private void foliage$disablePlugin(@NotNull Plugin plugin) {
+         if (!(plugin instanceof JavaPlugin javaPlugin)) {
+             throw new IllegalArgumentException("Only expects java plugins.");
+         }
+diff --git a/src/main/java/org/bukkit/craftbukkit/CraftServer.java b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
+index 2d2da4184e280808fb6a3019337cde7f27621d23..6f58090e6432994c877f1a8a2054730bb8d4e40c 100644
+--- a/src/main/java/org/bukkit/craftbukkit/CraftServer.java
++++ b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
+@@ -972,6 +972,7 @@ public final class CraftServer implements Server {
+         }
+         // Paper end - lifecycle events
+         org.spigotmc.WatchdogThread.hasStarted = false; // Paper - Disable watchdog early timeout on reload
++        io.github.clre20.foliage.compat.HangShutdown.pause(true); // Foliage - shutdown of a server that hangs
+         this.reloadCount++;
+         this.configuration = YamlConfiguration.loadConfiguration(this.getConfigFile());
+         this.commandsConfiguration = YamlConfiguration.loadConfiguration(this.getCommandsConfigFile());
+@@ -1072,6 +1073,7 @@ public final class CraftServer implements Server {
+         // Paper end - brigadier command API
+         new ServerLoadEvent(ServerLoadEvent.LoadType.RELOAD).callEvent();
+         org.spigotmc.WatchdogThread.hasStarted = true; // Paper - Disable watchdog early timeout on reload
++        io.github.clre20.foliage.compat.HangShutdown.pause(false); // Foliage - shutdown of a server that hangs
+     }
+ 
+     // Paper start - Wait for Async Tasks during shutdown

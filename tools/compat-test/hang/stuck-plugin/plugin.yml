@@ -1,0 +1,5 @@
+name: HangX
+version: "1"
+main: HangX
+api-version: "26.3"
+depend: [HangT]
