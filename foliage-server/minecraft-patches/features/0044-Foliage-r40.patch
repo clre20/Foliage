@@ -1,0 +1,447 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clre20 <167730039+clre20@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:53:52 +0800
+Subject: [PATCH] Foliage r40
+
+
+diff --git a/io/papermc/paper/FeatureHooks.java b/io/papermc/paper/FeatureHooks.java
+index f943a67365d04b72002e88386d7a8d2291b4d48e..2cf3548884420356c32e65b30660c1694359bd3d 100644
+--- a/io/papermc/paper/FeatureHooks.java
++++ b/io/papermc/paper/FeatureHooks.java
+@@ -69,6 +69,11 @@ public final class FeatureHooks {
+     }
+ 
+     public static Set<Long> getSentChunkKeys(final ServerPlayer player) {
++        // Foliage start - serial mode: no loader while the player is on the way to another place
++        if (player.moonrise$getChunkLoader() == null) {
++            return LongSets.EMPTY_SET;
++        }
++        // Foliage end - serial mode
+         return LongSets.unmodifiable(player.moonrise$getChunkLoader().getSentChunksRaw().clone()); // Paper - rewrite chunk system
+     }
+ 
+diff --git a/io/papermc/paper/threadedregions/scheduler/FoliaRegionScheduler.java b/io/papermc/paper/threadedregions/scheduler/FoliaRegionScheduler.java
+index 35ffb3ed520062d2bfaf5a6e0b733cf75ca84c12..80f468b73d08aab036a90ba59b22efdb285d691e 100644
+--- a/io/papermc/paper/threadedregions/scheduler/FoliaRegionScheduler.java
++++ b/io/papermc/paper/threadedregions/scheduler/FoliaRegionScheduler.java
+@@ -91,7 +91,7 @@ public final class FoliaRegionScheduler implements RegionScheduler {
+ 
+         final LocationScheduledTask ret = new LocationScheduledTask(plugin, world, chunkX, chunkZ, -1, task);
+ 
+-        if (Bukkit.isOwnedByCurrentRegion(world, chunkX, chunkZ)) {
++        if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(((org.bukkit.craftbukkit.CraftWorld) world).getHandle(), chunkX, chunkZ)) {
+             scheduleInternalOnRegion(ret, delayTicks);
+         } else {
+             scheduleInternalOffRegion(ret, delayTicks);
+@@ -124,7 +124,7 @@ public final class FoliaRegionScheduler implements RegionScheduler {
+ 
+         final LocationScheduledTask ret = new LocationScheduledTask(plugin, world, chunkX, chunkZ, periodTicks, task);
+ 
+-        if (Bukkit.isOwnedByCurrentRegion(world, chunkX, chunkZ)) {
++        if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(((org.bukkit.craftbukkit.CraftWorld) world).getHandle(), chunkX, chunkZ)) {
+             scheduleInternalOnRegion(ret, initialDelayTicks);
+         } else {
+             scheduleInternalOffRegion(ret, initialDelayTicks);
+diff --git a/net/minecraft/server/level/ServerChunkCache.java b/net/minecraft/server/level/ServerChunkCache.java
+index ca0964cf532d1290cd2a3bde2ee5ed71b92e5b18..486ef47a5cfd936958d2b5f261dae706d605ef1e 100644
+--- a/net/minecraft/server/level/ServerChunkCache.java
++++ b/net/minecraft/server/level/ServerChunkCache.java
+@@ -427,6 +427,12 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+     public CompletableFuture<ChunkResult<ChunkAccess>> getChunkFutureMainThread(final int chunkX, final int chunkZ,
+                                                                                 final ChunkStatus toStatus,
+                                                                                 final boolean create) {
++        // Foliage start - serial mode: plugins call this through reflection for worlds of their own (WorldEdit's //regen) and
++        // then run the queue of the world until the future is done; nothing would run it here, so it is done when this returns
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) {
++            return this.getChunkFuture(chunkX, chunkZ, toStatus, create);
++        }
++        // Foliage end - serial mode
+         return this.getChunkFutureInternal(chunkX, chunkZ, toStatus, create, false);
+     }
+ 
+diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
+index 5f5e823ebdf2bf2407f514c51df12b685fa09f2e..9d660d2c4abf37691a1755b734ffc8d5b930b7e5 100644
+--- a/net/minecraft/server/level/ServerLevel.java
++++ b/net/minecraft/server/level/ServerLevel.java
+@@ -1729,9 +1729,11 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+ 
+     @Override
+     public boolean addFreshEntity(final Entity entity, final org.bukkit.event.entity.CreatureSpawnEvent.@Nullable SpawnReason reason) {
+-        // Foliage start - serial mode: commands and functions run on the global tick (no region); add the entity inside its region
+-        if (io.github.clre20.foliage.compat.SerialMode.ENABLED && this.getCurrentWorldData() == null) {
+-            final Object token = io.github.clre20.foliage.compat.RegionContext.enterLevelChunk(this, net.minecraft.util.Mth.floor(entity.getX()) >> 4, net.minecraft.util.Mth.floor(entity.getZ()) >> 4);
++        // Foliage start - serial mode: commands and functions run on the global tick (no region), plugins in any region; add the entity inside its region
++        final int chunkX = net.minecraft.util.Mth.floor(entity.getX()) >> 4;
++        final int chunkZ = net.minecraft.util.Mth.floor(entity.getZ()) >> 4;
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED && (this.getCurrentWorldData() == null || ca.spottedleaf.moonrise.common.util.TickThread.isTickThread() && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this, chunkX, chunkZ))) {
++            final Object token = io.github.clre20.foliage.compat.RegionContext.enterLevelChunk(this, chunkX, chunkZ);
+             try {
+                 return this.addEntity(entity, reason);
+             } finally {
+@@ -2071,6 +2073,17 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+ 
+     @Override
+     public void updateNeighborsAt(final BlockPos pos, final Block sourceBlock) {
++        // Foliage start - serial mode: requested by a plugin in another region
++        final Object foliage$token = io.github.clre20.foliage.compat.RegionContext.enterForUpdate(this, pos);
++        if (foliage$token != null) {
++            try {
++                this.updateNeighborsAt(pos, sourceBlock);
++            } finally {
++                io.github.clre20.foliage.compat.RegionContext.exit(foliage$token);
++            }
++            return;
++        }
++        // Foliage end - serial mode
+         // CraftBukkit start
+         if (this.getCurrentWorldData().populating) { // Folia - region threading
+             return;
+@@ -2082,6 +2095,17 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+ 
+     @Override
+     public void updateNeighborsAt(final BlockPos pos, final Block sourceBlock, final @Nullable Orientation orientation) {
++        // Foliage start - serial mode: requested by a plugin in another region
++        final Object foliage$token = io.github.clre20.foliage.compat.RegionContext.enterForUpdate(this, pos);
++        if (foliage$token != null) {
++            try {
++                this.updateNeighborsAt(pos, sourceBlock, orientation);
++            } finally {
++                io.github.clre20.foliage.compat.RegionContext.exit(foliage$token);
++            }
++            return;
++        }
++        // Foliage end - serial mode
+         if (this.getCurrentWorldData().captureBlockStates) { return; } // Paper - Cancel all physics during placement // Folia - region threading
+         this.getCurrentWorldData().neighborUpdater.updateNeighborsAtExceptFromFacing(pos, sourceBlock, null, orientation); // Folia - region threading
+     }
+@@ -2090,11 +2114,33 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+     public void updateNeighborsAtExceptFromFacing(
+         final BlockPos pos, final Block blockObject, final Direction skipDirection, final @Nullable Orientation orientation
+     ) {
++        // Foliage start - serial mode: requested by a plugin in another region
++        final Object foliage$token = io.github.clre20.foliage.compat.RegionContext.enterForUpdate(this, pos);
++        if (foliage$token != null) {
++            try {
++                this.updateNeighborsAtExceptFromFacing(pos, blockObject, skipDirection, orientation);
++            } finally {
++                io.github.clre20.foliage.compat.RegionContext.exit(foliage$token);
++            }
++            return;
++        }
++        // Foliage end - serial mode
+         this.getCurrentWorldData().neighborUpdater.updateNeighborsAtExceptFromFacing(pos, blockObject, skipDirection, orientation); // Folia - region threading
+     }
+ 
+     @Override
+     public void neighborChanged(final BlockPos pos, final Block changedBlock, final @Nullable Orientation orientation) {
++        // Foliage start - serial mode: requested by a plugin in another region
++        final Object foliage$token = io.github.clre20.foliage.compat.RegionContext.enterForUpdate(this, pos);
++        if (foliage$token != null) {
++            try {
++                this.neighborChanged(pos, changedBlock, orientation);
++            } finally {
++                io.github.clre20.foliage.compat.RegionContext.exit(foliage$token);
++            }
++            return;
++        }
++        // Foliage end - serial mode
+         this.getCurrentWorldData().neighborUpdater.neighborChanged(pos, changedBlock, orientation); // Folia - region threading
+     }
+ 
+@@ -2102,6 +2148,17 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+     public void neighborChanged(
+         final BlockState state, final BlockPos pos, final Block changedBlock, final @Nullable Orientation orientation, final boolean movedByPiston
+     ) {
++        // Foliage start - serial mode: requested by a plugin in another region
++        final Object foliage$token = io.github.clre20.foliage.compat.RegionContext.enterForUpdate(this, pos);
++        if (foliage$token != null) {
++            try {
++                this.neighborChanged(state, pos, changedBlock, orientation, movedByPiston);
++            } finally {
++                io.github.clre20.foliage.compat.RegionContext.exit(foliage$token);
++            }
++            return;
++        }
++        // Foliage end - serial mode
+         this.getCurrentWorldData().neighborUpdater.neighborChanged(state, pos, changedBlock, orientation, movedByPiston); // Folia - region threading
+     }
+ 
+diff --git a/net/minecraft/server/level/ServerPlayer.java b/net/minecraft/server/level/ServerPlayer.java
+index 79adffd254d4ae5f999b4ef3ff7a6042587d74c0..00537d0e7f6cc2479696cc4ab23e9bb7bc4ece1c 100644
+--- a/net/minecraft/server/level/ServerPlayer.java
++++ b/net/minecraft/server/level/ServerPlayer.java
+@@ -1754,6 +1754,11 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+         }, org.bukkit.event.player.PlayerRespawnEvent.RespawnReason.END_PORTAL, true);
+     }
+ 
++    /** Serial mode: left its region for a teleport or respawn and is not in the next one yet. */
++    public boolean foliage$onItsWay() {
++        return this.getRemovalReason() == Entity.RemovalReason.CHANGED_DIMENSION && this.hasNullCallback() && this.connection != null;
++    }
++
+     public void respawn(java.util.function.Consumer<ServerPlayer> respawnComplete, org.bukkit.event.player.PlayerRespawnEvent.RespawnReason reason) {
+         this.respawn(respawnComplete, reason, false);
+     }
+@@ -2124,6 +2129,7 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+         if (!(io.github.clre20.foliage.compat.SerialMode.ENABLED && transition.newLevel() == this.level()
+             && ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(transition.newLevel(), net.minecraft.util.Mth.floor(transition.position().x) >> 4, net.minecraft.util.Mth.floor(transition.position().z) >> 4))) {
+         // Foliage end - serial mode
++            if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return this.foliage$teleportElsewhere(transition) ? this : null; // Foliage - serial mode
+             throw new UnsupportedOperationException("Must use teleportAsync while in region threading");
+         }
+         // Folia end - region threading
+diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
+index 86be16c28cf16c30d041d16cabaef6bdfaa0ed37..5e379e6d5d7ef5153f294743fc49a8ac0666b6bb 100644
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -5358,12 +5358,32 @@ public abstract class Entity
+     }
+     // Folia end - fix passenger desync
+ 
++    // Foliage start - serial mode: plugins that use the server's own teleport to go to another region or world
++    protected final boolean foliage$teleportElsewhere(final TeleportTransition transition) {
++        final PositionMoveRotation to = PositionMoveRotation.calculateAbsolute(PositionMoveRotation.of(this), PositionMoveRotation.of(transition), transition.relatives());
++        final int chunkX = net.minecraft.util.Mth.floor(to.position().x) >> 4;
++        final int chunkZ = net.minecraft.util.Mth.floor(to.position().z) >> 4;
++        final boolean now = io.github.clre20.foliage.compat.ParallelTicks.inPlainTask() && transition.newLevel().getChunkIfLoaded(chunkX, chunkZ) != null;
++        if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this) || this instanceof ServerPlayer player && player.foliage$onItsWay()) {
++            this.getBukkitEntity().teleportAsync(org.bukkit.craftbukkit.util.CraftLocation.toBukkit(to.position(), transition.newLevel(), to.yRot(), to.xRot()), transition.cause());
++            return true;
++        }
++        this.stopRiding();
++        return this.teleportAsync(
++            transition.newLevel(), to.position(), to.yRot(), to.xRot(), to.deltaMovement(), transition.cause(),
++            TELEPORT_FLAG_LOAD_CHUNK | TELEPORT_FLAG_TELEPORT_PASSENGERS | (now ? FOLIAGE_TELEPORT_FLAG_NOW : 0L),
++            arrived -> transition.postTeleportTransition().onTransition(arrived)
++        );
++    }
++    // Foliage end - serial mode
++
+     public @Nullable Entity teleport(TeleportTransition transition) { // Paper - remove param final
+         // Folia start - region threading
+         // Foliage start - serial mode: same-level teleports inside the owning region stay synchronous
+         if (!(io.github.clre20.foliage.compat.SerialMode.ENABLED && transition.newLevel() == this.level()
+             && ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(transition.newLevel(), net.minecraft.util.Mth.floor(transition.position().x) >> 4, net.minecraft.util.Mth.floor(transition.position().z) >> 4))) {
+         // Foliage end - serial mode
++            if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return this.foliage$teleportElsewhere(transition) ? this : null; // Foliage - serial mode
+             throw new UnsupportedOperationException("Must use teleportAsync while in region threading");
+         }
+         // Folia end - region threading
+@@ -6365,6 +6385,18 @@ public abstract class Entity
+             return;
+         }
+         // Paper end - Block invalid positions and bounding box
++        // Foliage start - serial mode: a plugin puts the entity into another region with the server's own methods
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED && (Mth.floor(x) >> 4 != this.chunkPosition.x() || Mth.floor(z) >> 4 != this.chunkPosition.z())
++            && !this.hasNullCallback() && !this.isPassenger() && this.level instanceof ServerLevel level && io.github.clre20.foliage.compat.RegionContext.inPluginCall()
++            && ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this) && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(level, Mth.floor(x) >> 4, Mth.floor(z) >> 4)) {
++            final boolean now = io.github.clre20.foliage.compat.ParallelTicks.inPlainTask() && level.getChunkIfLoaded(Mth.floor(x) >> 4, Mth.floor(z) >> 4) != null;
++            this.teleportAsync(
++                level, new Vec3(x, y, z), null, null, null, org.bukkit.event.player.PlayerTeleportEvent.TeleportCause.UNKNOWN,
++                TELEPORT_FLAG_LOAD_CHUNK | TELEPORT_FLAG_TELEPORT_PASSENGERS | FOLIAGE_TELEPORT_FLAG_NO_EVENT | (now ? FOLIAGE_TELEPORT_FLAG_NOW : 0L), null
++            );
++            return;
++        }
++        // Foliage end - serial mode
+         boolean posChanged = this.position.x != x || this.position.y != y || this.position.z != z;
+         if (posChanged) { // Folia - region threading
+             synchronized (this.posLock) { // Paper - detailed watchdog information
+@@ -6530,6 +6562,20 @@ public abstract class Entity
+ 
+     @Override
+     public final void setRemoved(final Entity.RemovalReason reason, org.bukkit.event.entity.EntityRemoveEvent.@Nullable Cause cause) { // CraftBukkit - add Bukkit remove cause
++        // Foliage start - serial mode: removed by a call for something in another region
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED && !this.hasNullCallback() && this.level instanceof net.minecraft.server.level.ServerLevel serverLevel
++            && ca.spottedleaf.moonrise.common.util.TickThread.isTickThread() && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this)) {
++            final Object token = io.github.clre20.foliage.compat.RegionContext.enterIfForeign(serverLevel, this.chunkPosition().x(), this.chunkPosition().z());
++            if (token != null) {
++                try {
++                    this.setRemoved(reason, cause);
++                } finally {
++                    io.github.clre20.foliage.compat.RegionContext.exit(token);
++                }
++                return;
++            }
++        }
++        // Foliage end - serial mode
+         // Paper start - rewrite chunk system
+         if (!((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemLevel)this.level).moonrise$getEntityLookup().canRemoveEntity((Entity)(Object)this)) {
+             LOGGER.warn("Entity " + this + " is currently prevented from being removed from the world since it is processing section status updates", new Throwable());
+diff --git a/net/minecraft/world/entity/LivingEntity.java b/net/minecraft/world/entity/LivingEntity.java
+index 3078d2d3054f804e7e7d3f1424829ab4bd95cf69..f5cbd32ee08d154f1b566f853de829111312113a 100644
+--- a/net/minecraft/world/entity/LivingEntity.java
++++ b/net/minecraft/world/entity/LivingEntity.java
+@@ -1463,6 +1463,18 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+ 
+     @Override
+     public boolean hurtServer(final ServerLevel level, final DamageSource source, float damage) {
++        // Foliage start - serial mode: hit from another region by a plugin (Mob#attack); drops and events belong to this entity's region
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this)) {
++            final Object token = io.github.clre20.foliage.compat.RegionContext.enterIfForeign((ServerLevel) this.level(), this.chunkPosition().x(), this.chunkPosition().z());
++            if (token != null) {
++                try {
++                    return this.hurtServer(level, source, damage);
++                } finally {
++                    io.github.clre20.foliage.compat.RegionContext.exit(token);
++                }
++            }
++        }
++        // Foliage end - serial mode
+         if (this.isInvulnerableTo(level, source)) {
+             return false;
+         }
+diff --git a/net/minecraft/world/entity/Mob.java b/net/minecraft/world/entity/Mob.java
+index 966245b26f1a28c45e78d22e72071f51d41cd673..7a2c60d28eebc7bebf55c37cb55fbdf674e263e3 100644
+--- a/net/minecraft/world/entity/Mob.java
++++ b/net/minecraft/world/entity/Mob.java
+@@ -290,13 +290,20 @@ public abstract class Mob extends LivingEntity implements Targeting, EquipmentUs
+         return this.asValidTarget(this.target);
+     }
+ 
++    // Foliage start - serial mode: what a plugin sees; getTarget() is for the AI, which drops targets of other regions
++    public @Nullable LivingEntity foliage$getTarget() {
++        final LivingEntity set = this.target;
++        return set != null && !set.isRemoved() && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(set) ? this.asValidTarget(set) : this.getTarget();
++    }
++    // Foliage end - serial mode
++
+     public @Nullable LivingEntity getTargetUnchecked() {
+         return this.target;
+     }
+ 
+     protected @Nullable LivingEntity asValidTarget(final @Nullable LivingEntity target) {
+         // Folia start - region threading
+-        if (target != null && (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(target) || target.isRemoved())) {
++        if (target != null && (!io.github.clre20.foliage.compat.SerialMode.ENABLED && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(target) || target.isRemoved())) { // Foliage - serial mode: plugins may set a target of another region
+             return null;
+         }
+         // Folia end - region threading
+@@ -308,7 +315,13 @@ public abstract class Mob extends LivingEntity implements Targeting, EquipmentUs
+     }
+ 
+     protected final @Nullable LivingEntity getTargetFromBrain() {
+-        return this.asValidTarget(this.getBrain().getMemory(MemoryModuleType.ATTACK_TARGET).orElse(null));
++        // Foliage start - serial mode: the AI only sees targets of its own region
++        final LivingEntity target = this.getBrain().getMemory(MemoryModuleType.ATTACK_TARGET).orElse(null);
++        if (target != null && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(target)) {
++            return null;
++        }
++        return this.asValidTarget(target);
++        // Foliage end - serial mode
+     }
+ 
+     public void setTarget(final @Nullable LivingEntity target) {
+diff --git a/net/minecraft/world/level/Level.java b/net/minecraft/world/level/Level.java
+index 2dd2599131e96fbad5a289d752365a2ad8356acc..933a69d55a66e41278f70f8eaeb17aae9248ecae 100644
+--- a/net/minecraft/world/level/Level.java
++++ b/net/minecraft/world/level/Level.java
+@@ -853,6 +853,7 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+         }
+         Level world = ret.world;
+         if (world != this) {
++            if (io.github.clre20.foliage.compat.SerialMode.ENABLED) return null; // Foliage - serial mode: plugins in a region of one world read another one; like outside of any region
+             throw new IllegalStateException("World mismatch: expected " + this.getWorld().getName() + " but got " + world.getWorld().getName());
+         }
+         return ret;
+@@ -860,7 +861,13 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+ 
+     @Override
+     public List<net.minecraft.server.level.ServerPlayer> getLocalPlayers() {
+-        return this.getCurrentWorldData().getLocalPlayers();
++        // Foliage start - serial mode: asked from outside of the world's regions
++        final io.papermc.paper.threadedregions.RegionizedWorldData worldData = this.getCurrentWorldData();
++        if (worldData == null && io.github.clre20.foliage.compat.SerialMode.ENABLED && this instanceof net.minecraft.server.level.ServerLevel level) {
++            return level.players();
++        }
++        // Foliage end - serial mode
++        return worldData.getLocalPlayers();
+     }
+     // Folia end - region ticking
+ 
+@@ -1333,6 +1340,17 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+         final @Block.UpdateFlags int updateFlags,
+         final int updateLimit
+     ) {
++        // Foliage start - serial mode: requested by a plugin in another region
++        final Object foliage$token = io.github.clre20.foliage.compat.RegionContext.enterForUpdate(this, pos);
++        if (foliage$token != null) {
++            try {
++                this.neighborShapeChanged(direction, pos, neighborPos, neighborState, updateFlags, updateLimit);
++            } finally {
++                io.github.clre20.foliage.compat.RegionContext.exit(foliage$token);
++            }
++            return;
++        }
++        // Foliage end - serial mode
+         this.getCurrentWorldData().neighborUpdater.shapeUpdate(direction, neighborState, pos, neighborPos, updateFlags, updateLimit); // Folia - region threading
+     }
+ 
+@@ -2058,7 +2076,13 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+     // Folia start - region threading
+     @Override
+     public long getRedstoneGameTime() {
+-        return this.getCurrentWorldData().getRedstoneGameTime();
++        // Foliage start - serial mode: asked from outside of the world's regions
++        final io.papermc.paper.threadedregions.RegionizedWorldData worldData = this.getCurrentWorldData();
++        if (worldData == null && io.github.clre20.foliage.compat.SerialMode.ENABLED) {
++            return this.getGameTime();
++        }
++        // Foliage end - serial mode
++        return worldData.getRedstoneGameTime();
+     }
+ 
+     @Override
+diff --git a/net/minecraft/world/level/block/entity/BannerBlockEntity.java b/net/minecraft/world/level/block/entity/BannerBlockEntity.java
+index ea60053ffd3d974ea1e92c7cb178895fd32a3010..4228f903b030a7126c961a64c0926b94c49502db 100644
+--- a/net/minecraft/world/level/block/entity/BannerBlockEntity.java
++++ b/net/minecraft/world/level/block/entity/BannerBlockEntity.java
+@@ -68,7 +68,8 @@ public class BannerBlockEntity extends BlockEntity implements Nameable {
+     }
+ 
+     // Paper start - always send patterns to client
+-    ThreadLocal<Boolean> serialisingForNetwork = ThreadLocal.withInitial(() -> Boolean.FALSE);
++    // Foliage - static: one per banner fills the table of the thread with dead entries, thousands an hour on a busy server
++    static final ThreadLocal<Boolean> serialisingForNetwork = ThreadLocal.withInitial(() -> Boolean.FALSE);
+     @Override
+     public CompoundTag getUpdateTag(final HolderLookup.Provider registries) {
+         final Boolean wasSerialisingForNetwork = serialisingForNetwork.get();
+diff --git a/net/minecraft/world/level/block/entity/ContainerOpenersCounter.java b/net/minecraft/world/level/block/entity/ContainerOpenersCounter.java
+index 6aed471bbf59330d58677bb0334e14ca23dadeff..9dad64d5940a79d2dd54698d7adfd3d1127fe044 100644
+--- a/net/minecraft/world/level/block/entity/ContainerOpenersCounter.java
++++ b/net/minecraft/world/level/block/entity/ContainerOpenersCounter.java
+@@ -48,6 +48,17 @@ public abstract class ContainerOpenersCounter {
+     public void incrementOpeners(
+         final LivingEntity entity, final Level level, final BlockPos pos, final BlockState blockState, final double maxInteractionRange
+     ) {
++        // Foliage start - serial mode: plugins open containers for a player anywhere, the block is another region's then
++        final Object token = level instanceof net.minecraft.server.level.ServerLevel serverLevel ? io.github.clre20.foliage.compat.RegionContext.enterIfForeign(serverLevel, pos.getX() >> 4, pos.getZ() >> 4) : null;
++        if (token != null) {
++            try {
++                this.incrementOpeners(entity, level, pos, blockState, maxInteractionRange);
++            } finally {
++                io.github.clre20.foliage.compat.RegionContext.exit(token);
++            }
++            return;
++        }
++        // Foliage end - serial mode
+         int previous = this.openCount++;
+ 
+         // Paper start - Call BlockRedstoneEvent
+@@ -72,6 +83,17 @@ public abstract class ContainerOpenersCounter {
+     }
+ 
+     public void decrementOpeners(final LivingEntity entity, final Level level, final BlockPos pos, final BlockState blockState) {
++        // Foliage start - serial mode: see incrementOpeners
++        final Object token = level instanceof net.minecraft.server.level.ServerLevel serverLevel ? io.github.clre20.foliage.compat.RegionContext.enterIfForeign(serverLevel, pos.getX() >> 4, pos.getZ() >> 4) : null;
++        if (token != null) {
++            try {
++                this.decrementOpeners(entity, level, pos, blockState);
++            } finally {
++                io.github.clre20.foliage.compat.RegionContext.exit(token);
++            }
++            return;
++        }
++        // Foliage end - serial mode
+         // Paper start - delay close callbacks
+         if (this.delayCallbacks()) {
+             scheduleRecheck(level, pos, blockState, 1);

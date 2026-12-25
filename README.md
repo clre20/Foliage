@@ -16,6 +16,9 @@
 - 所有 Paper 插件都能載入（不需要標示 folia-supported）。
 - BukkitScheduler 同步排程、同步傳送、計分板、建立與卸載世界都可以使用。
 - 這些包裝由 Foliage 在載入插件時改寫插件的位元組碼完成，插件本身不用修改。
+- 直接使用伺服器內部方法的插件（例如 WorldEdit）也一樣：呼叫會在該方塊或實體所在的區域執行。
+- 插件一律看到 Paper，不會切換到自己的「Folia 模式」而關掉功能；標示 folia-supported 的插件不加鎖，但同樣受跨區保護。測試用 `-Dfoliage.folia-visible-plugins=插件名稱,...` 可以讓指定的插件看到 Folia。
+- 和 Paper 的逐項比對工具在 [tools/compat-test/api-compare](tools/compat-test/api-compare)（API 約 3,650 個方法、內部方法約 2,200 個）與 [two-objects](tools/compat-test/two-objects)（兩個物件在不同區域）。
 - Folia 關掉的原版與 Paper 功能都已恢復：指令方塊、定位條、片尾、`/reload`、`/save-all`、`/tick`、`/waypoint`、`/datapack`、對話 API、終界珍珠跟著玩家存取，以及傳送、傳送門、換世界、重生事件；原版指令會立即執行並回傳正確結果。
 - 仍然沒有的：`/debug`、`/perf`（請改用 `/spark`）、新世界的獎勵箱。
 
