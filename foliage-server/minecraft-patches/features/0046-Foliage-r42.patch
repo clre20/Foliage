@@ -1,0 +1,153 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clre20 <167730039+clre20@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 11:36:25 +0800
+Subject: [PATCH] Foliage r42
+
+
+diff --git a/net/minecraft/server/level/ServerChunkCache.java b/net/minecraft/server/level/ServerChunkCache.java
+index 486ef47a5cfd936958d2b5f261dae706d605ef1e..0e98f1f6ab10bb6eab6692b61c581966392c0245 100644
+--- a/net/minecraft/server/level/ServerChunkCache.java
++++ b/net/minecraft/server/level/ServerChunkCache.java
+@@ -749,6 +749,13 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+     }
+ 
+     public void blockChanged(final BlockPos pos) {
++        // Foliage start - serial mode: async thread
++        if (io.github.clre20.foliage.compat.RegionContext.offTick()) {
++            final BlockPos at = pos.immutable();
++            io.github.clre20.foliage.compat.RegionContext.later(this.level, at, () -> this.blockChanged(at));
++            return;
++        }
++        // Foliage end - serial mode
+         int xc = SectionPos.blockToSectionCoord(pos.getX());
+         int zc = SectionPos.blockToSectionCoord(pos.getZ());
+         ChunkHolder chunk = this.getVisibleChunkIfPresent(ChunkPos.pack(xc, zc));
+diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
+index 9d660d2c4abf37691a1755b734ffc8d5b930b7e5..391b7891415bfd7dde1d77bc2687416babdc261a 100644
+--- a/net/minecraft/server/level/ServerLevel.java
++++ b/net/minecraft/server/level/ServerLevel.java
+@@ -2025,6 +2025,11 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+             }
+             return;
+         }
++        if (io.github.clre20.foliage.compat.RegionContext.offTick()) { // async thread
++            final BlockPos at = pos.immutable();
++            io.github.clre20.foliage.compat.RegionContext.later(this, at, () -> this.sendBlockUpdated(at, old, current, updateFlags));
++            return;
++        }
+         // Foliage end - serial mode
+         final io.papermc.paper.threadedregions.RegionizedWorldData regionizedWorldData = this.getCurrentWorldData(); // Folia - region threading
+         if (false && this.isUpdatingNavigations) { // Folia - region threading
+@@ -2284,6 +2289,13 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+             return;
+         }
+         // Foliage end - serial mode
++        // Foliage start - serial mode: async thread
++        if (io.github.clre20.foliage.compat.RegionContext.offTick()) {
++            final BlockPos at = pos.immutable();
++            io.github.clre20.foliage.compat.RegionContext.later(this, at, () -> this.blockEvent(at, block, b0, b1));
++            return;
++        }
++        // Foliage end - serial mode
+         this.getCurrentWorldData().pushBlockEvent(new BlockEventData(pos, block, b0, b1)); // Folia - regionised ticking
+     }
+ 
+@@ -2322,6 +2334,48 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+         return state.is(eventData.block()) && state.triggerEvent(this, eventData.pos(), eventData.paramA(), eventData.paramB());
+     }
+ 
++    // Foliage start - serial mode: async threads may schedule ticks on Paper; the region does it here
++    @Override
++    public void scheduleTick(final BlockPos pos, final Block type, final int tickDelay, final net.minecraft.world.ticks.TickPriority priority) {
++        if (io.github.clre20.foliage.compat.RegionContext.offTick()) {
++            final BlockPos at = pos.immutable();
++            io.github.clre20.foliage.compat.RegionContext.later(this, at, () -> this.scheduleTick(at, type, tickDelay, priority));
++            return;
++        }
++        this.getBlockTicks().schedule(this.createTick(pos, type, tickDelay, priority));
++    }
++
++    @Override
++    public void scheduleTick(final BlockPos pos, final Block type, final int tickDelay) {
++        if (io.github.clre20.foliage.compat.RegionContext.offTick()) {
++            final BlockPos at = pos.immutable();
++            io.github.clre20.foliage.compat.RegionContext.later(this, at, () -> this.scheduleTick(at, type, tickDelay));
++            return;
++        }
++        this.getBlockTicks().schedule(this.createTick(pos, type, tickDelay));
++    }
++
++    @Override
++    public void scheduleTick(final BlockPos pos, final Fluid type, final int tickDelay, final net.minecraft.world.ticks.TickPriority priority) {
++        if (io.github.clre20.foliage.compat.RegionContext.offTick()) {
++            final BlockPos at = pos.immutable();
++            io.github.clre20.foliage.compat.RegionContext.later(this, at, () -> this.scheduleTick(at, type, tickDelay, priority));
++            return;
++        }
++        this.getFluidTicks().schedule(this.createTick(pos, type, tickDelay, priority));
++    }
++
++    @Override
++    public void scheduleTick(final BlockPos pos, final Fluid type, final int tickDelay) {
++        if (io.github.clre20.foliage.compat.RegionContext.offTick()) {
++            final BlockPos at = pos.immutable();
++            io.github.clre20.foliage.compat.RegionContext.later(this, at, () -> this.scheduleTick(at, type, tickDelay));
++            return;
++        }
++        this.getFluidTicks().schedule(this.createTick(pos, type, tickDelay));
++    }
++    // Foliage end - serial mode
++
+     @Override
+     public LevelTicks<Block> getBlockTicks() {
+         return this.getCurrentWorldData().getBlockLevelTicks(); // Folia - region ticking
+diff --git a/net/minecraft/world/entity/projectile/Projectile.java b/net/minecraft/world/entity/projectile/Projectile.java
+index a0e2e0f2f4258cf8c714b33df5b1d3dd758215a5..35d90f99fe59f9580e5c684d9424a21c25b18d86 100644
+--- a/net/minecraft/world/entity/projectile/Projectile.java
++++ b/net/minecraft/world/entity/projectile/Projectile.java
+@@ -92,12 +92,13 @@ public abstract class Projectile extends Entity implements TraceableEntity {
+     @Override
+     public Entity getOwner() {
+         Entity ret = this.getOwnerRaw();
++        if (io.github.clre20.foliage.compat.RegionContext.offTick()) return ret == null || ret.isRemoved() ? null : ret; // Foliage - serial mode: async thread, no check on Paper
+         return ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(ret) && (ret == null || !ret.isRemoved()) ? ret : null;
+     }
+     // Folia end - region threading
+ 
+     public @Nullable Entity getOwnerRaw() { // Folia - region threading
+-        if (!this.hasNullCallback()) ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this, "Cannot update owner state asynchronously"); // Folia - region threading
++        if (!this.hasNullCallback() && !io.github.clre20.foliage.compat.RegionContext.offTick()) ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this, "Cannot update owner state asynchronously"); // Folia - region threading
+         return EntityReference.getEntity(this.owner, this.level());
+     }
+ 
+diff --git a/net/minecraft/world/level/Level.java b/net/minecraft/world/level/Level.java
+index 933a69d55a66e41278f70f8eaeb17aae9248ecae..ada670e50d3d14e20030161b165ae212b828e26b 100644
+--- a/net/minecraft/world/level/Level.java
++++ b/net/minecraft/world/level/Level.java
+@@ -1215,6 +1215,13 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+ 
+     // CraftBukkit start - Split off from above in order to directly send client and physic updates
+     public void notifyAndUpdatePhysics(BlockPos pos, LevelChunk chunk, BlockState oldState, BlockState blockState, BlockState newState, @Block.UpdateFlags int updateFlags, int updateLimit) {
++        // Foliage start - serial mode: async thread
++        if (io.github.clre20.foliage.compat.RegionContext.offTick()) {
++            final BlockPos at = pos.immutable();
++            io.github.clre20.foliage.compat.RegionContext.later(this, at, () -> this.notifyAndUpdatePhysics(at, chunk, oldState, blockState, newState, updateFlags, updateLimit));
++            return;
++        }
++        // Foliage end - serial mode
+         if (newState == blockState) {
+             if (oldState != newState) {
+                 this.setBlocksDirty(pos, oldState, newState);
+@@ -1350,6 +1357,12 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+             }
+             return;
+         }
++        if (io.github.clre20.foliage.compat.RegionContext.offTick()) { // async thread
++            final BlockPos at = pos.immutable();
++            final BlockPos from = neighborPos.immutable();
++            io.github.clre20.foliage.compat.RegionContext.later(this, at, () -> this.neighborShapeChanged(direction, at, from, neighborState, updateFlags, updateLimit));
++            return;
++        }
+         // Foliage end - serial mode
+         this.getCurrentWorldData().neighborUpdater.shapeUpdate(direction, neighborState, pos, neighborPos, updateFlags, updateLimit); // Folia - region threading
+     }
