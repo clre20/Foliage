@@ -1,0 +1,5 @@
+name: PauseT
+version: 1
+main: p.PauseT
+api-version: "1.21"
+folia-supported: false

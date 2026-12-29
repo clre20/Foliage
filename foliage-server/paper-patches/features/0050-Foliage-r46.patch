@@ -1,0 +1,542 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clre20 <167730039+clre20@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 02:51:41 +0800
+Subject: [PATCH] Foliage r46
+
+
+diff --git a/src/main/java/io/github/clre20/foliage/compat/CpuPlacement.java b/src/main/java/io/github/clre20/foliage/compat/CpuPlacement.java
+index 8b216c53c6c4f5c88eeb8a36c19ef43b1869c352..693cd4f68cc9f40ec3fec711db5d8ff674c1405d 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/CpuPlacement.java
++++ b/src/main/java/io/github/clre20/foliage/compat/CpuPlacement.java
+@@ -478,7 +478,7 @@ public final class CpuPlacement {
+      * No limit for what tick threads and players wait for: garbage collection, the compiler (everything is slow until it
+      * is done), chunk workers and chunk files.
+      */
+-    private static final List<String> UNLIMITED = List.of("GC Thread", "C1 ", "C2 ", "VM Thread", "ZWorker", "ShenGC", "Foliage Common", "Paper I/O Worke");
++    private static final List<String> UNLIMITED = List.of("GC Thread", "C1 ", "C2 ", "VM Thread", "ZWorker", "ShenGC", "Foliage Common", "Foliage Helper", "Paper I/O Worke");
+ 
+     private Group groupOf(final int tid) {
+         final String name = read("/proc/self/task/" + tid + "/comm"); // the first 15 characters
+@@ -627,7 +627,7 @@ public final class CpuPlacement {
+     }
+ 
+     /** {CPU time in microseconds, quota periods, periods in which the quota was used up} of the container; null without cgroup v2. */
+-    private static long[] group() {
++    static long[] group() {
+         final String stat = read("/sys/fs/cgroup/cpu.stat");
+         if (stat == null) {
+             return null;
+diff --git a/src/main/java/io/github/clre20/foliage/compat/ParallelSearch.java b/src/main/java/io/github/clre20/foliage/compat/ParallelSearch.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..d2786c7f155cd1e8be986c01697775a8fc87d234
+--- /dev/null
++++ b/src/main/java/io/github/clre20/foliage/compat/ParallelSearch.java
+@@ -0,0 +1,446 @@
++package io.github.clre20.foliage.compat;
++
++import com.mojang.logging.LogUtils;
++import java.lang.invoke.MethodHandle;
++import java.lang.invoke.MethodHandles;
++import java.lang.invoke.MethodType;
++import java.util.ArrayDeque;
++import java.util.concurrent.ConcurrentLinkedQueue;
++import java.util.concurrent.atomic.AtomicInteger;
++import java.util.concurrent.atomic.LongAdder;
++import java.util.concurrent.locks.LockSupport;
++import java.util.function.Consumer;
++import java.util.function.Supplier;
++import net.minecraft.world.entity.Entity;
++import net.minecraft.world.entity.Mob;
++import org.jspecify.annotations.Nullable;
++import org.slf4j.Logger;
++
++/**
++ * Path searches of one region on several CPUs (phase F). A search only reads, and with many villagers it is most of a
++ * region's tick. When a mob needs a path, its tick is paused right there (a continuation of the JVM, what virtual threads
++ * are made of), a helper thread searches, and the region goes on with the next entity; the mob's tick goes on as soon as
++ * its path is there, on the region's own thread and always before the entities of this tick are finished. So a mob gets
++ * its path in the same tick like on Paper, and nothing but the search ever runs on another thread.
++ * <p>
++ * Never paused: with plugin code on the stack, and when no CPU is free (as many threads tick as there are cores, or the
++ * CPU quota of the container is nearly used up: then every bit of extra work only stops the whole server earlier).
++ */
++public final class ParallelSearch {
++
++    private static final Logger LOGGER = LogUtils.getClassLogger();
++    /** Mobs whose last searches took less than this search on the spot: handing over costs about 10 microseconds. */
++    public static final long WORTH_NANOS = 60_000L;
++    private static final int MAX_PAUSED = 256;
++    /** Shares of the CPU quota: above the first one everything stays on the region's thread, below the second it may go again. */
++    private static final double QUOTA_FULL = 0.85;
++    private static final double QUOTA_FREE = 0.65;
++
++    /** Configured before the first tick. */
++    public static volatile boolean enabled;
++    /** For measuring with and without it on one server. */
++    public static volatile boolean active = true;
++
++    public static final LongAdder HANDED = new LongAdder();
++    public static final LongAdder BY_HELPER = new LongAdder();
++    public static final LongAdder HELPER_NANOS = new LongAdder();
++    public static final LongAdder WAIT_NANOS = new LongAdder();
++    public static final LongAdder PLUGIN_ON_STACK = new LongAdder();
++
++    private static final MethodHandle NEW; // (Runnable)Object
++    private static final MethodHandle RUN; // (Object)void
++    private static final MethodHandle DONE; // (Object)boolean
++    private static final MethodHandle YIELD; // ()boolean
++    private static final @Nullable String UNAVAILABLE;
++
++    static {
++        MethodHandle create = null;
++        MethodHandle run = null;
++        MethodHandle done = null;
++        MethodHandle yield = null;
++        String unavailable = null;
++        try {
++            final Class<?> scopeType = Class.forName("jdk.internal.vm.ContinuationScope");
++            final Class<?> type = Class.forName("jdk.internal.vm.Continuation");
++            final MethodHandles.Lookup lookup = MethodHandles.lookup();
++            final Object scope = lookup.findConstructor(scopeType, MethodType.methodType(void.class, String.class)).invoke("foliage");
++            create = MethodHandles.insertArguments(lookup.findConstructor(type, MethodType.methodType(void.class, scopeType, Runnable.class)), 0, scope).asType(MethodType.methodType(Object.class, Runnable.class));
++            run = lookup.findVirtual(type, "run", MethodType.methodType(void.class)).asType(MethodType.methodType(void.class, Object.class));
++            done = lookup.findVirtual(type, "isDone", MethodType.methodType(boolean.class)).asType(MethodType.methodType(boolean.class, Object.class));
++            yield = MethodHandles.insertArguments(lookup.findStatic(type, "yield", MethodType.methodType(boolean.class, scopeType)), 0, scope);
++        } catch (final Throwable e) {
++            unavailable = e.toString();
++        }
++        NEW = create;
++        RUN = run;
++        DONE = done;
++        YIELD = yield;
++        UNAVAILABLE = unavailable;
++    }
++
++    private static int cores = 1;
++    private static Helper[] helpers = {};
++    private static volatile boolean running;
++    /** Whether the CPU quota has something left; always without one. */
++    private static volatile boolean room = true;
++    /** Threads that tick or search right now. */
++    private static final AtomicInteger BUSY = new AtomicInteger();
++    private static final ConcurrentLinkedQueue<Search<?>> QUEUE = new ConcurrentLinkedQueue<>();
++    private static final ThreadLocal<Batch> CURRENT = new ThreadLocal<>();
++    private static final StackWalker STACK = StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
++    private static final ClassLoader SERVER = ParallelSearch.class.getClassLoader();
++    private static final ClassLoader PLATFORM = ClassLoader.getPlatformClassLoader();
++
++    private ParallelSearch() {
++    }
++
++    /** Once, before the first tick. */
++    public static void start() {
++        if (!enabled) {
++            return;
++        }
++        if (UNAVAILABLE != null) {
++            LOGGER.warn("Path searches stay on the tick threads: {}", UNAVAILABLE);
++            return;
++        }
++        cores = Math.max(1, Runtime.getRuntime().availableProcessors());
++        if (cores < 2) {
++            return;
++        }
++        helpers = new Helper[Math.min(3, cores - 1)];
++        for (int i = 0; i < helpers.length; ++i) {
++            helpers[i] = new Helper("Foliage Helper Thread #" + i);
++        }
++        running = true;
++        for (final Helper helper : helpers) {
++            helper.start();
++        }
++        final double quota = io.github.clre20.foliage.launcher.HostInfo.cpu().quota();
++        if (quota > 0.0 && CpuPlacement.group() != null) {
++            room = false; // starting needs everything
++            final Thread watch = new Thread(() -> watchQuota(quota), "Foliage CPU quota");
++            watch.setDaemon(true);
++            watch.start();
++        }
++    }
++
++    /** Off at once when the quota gets short, on again after a while; longer each time if it was the helpers that used it up. */
++    private static void watchQuota(final double quota) {
++        long[] last = CpuPlacement.group();
++        long lastNanos = System.nanoTime();
++        int calm = 0; // seconds in a row
++        int needed = 5;
++        int on = 0;
++        try {
++            while (true) {
++                Thread.sleep(1000L);
++                final long[] now = CpuPlacement.group();
++                final long nanos = System.nanoTime();
++                if (now == null) {
++                    room = true;
++                    return;
++                }
++                final double used = (now[0] - last[0]) * 1000.0 / (nanos - lastNanos) / quota;
++                final double stopped = (now[2] - last[2]) / (double) Math.max(1L, now[1] - last[1]);
++                last = now;
++                lastNanos = nanos;
++                if (room) {
++                    ++on;
++                    if (used > QUOTA_FULL || stopped > 0.3) {
++                        room = false;
++                        needed = on < 30 ? Math.min(60, needed * 2) : 5;
++                        calm = 0;
++                    }
++                } else {
++                    calm = used < QUOTA_FREE && stopped <= 0.1 ? calm + 1 : 0;
++                    if (calm >= needed) {
++                        room = true;
++                        on = 0;
++                    }
++                }
++            }
++        } catch (final InterruptedException e) {
++            // nobody does this
++        }
++    }
++
++    /** One line for /foliage. */
++    public static String status() {
++        if (!running) {
++            return UNAVAILABLE != null ? "無法使用（這個 Java 不允許）" : "無法使用（只有 1 核）";
++        }
++        final long handed = HANDED.sum();
++        return (room ? "啟用" : "暫停（CPU 額度快用完）") + "｜協助執行緒 " + helpers.length + " 條｜交出尋路 " + handed + " 次（協助執行緒算了 " + BY_HELPER.sum() + " 次、"
++            + HELPER_NANOS.sum() / 1_000_000_000L + " 秒）｜等待 " + WAIT_NANOS.sum() / 1_000_000L + " 毫秒";
++    }
++
++    // ---------------------------------------------------------------- the region's thread
++
++    public static void enterTick() {
++        if (running) {
++            BUSY.incrementAndGet();
++        }
++    }
++
++    public static void exitTick() {
++        if (running) {
++            BUSY.decrementAndGet();
++        }
++    }
++
++    /** For the entities of one tick of one region; null when it is off. */
++    public static @Nullable Batch batch() {
++        return running && room && active && CURRENT.get() == null ? new Batch() : null;
++    }
++
++    public static final class Batch {
++        private final ArrayDeque<Paused> paused = new ArrayDeque<>();
++        private boolean hold;
++        private @Nullable Paused current; // whose tick runs now, null for entities that are never paused
++
++        private Batch() {
++            CURRENT.set(this);
++        }
++
++        public void tick(final Consumer<Entity> action, final Entity entity) {
++            if (entity instanceof final Mob mob && mob.foliage$longSearches && this.paused.size() < MAX_PAUSED && BUSY.get() < cores) {
++                final Paused tick = new Paused(action, entity);
++                this.resume(tick);
++            } else {
++                action.accept(entity);
++            }
++            // in the order they were paused in
++            for (Paused first = this.paused.peekFirst(); first != null && first.search.isDone(); first = this.paused.peekFirst()) {
++                this.paused.pollFirst();
++                this.resume(first);
++            }
++        }
++
++        private void resume(final Paused tick) {
++            this.hold = false;
++            this.current = tick;
++            try {
++                RUN.invokeExact(tick.continuation);
++                if (!(boolean) DONE.invokeExact(tick.continuation)) {
++                    this.paused.addLast(tick);
++                }
++            } catch (final RuntimeException | Error e) {
++                throw e;
++            } catch (final Throwable e) {
++                throw new RuntimeException(e);
++            } finally {
++                this.current = null;
++            }
++        }
++
++        /** The rest: searches nobody has begun are done here. */
++        public void finish() {
++            try {
++                for (Paused first = this.paused.pollFirst(); first != null; first = this.paused.pollFirst()) {
++                    if (!first.search.isDone() && !first.search.tryRun(false)) {
++                        final long start = System.nanoTime();
++                        this.help(first.search);
++                        WAIT_NANOS.add(System.nanoTime() - start);
++                    }
++                    this.resume(first);
++                }
++            } finally {
++                CURRENT.remove();
++            }
++        }
++
++        private void help(final Search<?> wanted) {
++            for (final Paused other : this.paused) {
++                if (wanted.isDone()) {
++                    return;
++                }
++                other.search.tryRun(false);
++            }
++            wanted.join();
++        }
++    }
++
++    private static final class Paused {
++        final Object continuation;
++        @Nullable Search<?> search;
++
++        Paused(final Consumer<Entity> action, final Entity entity) {
++            try {
++                this.continuation = (Object) NEW.invokeExact((Runnable) () -> action.accept(entity));
++            } catch (final Throwable e) {
++                throw new RuntimeException(e);
++            }
++        }
++    }
++
++    /** While the AI of the current mob is measured it is not paused. */
++    public static void hold(final boolean hold) {
++        if (running) {
++            final Batch batch = CURRENT.get();
++            if (batch != null) {
++                batch.hold = hold;
++            }
++        }
++    }
++
++    /** Whether the tick that runs now may be paused for a search of this mob. */
++    public static boolean canPause(final Mob mob) {
++        if (!running || !mob.foliage$longSearches) {
++            return false;
++        }
++        final Batch batch = CURRENT.get();
++        if (batch == null || batch.current == null || batch.hold || BUSY.get() >= cores) {
++            return false;
++        }
++        final boolean plugin = PluginLocks.depth() != 0 || STACK.walk(frames -> frames.anyMatch(frame -> {
++            final ClassLoader loader = frame.getDeclaringClass().getClassLoader();
++            return loader != SERVER && loader != null && loader != PLATFORM;
++        }));
++        if (plugin) {
++            PLUGIN_ON_STACK.increment();
++        }
++        return !plugin;
++    }
++
++    /** Runs the search elsewhere while the region goes on; returns in the tick it was called in. Only after {@link #canPause}. */
++    public static <T> T await(final Search<T> search) {
++        final Batch batch = CURRENT.get();
++        batch.current.search = search;
++        HANDED.increment();
++        QUEUE.add(search);
++        for (final Helper helper : helpers) {
++            if (helper.idle) {
++                helper.idle = false;
++                LockSupport.unpark(helper);
++                break;
++            }
++        }
++        try {
++            final boolean ignored = (boolean) YIELD.invokeExact();
++        } catch (final IllegalStateException e) {
++            // pinned: native code (a class being initialised) is on the stack; the search is waited for below
++        } catch (final Throwable e) {
++            throw new RuntimeException(e);
++        }
++        search.join(); // done already, unless it could not be paused
++        return search.result();
++    }
++
++    public static final class Search<T> {
++        private static final int WAITING = 0;
++        private static final int RUNNING = 1;
++        private static final int DONE = 2;
++
++        private final Supplier<T> work;
++        private final AtomicInteger state = new AtomicInteger();
++        private volatile @Nullable Thread waiter;
++        private @Nullable T result;
++        private @Nullable Throwable failure;
++
++        public Search(final Supplier<T> work) {
++            this.work = work;
++        }
++
++        boolean isDone() {
++            return this.state.get() == DONE;
++        }
++
++        boolean tryRun(final boolean helper) {
++            if (this.state.get() != WAITING || !this.state.compareAndSet(WAITING, RUNNING)) {
++                return false;
++            }
++            final long start = helper ? System.nanoTime() : 0L;
++            try {
++                this.result = this.work.get();
++            } catch (final Throwable e) {
++                this.failure = e;
++            }
++            this.state.set(DONE);
++            final Thread waiter = this.waiter;
++            if (waiter != null) {
++                LockSupport.unpark(waiter);
++            }
++            if (helper) {
++                BY_HELPER.increment();
++                HELPER_NANOS.add(System.nanoTime() - start);
++            }
++            return true;
++        }
++
++        /** Until it is done; does it here if nobody has begun. */
++        public void join() {
++            if (this.isDone() || this.tryRun(false)) {
++                return;
++            }
++            this.waiter = Thread.currentThread();
++            for (int i = 0; !this.isDone(); ++i) {
++                if (i < 200) {
++                    Thread.onSpinWait();
++                } else {
++                    LockSupport.parkNanos(this, 100_000L);
++                }
++            }
++        }
++
++        T result() {
++            if (this.failure instanceof final RuntimeException e) {
++                throw e;
++            }
++            if (this.failure instanceof final Error e) {
++                throw e;
++            }
++            return this.result;
++        }
++    }
++
++    // ---------------------------------------------------------------- the helpers
++
++    public static boolean isHelper() {
++        return Thread.currentThread() instanceof Helper;
++    }
++
++    private static final class Helper extends Thread {
++        volatile boolean idle;
++
++        Helper(final String name) {
++            super(name);
++            this.setDaemon(true);
++        }
++
++        @Override
++        public void run() {
++            while (true) {
++                final int busy = BUSY.get();
++                if (busy < cores && !QUEUE.isEmpty()) {
++                    if (BUSY.compareAndSet(busy, busy + 1)) {
++                        try {
++                            for (Search<?> search = QUEUE.poll(); search != null; search = QUEUE.poll()) {
++                                search.tryRun(true);
++                                if (BUSY.get() > cores) {
++                                    break; // a region began to tick
++                                }
++                            }
++                        } finally {
++                            BUSY.decrementAndGet();
++                        }
++                    }
++                    continue;
++                }
++                if (!QUEUE.isEmpty()) {
++                    final Search<?> first = QUEUE.peek();
++                    if (first != null && first.state.get() != Search.WAITING) {
++                        QUEUE.remove(first); // its region has done it itself
++                        continue;
++                    }
++                    LockSupport.parkNanos(this, 200_000L); // every core ticks
++                    continue;
++                }
++                this.idle = true;
++                if (QUEUE.isEmpty()) {
++                    LockSupport.park(this);
++                }
++                this.idle = false;
++            }
++        }
++    }
++}
+diff --git a/src/main/java/io/papermc/paper/configuration/GlobalConfiguration.java b/src/main/java/io/papermc/paper/configuration/GlobalConfiguration.java
+index 2f32f9eeef9874080826e21c4242ba50da2258fe..3b240364d62e7c903f45ce6f3dad7bf4074d1834 100644
+--- a/src/main/java/io/papermc/paper/configuration/GlobalConfiguration.java
++++ b/src/main/java/io/papermc/paper/configuration/GlobalConfiguration.java
+@@ -475,9 +475,14 @@ public class GlobalConfiguration extends ConfigurationPart {
+             }
+         }
+         // Foliage end - phase E: CPU placement
++        // Foliage start - phase F: parallel path searches
++        @Comment("Experimental: path searches of the mobs of one region on up to three helper threads while a core is free; the mob still gets its path in the same tick. Restart required.")
++        public boolean parallelPathfinding = false;
++        // Foliage end - phase F: parallel path searches
+ 
+         @PostProcess
+         public void postProcess() {
++            io.github.clre20.foliage.compat.ParallelSearch.enabled = this.parallelPathfinding; // Foliage - phase F
+             io.papermc.paper.threadedregions.TickRegions.init(this);
+         }
+     }
+diff --git a/src/main/java/org/bukkit/craftbukkit/CraftServer.java b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
+index 61dc9792801fc2bc2948bf4f3c8cb1f1f2c0db75..0344abd84eeecef13fc29f4af5d5d0441e779791 100644
+--- a/src/main/java/org/bukkit/craftbukkit/CraftServer.java
++++ b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
+@@ -259,7 +259,7 @@ public final class CraftServer implements Server {
+     private final StructureManager structureManager;
+     final DedicatedServer console;
+     private final DedicatedPlayerList playerList;
+-    private final Map<String, World> worlds = new LinkedHashMap<>();
++    private volatile Map<String, World> worlds = new LinkedHashMap<>(); // Foliage - parallel mode: replaced, never changed, other regions read it meanwhile
+     private YamlConfiguration configuration;
+     private YamlConfiguration commandsConfiguration;
+     private final Yaml yaml = new Yaml(new SafeConstructor(new LoaderOptions()));
+@@ -1395,6 +1395,7 @@ public final class CraftServer implements Server {
+             return false;
+         }
+ 
++        io.github.clre20.foliage.compat.ParallelTicks.needWorld(); // Foliage - parallel mode: its regions must not tick while it is closed
+         WorldUnloadEvent event = new WorldUnloadEvent(handle.getWorld());
+         if (!event.callEvent()) {
+             return false;
+@@ -1411,7 +1412,9 @@ public final class CraftServer implements Server {
+             this.getLogger().log(Level.SEVERE, null, ex);
+         }
+ 
+-        this.worlds.remove(world.getName().toLowerCase(Locale.ROOT));
++        final Map<String, World> foliage$worlds = new LinkedHashMap<>(this.worlds); // Foliage - parallel mode
++        foliage$worlds.remove(world.getName().toLowerCase(Locale.ROOT));
++        this.worlds = foliage$worlds;
+         this.console.removeLevel(handle);
+         io.github.clre20.foliage.compat.LightCone.forget(handle); // Foliage - light cone
+         return true;
+@@ -1464,7 +1467,9 @@ public final class CraftServer implements Server {
+             System.out.println("World " + world.key().asString() + " is a duplicate of another world and has been prevented from loading. Please remove or change the duplicated Paper world metadata before loading it again.");
+             return;
+         }
+-        this.worlds.put(world.getName().toLowerCase(Locale.ROOT), world);
++        final Map<String, World> foliage$worlds = new LinkedHashMap<>(this.worlds); // Foliage - parallel mode
++        foliage$worlds.put(world.getName().toLowerCase(Locale.ROOT), world);
++        this.worlds = foliage$worlds;
+     }
+ 
+     @Override

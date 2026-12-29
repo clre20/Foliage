@@ -75,7 +75,7 @@
 +            val manifest = zip.getPath("/META-INF/MANIFEST.MF")
 +            val text = Files.readString(manifest)
 +            check(text.contains("Main-Class: io.papermc.paperclip.Main")) { "Paperclip has another main class" }
-+            Files.writeString(manifest, text.replace("Main-Class: io.papermc.paperclip.Main", "Main-Class: io.github.clre20.foliage.launcher.Main"))
++            Files.writeString(manifest, text.replace("Main-Class: io.papermc.paperclip.Main", "Main-Class: io.github.clre20.foliage.launcher.Main\r\nAdd-Exports: java.base/jdk.internal.vm")) // ParallelSearch
 +        }
 +    }
 +}
