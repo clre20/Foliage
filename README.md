@@ -44,6 +44,20 @@ threaded-regions:
 - `gap-chunks: 8` 等於 Folia 原本的規則。
 - `/foliage` 的「光錐區域」一行顯示留白、區段大小、正在延伸的區段數與最遠延伸距離、最快實體速度、累計延伸／縮回與實際合併／拆開次數。
 
+## CPU 分配（階段 E，只有 Linux）
+容器有 CPU 額度時（翼龍面板的 CPU 限制），所有執行緒合起來用完額度，整個伺服器會被暫停到下一個 0.1 秒週期，遊戲運算也一起停。Foliage 會限制背景工作（插件、Geyser 的執行緒）能同時用的 CPU 數，留下額度給 tick 執行緒。設定在 `config/paper-global.yml`（改完要重開服）：
+```yaml
+threaded-regions:
+  cpu-placement:
+    background-cpus: -1      # 背景工作最多用幾顆 CPU：-1 自動（額度減掉 tick 執行緒的用量，至少一半），0 不限制
+    pin-tick-threads: false  # 每條 tick 執行緒固定在一顆 CPU（最閒的實體核心）；實測沒有可靠的差別，預設關閉
+    avoid-cpus: ""           # 不要用的 CPU，例如 "4,14" 或 "0-3"；忙著處理網路卡中斷的 CPU 會自動避開
+```
+- 沒有 CPU 額度的主機不會限制。網路的執行緒用另外幾顆（額度的一半），不和插件搶。記憶體回收、編譯、區塊的執行緒不受限制，因為遊戲運算或玩家會等它們。背景工作本來就忙不過來時（例如剛開服）會暫時不限制。
+- 選最閒的 CPU，每 5 秒重新量；不用安裝任何東西，系統不允許時什麼都不改。
+- 限制之後，在背景執行緒裡呼叫 `Runtime.availableProcessors()` 會看到限制後的數量（啟動參數有 `-XX:ActiveProcessorCount` 時不變）。
+- `/foliage` 的「CPU 分配」一行顯示背景工作與網路在哪幾顆 CPU、tick 執行緒排隊等 CPU 的比例、額度用光被暫停的比例。
+
 ## 下載與安裝
 1. 到 [Releases](https://github.com/clre20/Foliage/releases) 下載 `Foliage-<Minecraft 版本>-<build>.jar`，例如 `Foliage-26.3-12.jar`。
 2. 取代原本的 Paper jar，啟動參數不變（需要 Java 25）。
@@ -53,7 +67,7 @@ threaded-regions:
 | 指令 | 說明 |
 |---|---|
 | `/version` | 顯示 Foliage 版本，並向 GitHub Releases 比對同一個 Minecraft 版本的最新 build（結果快取 10 分鐘） |
-| `/foliage` | 狀態總覽：模式、可用 CPU（含容器額度）、執行緒數、伺服器 tick 時間、時空（區域）數與每個時空平均人數、體感 TPS（玩家所在區域依人數平均）、卡頓玩家比例（所在區域低於 15 TPS）、第 1／5／10／20 差的區域 TPS，以及光錐區域、CPU 綁定、區域內實體平行的狀態。權限 `foliage.command.status`（預設 OP） |
+| `/foliage` | 狀態總覽：模式、可用 CPU（含容器額度）、執行緒數、伺服器 tick 時間、時空（區域）數與每個時空平均人數、體感 TPS（玩家所在區域依人數平均）、卡頓玩家比例（所在區域低於 15 TPS）、第 1／5／10／20 差的區域 TPS，以及光錐區域、CPU 分配、區域內實體平行的狀態。權限 `foliage.command.status`（預設 OP） |
 | `/foliage threads` | 目前所有執行緒依名稱分組統計（前 20 組） |
 | `/foliage host` | 母機狀態：環境（容器或直接執行）、CPU 型號、CPU 額度、Java 堆積、伺服器實體記憶體與容器上限、母機可用記憶體、每顆 CPU 的忙碌率（量 1 秒） |
 | `/foliage plugins [插件]` | 插件分析（階段 C）：開服後在背景讀每個插件的位元組碼（依 jar 的 SHA-256 快取），每個事件處理各自沿呼叫圖分類成「不需鎖／自己的插件鎖／自己＋被呼叫插件的鎖／全域鎖」並列出原因，插件整體再分成「可平行（已支援 Folia）」「可平行（各自加鎖）」「需排隊（全域鎖）」；平行模式會另外列出全域 tick 裡最花時間的插件定時任務；檔案在 `foliage/analysis/`。`threaded-regions.plugin-locks.enabled: true` 時，事件處理、排程任務、指令，以及伺服器從其他入口呼叫的插件程式碼（插件自訂的實體與 AI 目標、地圖繪製器、對話、點擊回呼、非同步結果的後續動作、地形裝飾）執行時會照分類加鎖（預設關閉；單執行緒模式下不會互搶，只用來量成本） |

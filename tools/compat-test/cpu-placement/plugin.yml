@@ -1,0 +1,4 @@
+name: CpuPlaceT
+version: 1
+main: CpuPlaceT
+api-version: "1.21"
