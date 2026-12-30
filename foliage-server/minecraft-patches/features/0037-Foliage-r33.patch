@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clre20 <167730039+clre20@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 09:38:09 +0800
+Subject: [PATCH] Foliage r33
+
+
+diff --git a/net/minecraft/server/level/ServerEntity.java b/net/minecraft/server/level/ServerEntity.java
+index a2317244b127d3f450cb7fd70c0f1ac9029c4e8e..9a9392bf648557dbc11f7c08d1780980f8cb0e55 100644
+--- a/net/minecraft/server/level/ServerEntity.java
++++ b/net/minecraft/server/level/ServerEntity.java
+@@ -142,6 +142,7 @@ public class ServerEntity {
+                     // Paper start - Rework map holder tracking - tick the frame once, viewers are sent the map's updates from their own tick
+                     data.tickFrame(frame, itemStack);
+                     for (final ServerPlayer player : this.mapFrameViewers) {
++                        if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(player)) continue; // Foliage - left with another region, the tracker is about to drop it
+                         // re-adding existing viewers is a no-op, this subscribes viewers to map data that did not exist when they started tracking the frame
+                         data.addFrameViewer(player, this.entity.getId());
+                     }
+@@ -390,7 +391,7 @@ public class ServerEntity {
+     private void addFrameMapViewer(final ServerPlayer player) {
+         final MapId mapId = this.viewedMapId;
+         final MapItemSavedData data = mapId == null ? null : MapItem.getSavedData(mapId, this.level);
+-        if (data != null) {
++        if (data != null && ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(player)) { // Foliage - else the player left with another region, the tracker is about to drop it
+             data.addFrameViewer(player, this.entity.getId());
+             final Packet<?> packet = data.getUpdatePacket(mapId, player);
+             if (packet != null) {
+@@ -402,6 +403,17 @@ public class ServerEntity {
+     private void removeFrameMapViewer(final ServerPlayer player, final @Nullable MapId mapId) {
+         final MapItemSavedData data = mapId == null ? null : MapItem.getSavedData(mapId, this.level);
+         if (data != null) {
++            // Foliage start - the player was moved away inside the region, which split before the tracker noticed
++            if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(player)) {
++                player.getBukkitEntity().taskScheduler.schedule(p -> {
++                    if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.entity) && this.mapFrameViewers.contains(player) && mapId.equals(this.viewedMapId)) {
++                        return; // back already
++                    }
++                    data.removeFrameViewer(player, this.entity.getId());
++                }, null, 1L);
++                return;
++            }
++            // Foliage end
+             data.removeFrameViewer(player, this.entity.getId());
+         }
+     }
+diff --git a/net/minecraft/world/level/saveddata/maps/MapItemSavedData.java b/net/minecraft/world/level/saveddata/maps/MapItemSavedData.java
+index 8efc014688fed96256ea0328fc33e8059f61876b..e79688093f0696c3808bae0a90529bcbb3fafc00 100644
+--- a/net/minecraft/world/level/saveddata/maps/MapItemSavedData.java
++++ b/net/minecraft/world/level/saveddata/maps/MapItemSavedData.java
+@@ -248,7 +248,8 @@ public class MapItemSavedData extends SavedData {
+     // Called for a map on the player's cursor, which is not ticked, after their inventory and equipment were ticked.
+     // Like vanilla, the player's marker is not shown while the map is only on the cursor, but a carrier stays
+     // subscribed so that moving the map with the cursor does not resend it.
+-    public void tickOnCursor(final Player player) {
++    public synchronized void tickOnCursor(final Player player) { // Folia - make map data thread-safe
++        ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(player, "Ticking map player in incorrect region"); // Folia - region threading
+         final MapItemSavedData.HoldingPlayer holdingPlayer = this.carriedByPlayers.get(player);
+         if (holdingPlayer == null || !holdingPlayer.inInventory || holdingPlayer.inventoryTicked) {
+             // not carried, or a copy in the inventory was ticked and updated the marker

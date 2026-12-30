@@ -1,0 +1,325 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clre20 <167730039+clre20@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 12:00:27 +0800
+Subject: [PATCH] Foliage r39
+
+
+diff --git a/io/papermc/paper/threadedregions/FoliaWatchdogThread.java b/io/papermc/paper/threadedregions/FoliaWatchdogThread.java
+index 3bd757d5a39e2163e5d5b27ec1fcb124b7ad26e1..be64946e558ecb2aeafdca7c8389fbcbf460105a 100644
+--- a/io/papermc/paper/threadedregions/FoliaWatchdogThread.java
++++ b/io/papermc/paper/threadedregions/FoliaWatchdogThread.java
+@@ -23,12 +23,14 @@ public final class FoliaWatchdogThread extends Thread {
+         public final Thread thread;
+ 
+         private long lastPrint;
++        private long foliage$hangStart; // Foliage - without the time the whole process stood still
+ 
+         public RunningTick(final long start, final RegionScheduleHandle handle, final Thread thread) {
+             this.start = start;
+             this.handle = handle;
+             this.thread = thread;
+             this.lastPrint = start;
++            this.foliage$hangStart = start; // Foliage
+         }
+     }
+ 
+@@ -42,13 +44,45 @@ public final class FoliaWatchdogThread extends Thread {
+         });
+     }
+ 
++    // Foliage start - shutdown of a server that hangs
++    /** Age of the oldest tick that still runs. */
++    public long longestNanos() {
++        final long now = System.nanoTime();
++        long longest = 0L;
++        synchronized (this.ticks) {
++            for (final RunningTick tick : this.ticks) {
++                longest = Math.max(longest, now - tick.foliage$hangStart);
++            }
++        }
++        return longest;
++    }
++
++    private static String foliage$name(final RunningTick tick) {
++        return tick.handle instanceof TickRegions.ConcreteRegionTickHandle region
++            ? "世界 '" + region.region.world.getWorld().getName() + "' 區塊 " + region.region.region.getCenterChunk() + " 的區域" : "全域 tick";
++    }
++    // Foliage end - shutdown of a server that hangs
++
+     @Override
+     public void run() {
++        long foliage$last = System.nanoTime(); // Foliage
+         for (;;) {
+             try {
+                 Thread.sleep(1000L);
+             } catch (final InterruptedException ex) {}
+ 
++            // Foliage start - shutdown of a server that hangs: a paused container or a long GC is no hang
++            final long foliage$gap = System.nanoTime() - foliage$last - 3_000_000_000L;
++            if (foliage$gap > 0L) {
++                synchronized (this.ticks) {
++                    for (final RunningTick tick : this.ticks) {
++                        tick.foliage$hangStart = Math.min(System.nanoTime(), tick.foliage$hangStart + foliage$gap);
++                    }
++                }
++            }
++            foliage$last = System.nanoTime();
++            // Foliage end - shutdown of a server that hangs
++
+             if (MinecraftServer.getServer() == null || MinecraftServer.getServer().hasStopped()) {
+                 continue;
+             }
+@@ -64,6 +98,12 @@ public final class FoliaWatchdogThread extends Thread {
+             final long now = System.nanoTime();
+ 
+             for (final RunningTick tick : ticks) {
++                // Foliage start - shutdown of a server that hangs
++                if (io.github.clre20.foliage.compat.HangShutdown.isOver(now - tick.foliage$hangStart)) {
++                    io.github.clre20.foliage.compat.HangShutdown.timeout(foliage$name(tick));
++                    break;
++                }
++                // Foliage end - shutdown of a server that hangs
+                 final long elapsed = now - tick.lastPrint;
+                 // Foliage start - serial mode: Paper's watchdog.early-warning-delay / early-warning-every (10s, then every 5s)
+                 long threshold = TimeUnit.SECONDS.toNanos(5L);
+diff --git a/io/papermc/paper/threadedregions/RegionShutdownThread.java b/io/papermc/paper/threadedregions/RegionShutdownThread.java
+index 68751f44518a9451e1bf87a441926ce61d8c04dd..4023bdd1e770afb223c2784c23b55b4a9301fc0b 100644
+--- a/io/papermc/paper/threadedregions/RegionShutdownThread.java
++++ b/io/papermc/paper/threadedregions/RegionShutdownThread.java
+@@ -20,8 +20,15 @@ public final class RegionShutdownThread extends ca.spottedleaf.moonrise.common.u
+ 
+     ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> shuttingDown;
+ 
++    private final Runnable foliage$step; // Foliage - a step of the shutdown of a server that hangs, see HangShutdown
++
+     public RegionShutdownThread(final String name) {
++        this(name, null);
++    }
++
++    public RegionShutdownThread(final String name, final Runnable step) {
+         super(name);
++        this.foliage$step = step;
+         this.setUncaughtExceptionHandler((thread, thr) -> {
+             LOGGER.error("Error shutting down server", thr);
+         });
+@@ -149,16 +156,59 @@ public final class RegionShutdownThread extends ca.spottedleaf.moonrise.common.u
+         }
+     }
+ 
++    // Foliage start - shutdown of a server that hangs
++    private static List<ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData>> foliage$regions(final ServerLevel world) {
++        final List<ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData>> regions = new ArrayList<>();
++        world.regioniser.computeForAllRegionsUnsynchronised(regions::add);
++        return regions;
++    }
++
++    /** Saves the chunks, entities and level data of a world without closing it. */
++    private static void foliage$saveOpen(final ServerLevel world) {
++        final RegionShutdownThread thread = (RegionShutdownThread)Thread.currentThread();
++        final List<ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData>> regions = foliage$regions(world);
++        for (int i = 0, len = regions.size(); i < len; ++i) {
++            try {
++                thread.shuttingDown = regions.get(i);
++                world.moonrise$getChunkTaskScheduler().chunkHolderManager.saveAllChunksRegionised(true, false, false, true, i == 0, (i + 1) == len, false);
++            } catch (final Throwable thr) {
++                LOGGER.error("Failed to save chunks for region around chunk " + regions.get(i).getCenterChunk() + " in world '" + world.getWorld().getName() + "'", thr);
++            } finally {
++                thread.shuttingDown = null;
++            }
++        }
++        thread.saveLevelData(world);
++    }
++
++    /** Before the plugins are disabled: whatever happens then, nothing goes back further than to this point. */
++    private static void foliage$saveFirst() {
++        final long start = System.nanoTime();
++        for (final ServerLevel world : MinecraftServer.getServer().getAllLevels()) {
++            io.github.clre20.foliage.compat.HangShutdown.save("第一次存檔：世界 " + world.getWorld().getName(), () -> foliage$saveOpen(world));
++        }
++        io.github.clre20.foliage.compat.HangShutdown.save("第一次存檔：玩家與全域資料", () -> {
++            MinecraftServer.getServer().getPlayerList().saveAll();
++            MinecraftServer.getServer().saveGlobalData(true);
++        });
++        LOGGER.info("第一次存檔完成（{} 秒）", String.format(java.util.Locale.ROOT, "%.1f", (System.nanoTime() - start) / 1.0E9));
++    }
++
+     @Override
+     public final void run() {
++        if (this.foliage$step != null) {
++            try {
++                this.foliage$step.run();
++            } catch (final Throwable thr) {
++                LOGGER.error("Error in " + this.getName(), thr);
++            }
++            return;
++        }
+         // await scheduler termination
+-        LOGGER.info("Awaiting scheduler termination for 60s...");
+-        if (TickRegions.getScheduler().halt(true, TimeUnit.SECONDS.toNanos(60L))) {
+-            LOGGER.info("Scheduler halted");
+-        } else {
+-            LOGGER.warn("Scheduler did not terminate within 60s, proceeding with shutdown anyways");
+-            TickRegions.getScheduler().dumpAliveThreadTraces("Did not shut down in time");
++        io.github.clre20.foliage.compat.HangShutdown.awaitTicks();
++        if (io.github.clre20.foliage.compat.HangShutdown.isStuck()) {
++            foliage$saveFirst();
+         }
++        // Foliage end - shutdown of a server that hangs
+ 
+         MinecraftServer.getServer().stopServer(); // stop part 1: most logic, kicking players, plugins, etc
+         // halt all chunk systems first so that any in-progress chunk generation stops
+@@ -171,59 +221,63 @@ public final class RegionShutdownThread extends ca.spottedleaf.moonrise.common.u
+             }
+         }
+         for (final ServerLevel world : MinecraftServer.getServer().getAllLevels()) {
+-            this.haltChunkSystem(world);
++            io.github.clre20.foliage.compat.HangShutdown.save("停止區塊系統：世界 " + world.getWorld().getName(), () -> ((RegionShutdownThread)Thread.currentThread()).haltChunkSystem(world)); // Foliage - shutdown of a server that hangs
+         }
+         LOGGER.info("Halted chunk systems");
+ 
+         LOGGER.info("Finishing pending teleports...");
++        // Foliage start - shutdown of a server that hangs: every part on its own
+         for (final ServerLevel world : MinecraftServer.getServer().getAllLevels()) {
+-            final List<ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData>>
+-                regions = new ArrayList<>();
+-            world.regioniser.computeForAllRegionsUnsynchronised(regions::add);
+-
+-            for (int i = 0, len = regions.size(); i < len; ++i) {
+-                this.finishTeleportations(regions.get(i), world);
+-            }
++            io.github.clre20.foliage.compat.HangShutdown.save("傳送中的實體：世界 " + world.getWorld().getName(), () -> {
++                for (final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> region : foliage$regions(world)) {
++                    ((RegionShutdownThread)Thread.currentThread()).finishTeleportations(region, world);
++                }
++            });
+         }
+         LOGGER.info("Finished pending teleports");
+ 
+         LOGGER.info("Saving all worlds");
+         for (final ServerLevel world : MinecraftServer.getServer().getAllLevels()) {
+-            LOGGER.info("Saving world data for world '" + WorldUtil.getWorldName(world) + "'");
+-
+-            final List<ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData>>
+-                regions = new ArrayList<>();
+-            world.regioniser.computeForAllRegionsUnsynchronised(regions::add);
+-
+-            LOGGER.info("Closing player inventories...");
+-            for (int i = 0, len = regions.size(); i < len; ++i) {
+-                this.closePlayerInventories(regions.get(i));
+-            }
+-            LOGGER.info("Closed player inventories");
+-
+-            LOGGER.info("Saving chunks...");
+-            for (int i = 0, len = regions.size(); i < len; ++i) {
+-                this.saveRegionChunks(regions.get(i), (i + 1) == len);
+-            }
+-            LOGGER.info("Saved chunks");
+-
+-            LOGGER.info("Saving level data...");
+-            this.saveLevelData(world);
+-            LOGGER.info("Saved level data");
+-
+-            LOGGER.info("Saved world data for world '" + WorldUtil.getWorldName(world) + "'");
++            io.github.clre20.foliage.compat.HangShutdown.save("世界 " + world.getWorld().getName(), () -> ((RegionShutdownThread)Thread.currentThread()).foliage$saveWorld(world));
+         }
+         LOGGER.info("Saved all worlds");
+ 
+         LOGGER.info("Saving global world data...");
+-        MinecraftServer.getServer().saveGlobalData(true);
++        io.github.clre20.foliage.compat.HangShutdown.save("全域資料", () -> MinecraftServer.getServer().saveGlobalData(true));
+         LOGGER.info("Saved global world data.");
+         // Note: only save after world data and pending teleportations
+         LOGGER.info("Saving all player data...");
+-        MinecraftServer.getServer().getPlayerList().saveAll();
++        io.github.clre20.foliage.compat.HangShutdown.save("玩家資料", () -> MinecraftServer.getServer().getPlayerList().saveAll());
+         LOGGER.info("Saved all player data");
++        io.github.clre20.foliage.compat.HangShutdown.awaitLate(10);
++        io.github.clre20.foliage.compat.HangShutdown.report();
+ 
+         MinecraftServer.getServer().stopPart2(); // stop part 2: close other resources (io thread, etc)
+         // done, part 2 should call exit()
+     }
+-}
+\ No newline at end of file
++
++    private void foliage$saveWorld(final ServerLevel world) {
++        LOGGER.info("Saving world data for world '" + WorldUtil.getWorldName(world) + "'");
++
++        final List<ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData>> regions = foliage$regions(world);
++
++        LOGGER.info("Closing player inventories...");
++        for (int i = 0, len = regions.size(); i < len; ++i) {
++            this.closePlayerInventories(regions.get(i));
++        }
++        LOGGER.info("Closed player inventories");
++
++        LOGGER.info("Saving chunks...");
++        for (int i = 0, len = regions.size(); i < len; ++i) {
++            this.saveRegionChunks(regions.get(i), (i + 1) == len);
++        }
++        LOGGER.info("Saved chunks");
++
++        LOGGER.info("Saving level data...");
++        this.saveLevelData(world);
++        LOGGER.info("Saved level data");
++
++        LOGGER.info("Saved world data for world '" + WorldUtil.getWorldName(world) + "'");
++    }
++    // Foliage end - shutdown of a server that hangs
++}
+diff --git a/io/papermc/paper/threadedregions/TickRegionScheduler.java b/io/papermc/paper/threadedregions/TickRegionScheduler.java
+index cb115bba63b77e806329409a662bdb496b07b1a2..d401370ea5175dd2cb86f608405e6cce527b77c8 100644
+--- a/io/papermc/paper/threadedregions/TickRegionScheduler.java
++++ b/io/papermc/paper/threadedregions/TickRegionScheduler.java
+@@ -326,6 +326,10 @@ public final class TickRegionScheduler {
+         }
+     }
+ 
++    public void foliage$dumpAliveThreadTraces(final String reason) { // Foliage - shutdown of a server that hangs
++        this.dumpAliveThreadTraces(reason);
++    }
++
+     public void setHasTasks(final RegionScheduleHandle region) {
+         this.scheduler.notifyTasks(region);
+     }
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index ade80995dc669740f0dc3dd8252bbe2d58b6c39e..875a63da93c3ce1b816cb20a8cbc0c655e05caad 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -1074,11 +1074,15 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         Commands.COMMAND_SENDING_POOL.shutdownNow(); // Paper - Perf: Async command map building; Shutdown and don't bother finishing
+         // CraftBukkit start
+         if (this.server != null) {
+-            this.server.spark.disable(); // Paper - spark
++            // Foliage start - shutdown of a server that hangs: no plugin may keep the others from saving
++            io.github.clre20.foliage.compat.HangShutdown.plugin("spark", this.server.spark::disable); // Paper - spark
+             this.server.disablePlugins();
++            io.github.clre20.foliage.compat.HangShutdown.awaitLate(60);
++            // Foliage end - shutdown of a server that hangs
+             this.server.waitForAsyncTasksShutdown(); // Paper - Wait for Async Tasks during shutdown
+         }
+         // CraftBukkit end
++        io.github.clre20.foliage.compat.HangShutdown.save("關閉連線", () -> { // Foliage - shutdown of a server that hangs
+         this.getConnection().stop();
+         this.isSaving = true;
+         if (this.playerList != null) {
+@@ -1087,6 +1091,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             this.playerList.removeAll(this.isRestarting); // Paper
+             this.getConnection().handleAllDisconnections(); // Paper
+         }
++        }); // Foliage - shutdown of a server that hangs
+ 
+         // Folia start - region threading
+         if (true) {
+diff --git a/net/minecraft/server/dedicated/DedicatedServer.java b/net/minecraft/server/dedicated/DedicatedServer.java
+index f14c621f2b98f3cfc7b0bad9bb20691fea66721f..76a5f75341ec23cf8fbf284fc8c0f7525204e1af 100644
+--- a/net/minecraft/server/dedicated/DedicatedServer.java
++++ b/net/minecraft/server/dedicated/DedicatedServer.java
+@@ -536,6 +536,7 @@ public class DedicatedServer extends MinecraftServer implements ServerInterface
+     private static final java.util.concurrent.atomic.AtomicInteger ASYNC_DEBUG_CHUNKS_COUNT = new java.util.concurrent.atomic.AtomicInteger(); // Paper - rewrite chunk system
+ 
+     public void handleConsoleInput(final String msg, final CommandSourceStack source) {
++        if (io.github.clre20.foliage.compat.HangShutdown.stopCommand(msg)) return; // Foliage - shutdown of a server that hangs
+         // Paper start - rewrite chunk system
+         if (msg.equalsIgnoreCase("paper debug chunks --async")) {
+             LOGGER.info("Scheduling async debug chunks");

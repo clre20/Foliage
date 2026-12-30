@@ -1,0 +1,362 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clre20 <167730039+clre20@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 02:47:07 +0800
+Subject: [PATCH] Foliage r37
+
+
+diff --git a/src/main/java/io/github/clre20/foliage/compat/MainThreadCompat.java b/src/main/java/io/github/clre20/foliage/compat/MainThreadCompat.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..1b4016222bf0ffe93b6ba1a838b7abbc08c2694f
+--- /dev/null
++++ b/src/main/java/io/github/clre20/foliage/compat/MainThreadCompat.java
+@@ -0,0 +1,40 @@
++package io.github.clre20.foliage.compat;
++
++import io.papermc.paper.threadedregions.TickRegionScheduler;
++
++/**
++ * Plugins that remember Paper's main thread and compare it with {@code Thread.currentThread()} (Lumine's and lucko's
++ * promises, ProtocolLib). Here the plugin is enabled on one thread and ticked on others, so the comparison always failed:
++ * the plugin took its own sync code for async code, scheduled the work for the next tick and waited for it on the thread
++ * that would have to run it. {@link RegionBridgeTransformer} sends these comparisons here.
++ */
++public final class MainThreadCompat {
++
++    static final String OWNER = "io/github/clre20/foliage/compat/MainThreadCompat";
++
++    private MainThreadCompat() {
++    }
++
++    /** {@code a == b}, but every thread that runs what Paper runs on its main thread is the same one. */
++    public static boolean same(final Object a, final Object b) {
++        return a == b || (SerialMode.ENABLED && a instanceof Thread x && b instanceof Thread y && isMain(x) && isMain(y));
++    }
++
++    /** {@code a.equals(b)} with the same exception for threads. */
++    public static boolean equal(final Object a, final Object b) {
++        return a.equals(b) || same(a, b);
++    }
++
++    private static boolean isMain(final Thread thread) {
++        if (TickRegionScheduler.foliage$isTickRunner(thread)) {
++            return true;
++        }
++        final net.minecraft.server.MinecraftServer server = net.minecraft.server.MinecraftServer.getServer();
++        return server != null && server.getRunningThread() == thread;
++    }
++
++    /** Libraries whose locks and executors compare threads for their own bookkeeping, not to find the main thread. */
++    static boolean applies(final String className) {
++        return !className.contains("com/google/");
++    }
++}
+diff --git a/src/main/java/io/github/clre20/foliage/compat/ParallelTicks.java b/src/main/java/io/github/clre20/foliage/compat/ParallelTicks.java
+index 888ba75d52c40176515619aa389e7d4fbeefe264..dc091aae113b46ce2ca99fdbe0aeae65cf5fad2e 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/ParallelTicks.java
++++ b/src/main/java/io/github/clre20/foliage/compat/ParallelTicks.java
+@@ -72,6 +72,7 @@ public final class ParallelTicks {
+         final ArrayList<Loan> loans = new ArrayList<>(); // loans to give back at the end of a plugin call
+         final ArrayList<ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData>> kept = new ArrayList<>(); // regions a scheduler task touched and is not inside of now
+         final ArrayList<Loan> keptLoans = new ArrayList<>(); // the same for regions on loan
++        boolean overtook; // goes on although something of it is still lent, see goAhead
+         int busy; // > 0 while its region is in the middle of a change that nobody else may see, see beginChange
+         int keepFrame; // PluginLocks depth of the scheduler task that keeps them, 0 = none
+         boolean laneTaken; // by stopWorld, given back by resume
+@@ -415,32 +416,122 @@ public final class ParallelTicks {
+     }
+ 
+     public static void disown(final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> region) {
++        if (state().overtook) {
++            awaitReturned(state());
++        }
+         regionEnded(region);
+         OWNER.remove(region, Thread.currentThread());
+     }
+ 
+     /** Whether {@code holder} is parked until this thread is done (directly or through a chain). Call with WAIT_LOCK held. */
+-    private static boolean waitsOn(Thread holder, final Thread me) {
++    private static boolean waitsOn(final Thread holder, final Thread me) {
++        return waitsOn(holder, me, false);
++    }
++
++    /**
++     * {@code monitors}: only chains that lead through a Java monitor or lock some code outside of this class holds, e.g. the
++     * cache entry of a permission check that a region thread is computing. Slower: asks the JVM who holds it.
++     */
++    private static boolean waitsOn(Thread holder, final Thread me, final boolean monitors) {
++        boolean monitor = false;
+         for (int hop = 0; hop < 32 && holder != null; hop++) {
+             final State s = STATES.get(holder);
+             if (s == null || s.waitingFor == null) {
+-                return false; // running
+-            }
+-            if (s.waitingFor == SAFE_POINT && s.lentTo.isEmpty()) {
+-                return hop == 0; // waits for whoever wants its region
+-            }
+-            if (!s.lentTo.isEmpty()) {
++                if (!monitors) {
++                    return false; // running
++                }
++                holder = lockOwner(holder);
++                monitor = true;
++            } else if (s.waitingFor == SAFE_POINT && s.lentTo.isEmpty()) {
++                return hop == 0 && !monitors; // waits for whoever wants its region
++            } else if (!s.lentTo.isEmpty()) {
+                 holder = s.lentTo.getLast();
+             } else {
+                 holder = s.waitingFor instanceof PluginLocks.OwnedLock lock ? lock.holder() : OWNER.get(s.waitingFor);
+             }
+             if (holder == me) {
+-                return true;
++                return monitor || !monitors;
+             }
+         }
+         return false;
+     }
+ 
++    private static final java.lang.management.ThreadMXBean THREADS_BEAN = java.lang.management.ManagementFactory.getThreadMXBean();
++    private static final long MONITOR_CHECK_NANOS = 2_000_000L;
++    public static final LongAdder MONITOR_CYCLES = new LongAdder();
++
++    /** The region thread holding the Java monitor or lock this thread is blocked on, or null. */
++    private static Thread lockOwner(final Thread blocked) {
++        if (blocked.getState() == Thread.State.RUNNABLE) {
++            return null;
++        }
++        final java.lang.management.ThreadInfo info = THREADS_BEAN.getThreadInfo(blocked.threadId());
++        if (info == null || info.getLockOwnerId() == -1L || info.getLockInfo() == null
++            || info.getLockInfo().getIdentityHashCode() == System.identityHashCode(WAIT_LOCK)) {
++            return null; // the last one: only on its way into this class
++        }
++        final long id = info.getLockOwnerId();
++        for (final Thread thread : STATES.keySet()) {
++            if (thread.threadId() == id) {
++                return thread;
++            }
++        }
++        return null;
++    }
++
++    /**
++     * With WAIT_LOCK held: whether this waiting thread goes ahead because the threads it waits for are blocked on a Java
++     * lock it holds itself. They stand still until it is through, so it may use what they hold, and may go on although
++     * they still have something on loan from it; {@link #awaitReturned} makes up for that as soon as they are free again.
++     */
++    private static boolean goAhead(final State st, final Thread holder, final Thread me) {
++        if (st.lentTo.isEmpty()) {
++            return waitsOn(holder, me, true);
++        }
++        for (int i = 0; i < st.lentTo.size(); i++) {
++            if (!waitsOn(st.lentTo.get(i), me, true)) {
++                return false;
++            }
++        }
++        return true;
++    }
++
++    private static final java.util.concurrent.atomic.AtomicInteger OVERTOOK = new java.util.concurrent.atomic.AtomicInteger();
++
++    private static void overtake(final State st) {
++        if (!st.lentTo.isEmpty() && !st.overtook) {
++            st.overtook = true;
++            OVERTOOK.incrementAndGet();
++        }
++    }
++
++    /** Where a thread that went ahead of its borrowers lets them finish: the end of plugin calls, safe points and the end of the tick. */
++    private static void awaitReturned(final State st) {
++        final Thread me = Thread.currentThread();
++        final Object before = st.waitingFor;
++        long next = System.nanoTime() + MONITOR_CHECK_NANOS;
++        while (true) {
++            synchronized (WAIT_LOCK) {
++                if (st.lentTo.isEmpty()) {
++                    st.waitingFor = before;
++                    st.overtook = false;
++                    OVERTOOK.decrementAndGet();
++                    return;
++                }
++                st.waitingFor = SAFE_POINT;
++                final long now = System.nanoTime();
++                if (stopping || (now > next && goAhead(st, null, me))) { // still blocked on a lock of an outer call: next time
++                    st.waitingFor = before;
++                    return;
++                }
++                if (now > next) {
++                    next = now + MONITOR_CHECK_NANOS;
++                }
++            }
++            LockSupport.parkNanos(20_000L);
++        }
++    }
++
+     /** One step of a wait, with WAIT_LOCK held and nothing lent: borrow from the holder if it is parked on this thread. */
+     private static Loan tryBorrow(final State st, final Thread holder, final Thread me, final int frame) {
+         if (holder == null || !waitsOn(holder, me)) {
+@@ -450,6 +541,10 @@ public final class ParallelTicks {
+         if (lender.busy != 0 && st.busy == 0) {
+             return null; // it borrows from this thread instead, which is parked now too, and goes first
+         }
++        return borrow(st, lender, me, frame);
++    }
++
++    private static Loan borrow(final State st, final State lender, final Thread me, final int frame) {
+         lender.lentTo.add(me);
+         final Object wanted = st.waitingFor;
+         st.waitingFor = null;
+@@ -568,6 +663,9 @@ public final class ParallelTicks {
+         letGo(st); // others may need what this task only keeps for later
+         final long begin = System.nanoTime();
+         final Patience patience = new Patience(bridgeWaitNanos);
++        long check = begin + MONITOR_CHECK_NANOS;
++        boolean ahead = false;
++        int lent = 0;
+         BRIDGE_WAITS.increment();
+         WANTED.compute(region, (k, threads) -> {
+             final Set<Thread> now = threads == null ? ConcurrentHashMap.newKeySet() : threads;
+@@ -578,9 +676,18 @@ public final class ParallelTicks {
+             for (int spin = 0; ; spin++) {
+                 synchronized (WAIT_LOCK) {
+                     st.waitingFor = region;
+-                    if (!st.lentTo.isEmpty()) {
++                    final long now = System.nanoTime();
++                    if (now > check) {
++                        check = now + MONITOR_CHECK_NANOS;
++                        ahead = goAhead(st, OWNER.get(region), me);
++                        lent = st.lentTo.size();
++                    } else if (lent != st.lentTo.size()) {
++                        ahead = false; // lent to one more, which is not blocked
++                    }
++                    if (!st.lentTo.isEmpty() && !ahead) {
+                         patience.restart(); // another thread uses what this one holds: stay parked
+                     } else {
++                        overtake(st);
+                         if (region.tryMarkTicking(() -> false)) {
+                             st.waitingFor = null;
+                             OWNER.put(region, me);
+@@ -592,6 +699,10 @@ public final class ParallelTicks {
+                             return Acquire.GONE;
+                         }
+                         final Thread holder = OWNER.get(region);
++                        if (ahead && holder != null && waitsOn(holder, me, true)) {
++                            MONITOR_CYCLES.increment();
++                            return borrow(st, STATES.get(holder), me, frame);
++                        }
+                         final Loan loan = tryBorrow(st, holder, me, frame);
+                         if (loan != null) {
+                             return loan;
+@@ -642,6 +753,12 @@ public final class ParallelTicks {
+      * plugin's event handler running at this point.
+      */
+     public static void safePoint() {
++        if (OVERTOOK.get() != 0) {
++            final State st = STATES.get(Thread.currentThread());
++            if (st != null && st.overtook && PluginLocks.depth() == 0) {
++                awaitReturned(st);
++            }
++        }
+         if (!WANTED.isEmpty()) {
+             lendAtSafePoint();
+         }
+@@ -822,18 +939,35 @@ public final class ParallelTicks {
+         final State st = state();
+         final Patience patience = new Patience(limitNanos);
+         long begin = System.nanoTime();
++        long check = begin + MONITOR_CHECK_NANOS;
++        boolean ahead = false;
++        int lent = 0;
+         for (int spin = 0; ; spin++) {
+             synchronized (WAIT_LOCK) {
+                 st.waitingFor = lock;
+-                if (!st.lentTo.isEmpty()) {
++                final long now = System.nanoTime();
++                if (now > check) {
++                    check = now + MONITOR_CHECK_NANOS;
++                    ahead = goAhead(st, lock.holder(), me);
++                    lent = st.lentTo.size();
++                } else if (lent != st.lentTo.size()) {
++                    ahead = false; // lent to one more, which is not blocked
++                }
++                if (!st.lentTo.isEmpty() && !ahead) {
+                     patience.restart();
+                     begin = System.nanoTime();
+                 } else {
++                    overtake(st);
+                     if (lock.tryLock()) {
+                         st.waitingFor = null;
+                         return LockResult.LOCKED;
+                     }
+                     final Thread holder = lock.holder();
++                    if (ahead && holder != null && waitsOn(holder, me, true)) {
++                        MONITOR_CYCLES.increment();
++                        borrow(st, STATES.get(holder), me, frame);
++                        return LockResult.BORROWED;
++                    }
+                     if ((lock == LANE || System.nanoTime() - begin > LOCK_BORROW_DELAY_NANOS || lentToMe(holder, me)) && tryBorrow(st, holder, me, frame) != null) {
+                         return LockResult.BORROWED;
+                     }
+@@ -1018,6 +1152,9 @@ public final class ParallelTicks {
+         if (st == null) {
+             return;
+         }
++        if (st.overtook) {
++            awaitReturned(st);
++        }
+         if (st.stopFrame == frame && frame != 0) {
+             resume(st);
+         }
+diff --git a/src/main/java/io/github/clre20/foliage/compat/RegionBridgeTransformer.java b/src/main/java/io/github/clre20/foliage/compat/RegionBridgeTransformer.java
+index a7097331e0fa8d8cc45d9e71125a2c6f78736ca0..75f3ef4519e375303959410debf63bed06a6cbe3 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/RegionBridgeTransformer.java
++++ b/src/main/java/io/github/clre20/foliage/compat/RegionBridgeTransformer.java
+@@ -229,6 +229,8 @@ public final class RegionBridgeTransformer {
+         return null;
+     }
+ 
++    private static final String THREAD_DESC = "Ljava/lang/Thread;";
++    private static final String SAME_DESC = "(Ljava/lang/Object;Ljava/lang/Object;)Z";
+     private static final String IDENTIFYABLE = "Lnet/minecraft/world/level/entity/UniquelyIdentifyable;";
+ 
+     private static final class BridgeClassVisitor extends ClassVisitor {
+@@ -264,10 +266,26 @@ public final class RegionBridgeTransformer {
+             if (this.skip || mv == null) {
+                 return mv;
+             }
++            final boolean threads = MainThreadCompat.applies(this.className);
+             return new MethodVisitor(Opcodes.ASM9, mv) {
++                /** Whether this method has handled a Thread so far, see {@link MainThreadCompat}. */
++                private boolean seesThread = threads && descriptor.contains(THREAD_DESC);
++
++                @Override
++                public void visitJumpInsn(final int opcode, final org.objectweb.asm.Label label) {
++                    if (this.seesThread && (opcode == Opcodes.IF_ACMPEQ || opcode == Opcodes.IF_ACMPNE)) {
++                        super.visitMethodInsn(Opcodes.INVOKESTATIC, MainThreadCompat.OWNER, "same", SAME_DESC, false);
++                        super.visitJumpInsn(opcode == Opcodes.IF_ACMPEQ ? Opcodes.IFNE : Opcodes.IFEQ, label);
++                        BridgeClassVisitor.this.changed = true;
++                        return;
++                    }
++                    super.visitJumpInsn(opcode, label);
++                }
++
+                 // Paper's Level / ServerLevel fields that Folia moved into RegionizedWorldData
+                 @Override
+                 public void visitFieldInsn(final int opcode, final String owner, final String fName, final String fDesc) {
++                    this.seesThread |= threads && fDesc.equals(THREAD_DESC);
+                     if ((opcode == Opcodes.GETFIELD || opcode == Opcodes.PUTFIELD) && LevelFieldCompat.redirects(owner, fName, fDesc)) {
+                         final char t = fDesc.charAt(0);
+                         final String suffix = t == 'Z' ? "Z" : t == 'I' ? "I" : "L";
+@@ -349,6 +367,14 @@ public final class RegionBridgeTransformer {
+ 
+                 @Override
+                 public void visitMethodInsn(final int opcode, final String owner, final String mName, final String mDesc, final boolean itf) {
++                    this.seesThread |= threads && mDesc.endsWith(")" + THREAD_DESC);
++                    // compilers name Object as the owner of thread.equals(...), so this can be any object
++                    if (this.seesThread && opcode == Opcodes.INVOKEVIRTUAL && mName.equals("equals") && mDesc.equals("(Ljava/lang/Object;)Z")
++                        && (owner.equals("java/lang/Object") || owner.equals("java/lang/Thread"))) {
++                        super.visitMethodInsn(Opcodes.INVOKESTATIC, MainThreadCompat.OWNER, "equal", SAME_DESC, false);
++                        BridgeClassVisitor.this.changed = true;
++                        return;
++                    }
+                     if (owner.equals("net/minecraft/world/entity/EntityReference") && mDesc.contains(IDENTIFYABLE)) {
+                         // Folia narrowed the type parameter of EntityReference from UniquelyIdentifyable to Entity
+                         if (mDesc.contains(IDENTIFYABLE + ")")) {

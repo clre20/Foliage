@@ -1,0 +1,8 @@
+name: C37B
+version: "1"
+main: C37B
+api-version: "26.3"
+load: POSTWORLD
+commands:
+  c37b:
+    description: x

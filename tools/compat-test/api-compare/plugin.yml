@@ -1,0 +1,4 @@
+name: Fuzz
+main: Fuzz
+version: "1"
+api-version: "26.1"

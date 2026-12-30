@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clre20 <167730039+clre20@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 10:44:54 +0800
+Subject: [PATCH] Foliage r43
+
+
+diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
+index 391b7891415bfd7dde1d77bc2687416babdc261a..c3d19b1319d590982269f9070a6bd43cc5c9ed5e 100644
+--- a/net/minecraft/server/level/ServerLevel.java
++++ b/net/minecraft/server/level/ServerLevel.java
+@@ -2928,6 +2928,11 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+         boolean updated = this.chunkSource.updateChunkForced(new ChunkPos(chunkX, chunkZ), forced);
+         if (forced && updated) {
+             //this.getChunk(chunkX, chunkZ); // Folia - region threading - we must let the chunk load asynchronously
++            // Foliage start - serial mode: like Paper, the chunk is there when this returns (/forceload add, then /setblock)
++            if (io.github.clre20.foliage.compat.SerialMode.ENABLED && ca.spottedleaf.moonrise.common.util.TickThread.isTickThread()) {
++                this.getChunk(chunkX, chunkZ);
++            }
++            // Foliage end - serial mode
+         }
+ 
+         return updated;
+diff --git a/net/minecraft/world/attribute/EnvironmentAttributeSystem.java b/net/minecraft/world/attribute/EnvironmentAttributeSystem.java
+index 8a02c4e45c896711962a798e77298681241a9e8b..f0ec476c7b880d14e4e3a1fde168503b2c71690c 100644
+--- a/net/minecraft/world/attribute/EnvironmentAttributeSystem.java
++++ b/net/minecraft/world/attribute/EnvironmentAttributeSystem.java
+@@ -105,6 +105,44 @@ public class EnvironmentAttributeSystem implements EnvironmentAttributeReader {
+         );
+     }
+ 
++    // Foliage start - only look up the biome of mobs that can have a spawn cost somewhere
++    private record SpawnCostTypes(int biomes, java.util.@Nullable Set<net.minecraft.world.entity.EntityType<?>> types) {}
++
++    private volatile @Nullable SpawnCostTypes foliage$spawnCostTypes;
++
++    /**
++     * The types with a spawn cost in any biome of the registry (soul sand valley and warped forest have some), or null when
++     * that can't be told in advance.
++     */
++    public java.util.@Nullable Set<net.minecraft.world.entity.EntityType<?>> foliage$spawnCostTypes(final Level level) {
++        final net.minecraft.core.Registry<Biome> biomes = level.registryAccess().lookupOrThrow(Registries.BIOME);
++        SpawnCostTypes known = this.foliage$spawnCostTypes;
++        if (known == null || known.biomes() != biomes.size()) {
++            known = new SpawnCostTypes(biomes.size(), this.foliage$collectSpawnCostTypes(biomes));
++            this.foliage$spawnCostTypes = known;
++        }
++        return known.types();
++    }
++
++    private java.util.@Nullable Set<net.minecraft.world.entity.EntityType<?>> foliage$collectSpawnCostTypes(final net.minecraft.core.Registry<Biome> biomes) {
++        final EnvironmentAttribute<net.minecraft.world.level.biome.MobSpawnSettings> attribute = EnvironmentAttributes.NATURAL_MOB_SPAWNS;
++        final ValueSampler<net.minecraft.world.level.biome.MobSpawnSettings> sampler =
++            (ValueSampler<net.minecraft.world.level.biome.MobSpawnSettings>)this.attributeSamplers.get(attribute);
++        final net.minecraft.world.level.biome.MobSpawnSettings base = sampler == null ? attribute.defaultValue() : sampler.baseValue;
++        final java.util.Set<net.minecraft.world.entity.EntityType<?>> ret = new it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<>(base.allSpawnCosts().keySet());
++        if (sampler != null) {
++            // exactly the layer of addBiomeLayer; anything else (a timeline, for example) could add costs of its own
++            if (sampler.layers.size() > 1 || !sampler.layers.isEmpty() && !(sampler.layers.getFirst() instanceof EnvironmentAttributeLayer.Positional)) {
++                return null;
++            }
++            for (final Biome biome : biomes) {
++                ret.addAll(biome.getAttributes().applyModifier(attribute, base).allSpawnCosts().keySet());
++            }
++        }
++        return ret;
++    }
++    // Foliage end - only look up the biome of mobs that can have a spawn cost somewhere
++
+     // Folia start - region threading
+     // we need to copy the samplers so that the tick caching is not subject to race conditions
+     // global region is here, per region is in RegionizedWorldData
+diff --git a/net/minecraft/world/level/NaturalSpawner.java b/net/minecraft/world/level/NaturalSpawner.java
+index c9217d494c7cafd455c2bb75de1c31f4067be05b..1a62051f4873adf63f410756c3fc8a4802eb720d 100644
+--- a/net/minecraft/world/level/NaturalSpawner.java
++++ b/net/minecraft/world/level/NaturalSpawner.java
+@@ -83,6 +83,7 @@ public final class NaturalSpawner {
+         Iterable<Entity> entities = level.getCurrentWorldData().getLoadedEntities(); // Folia - region threading
+         PotentialCalculator spawnPotential = new PotentialCalculator();
+         Object2IntOpenHashMap<MobCategory> mobCounts = new Object2IntOpenHashMap<>();
++        final java.util.Set<EntityType<?>> foliage$costTypes = level.environmentAttributes().foliage$spawnCostTypes(level); // Foliage - only look up the biome of mobs that can have a spawn cost
+ 
+         for (Entity entity : entities) {
+             if (!(entity instanceof Mob mob && (mob.isPersistenceRequired() || mob.requiresCustomPersistence()))) {
+@@ -97,11 +98,13 @@ public final class NaturalSpawner {
+                     // Paper end - Only count natural spawns
+                     BlockPos pos = entity.blockPosition();
+                     chunkGetter.query(ChunkPos.pack(pos), chunk -> {
++                        if (foliage$costTypes == null || foliage$costTypes.contains(entity.getType())) { // Foliage - only look up the biome of mobs that can have a spawn cost
+                         MobSpawnSettings naturalMobSpawns = level.environmentAttributes().getValue(EnvironmentAttributes.NATURAL_MOB_SPAWNS, pos);
+                         MobSpawnSettings.MobSpawnCost mobSpawnCost = naturalMobSpawns.getMobSpawnCost(entity.getType());
+                         if (mobSpawnCost != null) {
+                             spawnPotential.addCharge(entity.blockPosition(), mobSpawnCost.charge());
+                         }
++                        } // Foliage
+ 
+                         if (localMobCapCalculator != null && entity instanceof Mob) { // Paper - Optional per player mob spawns
+                             localMobCapCalculator.addMob(chunk.getPos(), category);

@@ -1,0 +1,7 @@
+{
+  "name": "foliage-bedrock-test",
+  "private": true,
+  "dependencies": {
+    "bedrock-protocol": "3.62.0"
+  }
+}

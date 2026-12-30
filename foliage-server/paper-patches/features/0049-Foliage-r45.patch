@@ -1,0 +1,708 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clre20 <167730039+clre20@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 17:08:33 +0800
+Subject: [PATCH] Foliage r45
+
+
+diff --git a/src/main/java/io/github/clre20/foliage/compat/CpuPlacement.java b/src/main/java/io/github/clre20/foliage/compat/CpuPlacement.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..8b216c53c6c4f5c88eeb8a36c19ef43b1869c352
+--- /dev/null
++++ b/src/main/java/io/github/clre20/foliage/compat/CpuPlacement.java
+@@ -0,0 +1,666 @@
++package io.github.clre20.foliage.compat;
++
++import com.mojang.logging.LogUtils;
++import io.github.clre20.foliage.launcher.HostInfo;
++import java.io.IOException;
++import java.lang.foreign.Arena;
++import java.lang.foreign.FunctionDescriptor;
++import java.lang.foreign.Linker;
++import java.lang.foreign.MemorySegment;
++import java.lang.foreign.SymbolLookup;
++import java.lang.foreign.ValueLayout;
++import java.lang.invoke.MethodHandle;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.DirectoryStream;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.BitSet;
++import java.util.HashMap;
++import java.util.HashSet;
++import java.util.List;
++import java.util.Locale;
++import java.util.Map;
++import java.util.Set;
++import java.util.stream.Collectors;
++import org.slf4j.Logger;
++
++/**
++ * Which CPUs the threads of the server run on (phase E). Linux only ({@code sched_setaffinity} through the foreign
++ * function API, nothing to install); anywhere else, or when the container does not allow it, nothing is changed and
++ * /foliage says why. Two independent parts:
++ * <ul>
++ *     <li>Background limit: a container with a CPU quota is stopped completely, tick threads included, for the rest of a
++ *     0.1 second period as soon as all its threads together have used the quota up. Measured on a busy server that was
++ *     most of the time tick threads spent waiting for a CPU. So everything that no tick thread and no player waits
++ *     for (plugin threads, Geyser) shares as many CPUs as the quota has left over after the tick threads,
++ *     and cannot use it up in a burst; the network threads share others.
++ *     Only with a quota that is smaller than the number of CPUs.</li>
++ *     <li>Pinning: every tick thread on a CPU of its own, the least busy physical cores, never two on one physical
++ *     core.</li>
++ * </ul>
++ * Neither uses the CPUs that handle the interrupts of the network card. Everything is measured again all the time,
++ * because the machine is shared.
++ */
++public final class CpuPlacement {
++
++    private static final Logger LOGGER = LogUtils.getClassLogger();
++    private static final int MASK_BYTES = 128; // 1024 CPUs, what the C library uses
++    private static final long SAMPLE_MILLIS = 5_000L;
++    /** A thread moves when another core was this much less busy (share of one CPU) ... */
++    private static final double MOVE_GAIN = 0.25;
++    /** ... this many samples in a row. */
++    private static final int MOVE_AFTER = 3;
++    /** Share of a CPU's time spent on interrupts from which on it is avoided, if it is also far above the usual CPU here. */
++    private static final double INTERRUPT_SHARE = 0.01;
++    /** A group that needs more than this share of its CPUs gets all of them ... */
++    private static final double GROUP_FULL = 0.6;
++    /** ... for this long. */
++    private static final long GROUP_FREE_NANOS = 30_000_000_000L;
++    /** How often (once a second) the name of a new thread is read: until it runs for the first time it has the name of the thread that made it. */
++    private static final int NAME_CHECKS = 30;
++    /** The background limit follows the use of the tick threads slowly: weight of a new sample. */
++    private static final double SMOOTH = 0.4;
++
++    /** Pin the tick threads. Configured before they start, like the rest. */
++    public static volatile boolean pinTickThreads;
++    /** CPUs for everything that is not a tick thread: 0 = no limit, -1 = automatic. */
++    public static volatile int backgroundCpus;
++    /** CPUs never to use, on top of what is found automatically. */
++    public static volatile BitSet avoid = new BitSet();
++
++    private static final List<Pin> PINS = new ArrayList<>(); // guarded by itself
++    private static volatile String status = "未啟用";
++
++    private static MethodHandle setAffinity;
++    private static MethodHandle getAffinity;
++
++    /** A tick thread. */
++    private static final class Pin {
++        final int tid;
++        int cpu = -1;
++        int better; // samples in a row in which another core was clearly less busy
++        long run;
++        long wait;
++
++        Pin(final int tid) {
++            this.tid = tid;
++        }
++    }
++
++    /** Threads that share a few CPUs. */
++    private static final class Group {
++        BitSet cpus = new BitSet(); // empty = no limit
++        int better; // samples in a row in which other cores were clearly less busy
++        double use; // cores, last sample
++    }
++
++    /** Any other thread. */
++    private static final class Other {
++        Group group; // null = no limit
++        int checks;
++        long run = -1L;
++        BitSet cpus; // what it was given
++    }
++
++    // only the placement thread uses these
++    private final double quota;
++    private final BitSet allowed;
++    private final int[][] cores; // allowed CPUs of every physical core
++    private final Map<Integer, BitSet> placed = new HashMap<>(); // tick thread -> CPUs it was given
++    private final Map<Integer, Other> others = new HashMap<>();
++    private long[][] last;
++    private long lastNanos;
++    private long[] lastGroup;
++    private double tickWant = -1.0;
++    private final Group background = new Group();
++    private final Group network = new Group();
++    private long freeUntil = System.nanoTime();
++    private int moves;
++
++    private CpuPlacement(final double quota, final BitSet allowed) {
++        this.quota = quota;
++        this.allowed = allowed;
++        this.cores = cores(allowed);
++    }
++
++    private boolean limitedByQuota() {
++        return this.quota > 0.0 && this.quota < this.allowed.cardinality();
++    }
++
++    /** From a tick thread, when it starts. */
++    public static void registerTickThread() {
++        if (!isLinux()) {
++            return;
++        }
++        try {
++            final String self = Files.readSymbolicLink(Path.of("/proc/thread-self")).toString(); // <pid>/task/<tid>
++            synchronized (PINS) {
++                PINS.add(new Pin(Integer.parseInt(self.substring(self.lastIndexOf('/') + 1))));
++            }
++        } catch (final IOException | RuntimeException e) {
++            LOGGER.debug("No thread id for {}", Thread.currentThread().getName(), e);
++        }
++    }
++
++    /** Once, after the configuration is read. */
++    public static void start() {
++        if (!enabled()) {
++            return;
++        }
++        final Thread thread = new Thread(CpuPlacement::run, "Foliage CPU placement");
++        thread.setDaemon(true);
++        thread.start();
++    }
++
++    public static boolean enabled() {
++        return pinTickThreads || backgroundCpus != 0;
++    }
++
++    /** One line for /foliage. */
++    public static String status() {
++        return status;
++    }
++
++    private static boolean isLinux() {
++        return System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("linux");
++    }
++
++    // ---------------------------------------------------------------- the placement thread
++
++    private static void run() {
++        final CpuPlacement placement;
++        try {
++            if (!isLinux()) {
++                status = "不支援（只有 Linux 可以）";
++                return;
++            }
++            link();
++            placement = new CpuPlacement(HostInfo.cpu().quota(), affinity(0));
++            if (backgroundCpus < 0 && !pinTickThreads && !placement.limitedByQuota()) {
++                status = "不需要（沒有比 CPU 數少的額度）";
++                return;
++            }
++            if (!setAffinity(0, placement.allowed)) {
++                status = "無法使用（系統不允許）";
++                return;
++            }
++        } catch (final Throwable e) {
++            status = "無法使用（系統不允許）";
++            LOGGER.warn("Choosing CPUs is not possible here", e);
++            return;
++        }
++        try {
++            while (true) {
++                if (!placement.sample()) {
++                    status = "無法使用（讀不到 CPU 使用率）";
++                    placement.release();
++                    return;
++                }
++                for (int i = 0; i < SAMPLE_MILLIS / 1000L; ++i) {
++                    placement.apply(); // new threads start with the CPUs of the thread that made them
++                    Thread.sleep(1000L);
++                }
++            }
++        } catch (final InterruptedException e) {
++            // nobody does this
++        } catch (final Throwable e) {
++            status = "已停用（發生錯誤，見後台）";
++            LOGGER.error("Choosing CPUs stopped", e);
++            placement.release();
++        }
++    }
++
++    /** Measures since the call before and decides. */
++    private boolean sample() {
++        final long[][] now = stat();
++        if (now == null || now.length < this.allowed.length()) { // some containers show only a part of the CPUs, under other numbers
++            return false;
++        }
++        final long nanos = System.nanoTime();
++        final long[] group = group();
++        final List<Pin> pins;
++        synchronized (PINS) {
++            PINS.removeIf(pin -> !Files.exists(Path.of("/proc/self/task/" + pin.tid)));
++            pins = new ArrayList<>(PINS);
++        }
++        long run = 0L;
++        long wait = 0L;
++        final double period = nanos - this.lastNanos;
++        final double[] own = new double[now.length]; // what the pinned threads use of their CPU
++        for (final Pin pin : pins) {
++            final long[] sched = schedstat(pin.tid);
++            if (pin.run != 0L && sched[0] >= pin.run) {
++                run += sched[0] - pin.run;
++                wait += Math.max(0L, sched[1] - pin.wait);
++                if (pin.cpu >= 0) {
++                    own[pin.cpu] = (sched[0] - pin.run) / period;
++                }
++            }
++            pin.run = sched[0];
++            pin.wait = sched[1];
++        }
++        if (this.last != null && this.last.length == now.length && !pins.isEmpty()) {
++            final double used = run / period;
++            final double wanted = (run + wait) / period; // with the quota used up they get less than they need
++            this.tickWant = this.tickWant < 0.0 ? wanted : this.tickWant + (wanted - this.tickWant) * SMOOTH;
++            this.measure(period);
++            for (final Group shared : List.of(this.background, this.network)) {
++                for (int cpu = shared.cpus.nextSetBit(0); cpu >= 0; cpu = shared.cpus.nextSetBit(cpu + 1)) {
++                    own[cpu] += shared.use / shared.cpus.cardinality();
++                }
++            }
++            this.decide(pins, now, own);
++            this.report(pins, run, wait, group);
++        }
++        this.last = now;
++        this.lastNanos = nanos;
++        this.lastGroup = group;
++        return true;
++    }
++
++    /** Cores that both groups used since the call before. */
++    private void measure(final double period) {
++        this.background.use = 0.0;
++        this.network.use = 0.0;
++        for (final Map.Entry<Integer, Other> e : this.others.entrySet()) {
++            final Other other = e.getValue();
++            if (other.group != null) {
++                final long run = schedstat(e.getKey())[0];
++                other.group.use += other.run < 0L ? 0.0 : Math.max(0L, run - other.run) / period;
++                other.run = run;
++            }
++        }
++    }
++
++    private void decide(final List<Pin> pins, final long[][] now, final double[] own) {
++        final double[] interrupts = new double[now.length]; // share since the machine started: the same CPUs all the time
++        // how busy others keep every CPU: what the server uses there itself is not a reason to leave
++        final double[] busy = new double[now.length];
++        for (int i = 0; i < now.length; ++i) {
++            final double total = Math.max(1.0, now[i][0] - this.last[i][0]);
++            busy[i] = Math.clamp((now[i][1] - this.last[i][1]) / total - own[i], 0.0, 1.0);
++            interrupts[i] = now[i][2] / Math.max(1.0, now[i][0]);
++        }
++        final double[] sorted = interrupts.clone();
++        Arrays.sort(sorted);
++        final double manyInterrupts = Math.max(INTERRUPT_SHARE, 5.0 * sorted[sorted.length / 2]);
++
++        final double[] score = new double[this.cores.length];
++        final int[] cpuOf = new int[this.cores.length]; // the better CPU of the core
++        int usable = 0;
++        for (int c = 0; c < score.length; ++c) {
++            double sum = 0.0;
++            double best = Double.MAX_VALUE;
++            boolean skip = false;
++            for (final int cpu : this.cores[c]) {
++                sum += busy[cpu];
++                skip |= avoid.get(cpu) || interrupts[cpu] >= manyInterrupts;
++                if (busy[cpu] < best) {
++                    best = busy[cpu];
++                    cpuOf[c] = cpu;
++                }
++            }
++            score[c] = skip ? Double.MAX_VALUE : (best + sum) / 2.0; // the own CPU counts most, its sibling shares the core
++            usable += skip ? 0 : 1;
++        }
++        final boolean[] taken = new boolean[score.length];
++        if (pinTickThreads && usable > pins.size()) { // otherwise nothing to choose from: the system does it better
++            this.pin(pins, score, cpuOf, taken);
++        }
++        this.chooseGroups(score, cpuOf, taken, usable);
++    }
++
++    private void pin(final List<Pin> pins, final double[] score, final int[] cpuOf, final boolean[] taken) {
++        for (final Pin pin : pins) {
++            if (pin.cpu >= 0) {
++                taken[this.coreOf(pin.cpu)] = true;
++            }
++        }
++        for (final Pin pin : pins) {
++            final int best = best(score, taken);
++            if (best < 0) {
++                continue;
++            }
++            if (pin.cpu >= 0) {
++                final int current = this.coreOf(pin.cpu);
++                pin.better = score[current] - score[best] > MOVE_GAIN ? pin.better + 1 : 0;
++                if (pin.better < MOVE_AFTER) {
++                    continue;
++                }
++                taken[current] = false;
++                ++this.moves;
++            }
++            pin.cpu = cpuOf[best];
++            pin.better = 0;
++            taken[best] = true;
++        }
++    }
++
++    private void chooseGroups(final double[] score, final int[] cpuOf, final boolean[] taken, final int usable) {
++        int count = backgroundCpus;
++        int networkCount = 0;
++        if (this.limitedByQuota()) {
++            networkCount = (int) Math.ceil(this.quota * 0.5);
++        }
++        if (count < 0) {
++            if (!this.limitedByQuota()) {
++                return; // never stopped by a quota
++            }
++            final double free = this.quota - this.tickWant;
++            final int now = this.background.cpus.cardinality();
++            count = now != 0 && Math.abs(free - now) < 0.75 ? now : (int) Math.round(free); // not back and forth
++            count = Math.clamp(count, (int) Math.ceil(this.quota * 0.5), (int) Math.ceil(this.quota));
++            final long nanos = System.nanoTime();
++            if (this.background.use > count * GROUP_FULL || this.network.use > networkCount * GROUP_FULL) { // after a start: squeezed together it would only take longer
++                this.freeUntil = nanos + GROUP_FREE_NANOS;
++            }
++            if (this.freeUntil - nanos > 0L) {
++                count = 0;
++            }
++        }
++        if (usable < count + networkCount) {
++            networkCount = 0;
++        }
++        if (usable < count) {
++            count = 0;
++        }
++        this.choose(this.background, count, score, cpuOf, taken);
++        this.choose(this.network, count == 0 ? 0 : networkCount, score, cpuOf, taken); // never the same CPUs: a tick thread waits for the network when a player logs in
++    }
++
++    private void choose(final Group group, final int count, final double[] score, final int[] cpuOf, final boolean[] taken) {
++        final boolean[] used = taken.clone();
++        final BitSet choice = new BitSet();
++        double sum = 0.0;
++        for (int i = 0; i < count; ++i) {
++            final int best = best(score, used);
++            if (best < 0) {
++                break; // the pinned threads have the other cores
++            }
++            used[best] = true;
++            sum += score[best];
++            choice.set(cpuOf[best]);
++        }
++        boolean keep = !choice.isEmpty() && group.cpus.cardinality() == choice.cardinality();
++        if (keep) {
++            boolean gone = false;
++            double current = 0.0;
++            for (int cpu = group.cpus.nextSetBit(0); cpu >= 0; cpu = group.cpus.nextSetBit(cpu + 1)) {
++                final int core = this.coreOf(cpu);
++                gone |= taken[core]; // somebody else has it now
++                current += Math.min(1.0, score[core]);
++            }
++            group.better = (current - sum) / choice.cardinality() > MOVE_GAIN ? group.better + 1 : 0;
++            keep = !gone && group.better < MOVE_AFTER;
++            if (!keep) {
++                ++this.moves;
++            }
++        }
++        if (!keep) {
++            group.better = 0;
++            group.cpus = choice;
++        }
++        for (int cpu = group.cpus.nextSetBit(0); cpu >= 0; cpu = group.cpus.nextSetBit(cpu + 1)) {
++            taken[this.coreOf(cpu)] = true;
++        }
++    }
++
++    private static int best(final double[] score, final boolean[] taken) {
++        int best = -1;
++        for (int c = 0; c < score.length; ++c) {
++            if (!taken[c] && score[c] != Double.MAX_VALUE && (best < 0 || score[c] < score[best])) {
++                best = c;
++            }
++        }
++        return best;
++    }
++
++    private int coreOf(final int cpu) {
++        for (int c = 0; c < this.cores.length; ++c) {
++            for (final int other : this.cores[c]) {
++                if (other == cpu) {
++                    return c;
++                }
++            }
++        }
++        throw new IllegalStateException("CPU " + cpu);
++    }
++
++    /** Gives every thread the CPUs decided on; only threads whose CPUs change cost a system call. */
++    private void apply() throws Throwable {
++        final Map<Integer, BitSet> ticks = new HashMap<>();
++        synchronized (PINS) {
++            for (final Pin pin : PINS) {
++                BitSet cpus = this.allowed;
++                if (pin.cpu >= 0) {
++                    cpus = new BitSet();
++                    cpus.set(pin.cpu);
++                }
++                ticks.put(pin.tid, cpus);
++            }
++        }
++        if (ticks.isEmpty()) {
++            return;
++        }
++        final Set<Integer> present = new HashSet<>();
++        try (DirectoryStream<Path> tasks = Files.newDirectoryStream(Path.of("/proc/self/task"))) {
++            for (final Path task : tasks) {
++                present.add(Integer.parseInt(task.getFileName().toString()));
++            }
++        }
++        this.placed.keySet().retainAll(present);
++        this.others.keySet().retainAll(present);
++        for (final Integer tid : present) {
++            BitSet cpus = ticks.get(tid);
++            if (cpus != null) {
++                this.others.remove(tid);
++                if (!cpus.equals(this.placed.put(tid, cpus))) {
++                    setAffinity(tid, cpus); // fails only if the thread has just ended
++                }
++                continue;
++            }
++            final Other other = this.others.computeIfAbsent(tid, key -> new Other());
++            if (other.checks < NAME_CHECKS) {
++                ++other.checks;
++                other.group = this.groupOf(tid);
++            }
++            cpus = other.group == null || other.group.cpus.isEmpty() ? this.allowed : other.group.cpus;
++            if (!cpus.equals(other.cpus)) {
++                setAffinity(tid, cpus);
++                other.cpus = cpus;
++            }
++        }
++    }
++
++    /**
++     * No limit for what tick threads and players wait for: garbage collection, the compiler (everything is slow until it
++     * is done), chunk workers and chunk files.
++     */
++    private static final List<String> UNLIMITED = List.of("GC Thread", "C1 ", "C2 ", "VM Thread", "ZWorker", "ShenGC", "Foliage Common", "Paper I/O Worke");
++
++    private Group groupOf(final int tid) {
++        final String name = read("/proc/self/task/" + tid + "/comm"); // the first 15 characters
++        if (name == null || UNLIMITED.stream().anyMatch(name::startsWith)) {
++            return null;
++        }
++        return name.startsWith("Netty ") ? this.network : this.background;
++    }
++
++    private void release() {
++        this.background.cpus = new BitSet();
++        this.network.cpus = new BitSet();
++        synchronized (PINS) {
++            for (final Pin pin : PINS) {
++                pin.cpu = -1;
++            }
++        }
++        try {
++            this.apply();
++        } catch (final Throwable e) {
++            LOGGER.warn("Could not give the threads all CPUs back", e);
++        }
++    }
++
++    private void report(final List<Pin> pins, final long run, final long wait, final long[] group) {
++        final StringBuilder out = new StringBuilder();
++        if (!this.background.cpus.isEmpty()) {
++            out.append("背景工作在 CPU ").append(list(this.background.cpus));
++            if (!this.network.cpus.isEmpty()) {
++                out.append("，網路在 CPU ").append(list(this.network.cpus));
++            }
++        } else if (backgroundCpus < 0 && this.freeUntil - System.nanoTime() > 0L) {
++            out.append("背景工作暫時不限制（正忙，用 ").append(String.format(Locale.ROOT, "%.1f", this.background.use + this.network.use)).append(" 核）");
++        } else if (backgroundCpus != 0) {
++            out.append(backgroundCpus < 0 ? "背景工作不限制（沒有 CPU 額度）" : "背景工作不限制（CPU 不夠分）");
++        }
++        if (pinTickThreads) {
++            final BitSet cpus = new BitSet();
++            for (final Pin pin : pins) {
++                if (pin.cpu >= 0) {
++                    cpus.set(pin.cpu);
++                }
++            }
++            out.append(out.isEmpty() ? "" : "｜").append(cpus.isEmpty() ? "tick 執行緒不綁定（CPU 不夠分）" : "tick 執行緒綁在 CPU " + list(cpus));
++        }
++        out.append(out.isEmpty() ? "" : "｜").append("換過 ").append(this.moves).append(" 次");
++        if (run + wait > 0L) {
++            out.append("｜tick 執行緒排隊等 CPU ").append(Math.round(wait * 100.0 / (run + wait))).append('%');
++        }
++        if (group != null && this.lastGroup != null && group[1] > this.lastGroup[1]) {
++            out.append("｜額度用光被暫停 ").append(Math.round((group[2] - this.lastGroup[2]) * 100.0 / (group[1] - this.lastGroup[1]))).append('%');
++        }
++        status = out.toString();
++    }
++
++    private static String list(final BitSet cpus) {
++        return cpus.stream().mapToObj(Integer::toString).collect(Collectors.joining("、"));
++    }
++
++    // ---------------------------------------------------------------- the system
++
++    private static void link() {
++        final Linker linker = Linker.nativeLinker();
++        final SymbolLookup lookup = linker.defaultLookup();
++        final FunctionDescriptor type = FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS);
++        setAffinity = linker.downcallHandle(lookup.findOrThrow("sched_setaffinity"), type);
++        getAffinity = linker.downcallHandle(lookup.findOrThrow("sched_getaffinity"), type);
++    }
++
++    private static boolean setAffinity(final int tid, final BitSet cpus) throws Throwable {
++        try (Arena arena = Arena.ofConfined()) {
++            final MemorySegment mask = arena.allocate(MASK_BYTES, 8);
++            MemorySegment.copy(MemorySegment.ofArray(cpus.toByteArray()), 0L, mask, 0L, Math.min(MASK_BYTES, cpus.toByteArray().length));
++            return (int) setAffinity.invokeExact(tid, (long) MASK_BYTES, mask) == 0;
++        }
++    }
++
++    /** Empty if the thread is gone. 0 is the current thread. */
++    private static BitSet affinity(final int tid) throws Throwable {
++        try (Arena arena = Arena.ofConfined()) {
++            final MemorySegment mask = arena.allocate(MASK_BYTES, 8);
++            return (int) getAffinity.invokeExact(tid, (long) MASK_BYTES, mask) < 0 ? new BitSet() : BitSet.valueOf(mask.toArray(ValueLayout.JAVA_BYTE));
++        }
++    }
++
++    private static int[][] cores(final BitSet allowed) {
++        final List<int[]> out = new ArrayList<>();
++        final BitSet seen = new BitSet();
++        for (int cpu = allowed.nextSetBit(0); cpu >= 0; cpu = allowed.nextSetBit(cpu + 1)) {
++            if (seen.get(cpu)) {
++                continue;
++            }
++            final BitSet siblings = parse(read("/sys/devices/system/cpu/cpu" + cpu + "/topology/thread_siblings_list"));
++            siblings.set(cpu);
++            siblings.and(allowed);
++            seen.or(siblings);
++            out.add(siblings.stream().toArray());
++        }
++        return out.toArray(new int[0][]);
++    }
++
++    /** "0-3,8" */
++    public static BitSet parse(final String list) {
++        final BitSet out = new BitSet();
++        for (final String part : list == null ? new String[0] : list.split(",")) {
++            final String[] range = part.strip().split("-");
++            try {
++                final int from = Integer.parseInt(range[0].strip());
++                final int to = Integer.parseInt(range[range.length - 1].strip());
++                if (from >= 0 && from <= to && to < MASK_BYTES * 8) {
++                    out.set(from, to + 1);
++                }
++            } catch (final NumberFormatException ignored) {
++            }
++        }
++        return out;
++    }
++
++    /** {total, busy, interrupts} per CPU number since boot; null where it cannot be read. */
++    private static long[][] stat() {
++        final String stat = read("/proc/stat");
++        if (stat == null) {
++            return null;
++        }
++        long[][] rows = new long[0][];
++        for (final String line : stat.split("\n")) {
++            if (!line.startsWith("cpu") || line.startsWith("cpu ")) {
++                continue;
++            }
++            final String[] f = line.split("\\s+");
++            final int cpu = Integer.parseInt(f[0].substring(3));
++            long total = 0L;
++            for (int i = 1; i < Math.min(f.length, 9); ++i) { // guest time is part of user time already
++                total += Long.parseLong(f[i]);
++            }
++            final int old = rows.length;
++            if (cpu >= old) {
++                rows = Arrays.copyOf(rows, cpu + 1);
++                for (int i = old; i <= cpu; ++i) {
++                    rows[i] = new long[3]; // offline CPUs have no line
++                }
++            }
++            rows[cpu] = new long[] {total, total - Long.parseLong(f[4]) - Long.parseLong(f[5]), Long.parseLong(f[6]) + Long.parseLong(f[7])};
++        }
++        return rows.length == 0 ? null : rows;
++    }
++
++    /** {CPU time in microseconds, quota periods, periods in which the quota was used up} of the container; null without cgroup v2. */
++    private static long[] group() {
++        final String stat = read("/sys/fs/cgroup/cpu.stat");
++        if (stat == null) {
++            return null;
++        }
++        final long[] out = new long[3];
++        for (final String line : stat.split("\n")) {
++            final String[] f = line.split(" ");
++            switch (f[0]) {
++                case "usage_usec" -> out[0] = Long.parseLong(f[1]);
++                case "nr_periods" -> out[1] = Long.parseLong(f[1]);
++                case "nr_throttled" -> out[2] = Long.parseLong(f[1]);
++                default -> {
++                }
++            }
++        }
++        return out;
++    }
++
++    /** {time on a CPU, time waiting for one} in nanoseconds. */
++    private static long[] schedstat(final int tid) {
++        final String line = read("/proc/self/task/" + tid + "/schedstat");
++        if (line == null) {
++            return new long[2];
++        }
++        final String[] f = line.strip().split("\\s+");
++        return f.length < 2 ? new long[2] : new long[] {Long.parseLong(f[0]), Long.parseLong(f[1])};
++    }
++
++    private static String read(final String file) {
++        try {
++            return Files.readString(Path.of(file), StandardCharsets.ISO_8859_1);
++        } catch (final IOException e) {
++            return null;
++        }
++    }
++}
+diff --git a/src/main/java/io/papermc/paper/configuration/GlobalConfiguration.java b/src/main/java/io/papermc/paper/configuration/GlobalConfiguration.java
+index 00aac2c0325a76ee59d48aeb04f710080d75289d..2f32f9eeef9874080826e21c4242ba50da2258fe 100644
+--- a/src/main/java/io/papermc/paper/configuration/GlobalConfiguration.java
++++ b/src/main/java/io/papermc/paper/configuration/GlobalConfiguration.java
+@@ -456,6 +456,25 @@ public class GlobalConfiguration extends ConfigurationPart {
+             }
+         }
+         // Foliage end - phase C: parallel regions
++        // Foliage start - phase E: CPU placement
++        public CpuPlacement cpuPlacement;
++
++        public class CpuPlacement extends ConfigurationPart {
++            @Comment("In a container with a CPU quota: how many CPUs everything that no tick thread and no player waits for shares (plugin threads, Geyser; not chunk workers, compiler and garbage collector; the network threads get CPUs of their own), so a burst of background work cannot use the quota up and stop the whole server. -1 = automatic (what the tick threads leave over), 0 = no limit. Linux only. Restart required.")
++            public int backgroundCpus = -1;
++            @Comment("Keep every region tick thread on a CPU of its own: the least busy physical cores. Linux only. Restart required.")
++            public boolean pinTickThreads = false;
++            @Comment("CPUs neither of the two may use, for example \"4,14\" or \"0-3\"; CPUs that handle the interrupts of the network card are found automatically")
++            public String avoidCpus = "";
++
++            @PostProcess
++            public void postProcess() {
++                io.github.clre20.foliage.compat.CpuPlacement.avoid = io.github.clre20.foliage.compat.CpuPlacement.parse(this.avoidCpus);
++                io.github.clre20.foliage.compat.CpuPlacement.backgroundCpus = Math.max(-1, this.backgroundCpus);
++                io.github.clre20.foliage.compat.CpuPlacement.pinTickThreads = this.pinTickThreads;
++            }
++        }
++        // Foliage end - phase E: CPU placement
+ 
+         @PostProcess
+         public void postProcess() {

@@ -1,0 +1,18 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clre20 <167730039+clre20@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 19:29:45 +0800
+Subject: [PATCH] Parallel efficiency in foliage plugins
+
+
+diff --git a/io/papermc/paper/threadedregions/commands/CommandFoliage.java b/io/papermc/paper/threadedregions/commands/CommandFoliage.java
+index 4bfcf41311402fbb9e02176901c05bc0be1fa722..2280b9e4f2d5da664c2b6201f3c85ad3cf5b0733 100644
+--- a/io/papermc/paper/threadedregions/commands/CommandFoliage.java
++++ b/io/papermc/paper/threadedregions/commands/CommandFoliage.java
+@@ -333,6 +333,7 @@ public final class CommandFoliage extends Command {
+                     + io.github.clre20.foliage.compat.ParallelTicks.BORROWS.sum() + "｜逾時 " + io.github.clre20.foliage.compat.ParallelTicks.TIMEOUTS.sum()
+                     + "｜停世界 " + io.github.clre20.foliage.compat.ParallelTicks.STOPS.sum() + " 次 " + String.format(Locale.ROOT, "%.1f", io.github.clre20.foliage.compat.ParallelTicks.STOP_NANOS.sum() / 1.0e6)
+                     + " ms｜閘門等待 " + String.format(Locale.ROOT, "%.1f", io.github.clre20.foliage.compat.ParallelTicks.GATE_WAIT_NANOS.sum() / 1.0e6) + " ms")));
++                out.append(line("平行效率：", info(io.github.clre20.foliage.compat.ParallelTicks.report(false))));
+             }
+             // Foliage end - parallel mode
+         } else {

@@ -1,0 +1,152 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clre20 <167730039+clre20@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 11:16:21 +0800
+Subject: [PATCH] Plugin analyzer: snapshot reads, platform classes, service
+ providers
+
+
+diff --git a/src/main/java/io/github/clre20/foliage/compat/PluginAnalyzer.java b/src/main/java/io/github/clre20/foliage/compat/PluginAnalyzer.java
+index 5200a268c65cd3d5d7971e0caa671e83c9e6865c..c3efcfa1aee708a69188f254863a69eda5426af5 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/PluginAnalyzer.java
++++ b/src/main/java/io/github/clre20/foliage/compat/PluginAnalyzer.java
+@@ -46,7 +46,7 @@ import org.slf4j.Logger;
+ public final class PluginAnalyzer {
+ 
+     private static final Logger LOGGER = LogUtils.getClassLogger();
+-    private static final int FORMAT = 2;
++    private static final int FORMAT = 3;
+     public static final Path DIR = Path.of("foliage", "analysis");
+ 
+     public enum Kind {
+@@ -299,6 +299,8 @@ public final class PluginAnalyzer {
+             }
+         }
+         owners.keySet().removeAll(shared);
++        // a library bundled unrelocated in one jar but also on the server classpath is loaded from the server
++        owners.keySet().removeIf(PluginAnalyzer::isPlatformClass);
+         return owners;
+     }
+ 
+@@ -340,10 +342,16 @@ public final class PluginAnalyzer {
+         write(out, r);
+     }
+ 
++    /**
++     * Calls that walk region-owned data of the whole world (entity and chunk lists): these need the global lock.
++     * getOnlinePlayers / getWorlds / World.getPlayers / getOfflinePlayers are thread-safe snapshots (Folia allows them
++     * on every thread), so they no longer force the global lock; touching the players they return from another region
++     * goes through the region bridges like any other cross-region entity access.
++     */
+     private static final Set<String> GLOBAL_METHODS = Set.of(
+-        "getOnlinePlayers", "getWorlds", "getOfflinePlayers", "getEntities", "getLivingEntities", "getEntitiesByClass",
+-        "getEntitiesByClasses", "getLoadedChunks", "getPlayers"
++        "getEntities", "getLivingEntities", "getEntitiesByClass", "getEntitiesByClasses", "getLoadedChunks"
+     );
++    private static final Set<String> SNAPSHOT_METHODS = Set.of("getOnlinePlayers", "getWorlds", "getOfflinePlayers", "getPlayers");
+     private static final Set<String> GLOBAL_OWNERS = Set.of(
+         "org/bukkit/Bukkit", "org/bukkit/Server", "org/bukkit/World", "org/bukkit/RegionAccessor"
+     );
+@@ -364,6 +372,7 @@ public final class PluginAnalyzer {
+         final List<String[]> calls = new ArrayList<>(); // {owner, name, desc}
+         String global; // first global call (e.g. "Bukkit.getOnlinePlayers"), null if none
+         String internal; // first server-internal class used, null if none
++        String snapshot; // first snapshot read (e.g. "Bukkit.getOnlinePlayers"), null if none
+         final TreeSet<String> foreign = new TreeSet<>(); // other plugins whose classes are called
+         final Set<String> foreignClasses = new java.util.HashSet<>(); // those classes (internal names)
+     }
+@@ -459,6 +468,10 @@ public final class PluginAnalyzer {
+                             if (info.global == null) {
+                                 info.global = simple(mOwner) + "." + mName;
+                             }
++                        } else if (GLOBAL_OWNERS.contains(mOwner) && SNAPSHOT_METHODS.contains(mName)) {
++                            if (info.snapshot == null) {
++                                info.snapshot = simple(mOwner) + "." + mName;
++                            }
+                         } else if (CROSS_OWNERS.contains(mOwner) && CROSS_METHODS.contains(mName)) {
+                             r.crossPluginCalls++;
+                             add(r.crossExamples, simple(mOwner) + "." + mName);
+@@ -531,6 +544,7 @@ public final class PluginAnalyzer {
+             seen.add(root);
+             String global = null;
+             String internal = null;
++            String snapshot = null;
+             boolean capped = false;
+             final Set<String> foreignClasses = new java.util.HashSet<>();
+             while (!queue.isEmpty()) {
+@@ -544,6 +558,9 @@ public final class PluginAnalyzer {
+                 if (internal == null && m.internal != null) {
+                     internal = m.internal;
+                 }
++                if (snapshot == null && m.snapshot != null) {
++                    snapshot = m.snapshot;
++                }
+                 out.plugins.addAll(m.foreign);
+                 foreignClasses.addAll(m.foreignClasses);
+                 for (final String[] c : m.calls) {
+@@ -563,29 +580,26 @@ public final class PluginAnalyzer {
+                 }
+             }
+             out.plugins.remove(self);
+-            String service = null;
++            // Interfaces of another plugin (Vault's Economy, LuckPerms' API): the code that runs belongs to the plugins
++            // that registered a provider for it, or to the interface's own plugin when nobody registered one.
+             for (final String fc : foreignClasses) {
+                 if (FOREIGN_TYPES.isInterface(classOwners.get(fc), fc)) {
+-                    service = classOwners.get(fc) + " 的 " + simple(fc);
+-                    break;
++                    out.plugins.addAll(serviceProviders(fc));
+                 }
+             }
++            out.plugins.remove(self);
+             if (capped) {
+                 out.plan = Plan.GLOBAL;
+                 out.reason = "呼叫範圍超過 " + MAX_REACH + " 個方法";
+             } else if (global != null || internal != null) {
+                 out.plan = Plan.GLOBAL;
+                 out.reason = global != null ? "走訪整台伺服器（" + global + "）" : "使用伺服器內部（" + internal + "）";
+-            } else if (service != null) {
+-                // e.g. Vault's Economy: the implementation lives in whichever plugin registered the service
+-                out.plan = Plan.GLOBAL;
+-                out.reason = "呼叫其他插件的介面（" + service + "，實作可能在別的插件）";
+             } else if (!out.plugins.isEmpty()) {
+                 out.plan = Plan.MULTI;
+-                out.reason = "呼叫其他插件（" + String.join("、", out.plugins) + "）";
++                out.reason = "呼叫其他插件（" + String.join("、", out.plugins) + "）" + (snapshot != null ? "；讀取 " + snapshot : "");
+             } else {
+                 out.plan = Plan.PLUGIN;
+-                out.reason = "只動到自己的狀態與事件本身";
++                out.reason = snapshot != null ? "只動到自己的狀態；讀取 " + snapshot + "（執行緒安全快照）" : "只動到自己的狀態與事件本身";
+             }
+             byKey.put(out.listener + "#" + out.method + h[2], out);
+         }
+@@ -593,6 +607,30 @@ public final class PluginAnalyzer {
+         r.handlers.addAll(byKey.values());
+     }
+ 
++    /** Plugins that registered a provider for the service interface (internal name), by the ServicesManager. */
++    private static Set<String> serviceProviders(final String internalName) {
++        final String binary = internalName.replace('/', '.');
++        final Set<String> out = new TreeSet<>();
++        try {
++            for (final Class<?> service : org.bukkit.Bukkit.getServicesManager().getKnownServices()) {
++                if (!service.getName().equals(binary)) {
++                    continue;
++                }
++                for (final org.bukkit.plugin.RegisteredServiceProvider<?> rsp : org.bukkit.Bukkit.getServicesManager().getRegistrations(service)) {
++                    out.add(rsp.getPlugin().getName());
++                }
++            }
++        } catch (final RuntimeException ignored) {
++            // services changing while we read them: keep what we have
++        }
++        return out;
++    }
++
++    /** Classes the server itself provides (Adventure, Guava, Gson, ...) win over copies inside plugin jars. */
++    private static boolean isPlatformClass(final String internalName) {
++        return PluginAnalyzer.class.getClassLoader().getResource(internalName + ".class") != null;
++    }
++
+     /** Reads class headers of other plugins' jars on demand (is a referenced type an interface?). */
+     private static final class ForeignTypes {
+         final Map<String, Path> jars = new java.util.HashMap<>();

@@ -1,0 +1,74 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clre20 <167730039+clre20@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 10:44:57 +0800
+Subject: [PATCH] Foliage r43
+
+
+diff --git a/src/main/java/io/github/clre20/foliage/compat/ParallelTicks.java b/src/main/java/io/github/clre20/foliage/compat/ParallelTicks.java
+index bfd6ca0d4f2a05526721732c4d97c5e92ac79231..1c896f9e83d9959d555e58f7ab09d1ea414513b2 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/ParallelTicks.java
++++ b/src/main/java/io/github/clre20/foliage/compat/ParallelTicks.java
+@@ -981,7 +981,24 @@ public final class ParallelTicks {
+ 
+     enum LockResult { LOCKED, BORROWED, TIMEOUT }
+ 
+-    private static final long LOCK_BORROW_DELAY_NANOS = 500_000L;
++    /**
++     * How long the holder gets to go on first. Only time in which this thread itself kept running counts (at most
++     * {@link #LOCK_STEP_NANOS} per look): with a CPU quota all threads stand still for tens of milliseconds, and the
++     * holder has to get its turn after that too.
++     */
++    private static final long LOCK_BORROW_DELAY_NANOS = 2_000_000L;
++    private static final long LOCK_STEP_NANOS = 100_000L;
++    /**
++     * The same when nothing keeps the holder from borrowing from this thread: it goes on as soon as it gets a processor.
++     * Running ahead of it would show this plugin a call of its own in the middle of another one, which Paper never does.
++     */
++    private static final long LOCK_GO_FIRST_NANOS = 50_000_000L;
++
++    /** Nothing of the thread is lent, so it goes on when it gets what it waits for. Call with WAIT_LOCK held. */
++    private static boolean isFree(final Thread holder) {
++        final State s = holder == null ? null : STATES.get(holder);
++        return s != null && s.lentTo.isEmpty();
++    }
+ 
+     /** Already parked for this thread (it holds a loan of it): it cannot go on by itself, so no use in giving it time. */
+     private static boolean lentToMe(final Thread holder, final Thread me) {
+@@ -1012,14 +1029,17 @@ public final class ParallelTicks {
+         final Thread me = Thread.currentThread();
+         final State st = state();
+         final Patience patience = new Patience(limitNanos);
+-        long begin = System.nanoTime();
+-        long check = begin + MONITOR_CHECK_NANOS;
++        long waited = 0L; // see LOCK_BORROW_DELAY_NANOS
++        long last = System.nanoTime();
++        long check = last + MONITOR_CHECK_NANOS;
+         boolean ahead = false;
+         int lent = 0;
+         for (int spin = 0; ; spin++) {
+             synchronized (WAIT_LOCK) {
+                 st.waitingFor = lock;
+                 final long now = System.nanoTime();
++                waited += Math.min(now - last, LOCK_STEP_NANOS);
++                last = now;
+                 if (now > check) {
+                     check = now + MONITOR_CHECK_NANOS;
+                     ahead = goAhead(st, lock.holder(), me);
+@@ -1029,7 +1049,7 @@ public final class ParallelTicks {
+                 }
+                 if (!st.lentTo.isEmpty() && !ahead) {
+                     patience.restart();
+-                    begin = System.nanoTime();
++                    waited = 0L;
+                 } else {
+                     overtake(st);
+                     if (lock.tryLock()) {
+@@ -1042,7 +1062,7 @@ public final class ParallelTicks {
+                         borrow(st, STATES.get(holder), me, frame);
+                         return LockResult.BORROWED;
+                     }
+-                    if ((lock == LANE || System.nanoTime() - begin > LOCK_BORROW_DELAY_NANOS || lentToMe(holder, me)) && tryBorrow(st, holder, me, frame) != null) {
++                    if ((lock == LANE || waited > (st.busy == 0 && isFree(holder) ? LOCK_GO_FIRST_NANOS : LOCK_BORROW_DELAY_NANOS) || lentToMe(holder, me)) && tryBorrow(st, holder, me, frame) != null) {
+                         return LockResult.BORROWED;
+                     }
+                     if (patience.over(holder)) {

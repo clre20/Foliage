@@ -1,0 +1,5 @@
+name: Farm
+version: 1
+main: f.Farm
+api-version: "26.1"
+softdepend: [Slimefun]

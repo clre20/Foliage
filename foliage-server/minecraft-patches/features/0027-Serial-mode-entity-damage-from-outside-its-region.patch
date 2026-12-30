@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clre20 <167730039+clre20@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 11:21:38 +0800
+Subject: [PATCH] Serial mode entity damage from outside its region
+
+
+diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
+index a1989abd596401caa7e91735c6849e55dd02e60e..3c7fcb35713897e48d33052b598b2710eeb24fe1 100644
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -2553,6 +2553,19 @@ public abstract class Entity
+ 
+     @Deprecated
+     public final boolean hurtOrSimulate(final DamageSource source, final float damage) {
++        // Foliage start - serial mode: plugin NMS code (MythicMobs' damage mechanic) calls this from scheduler tasks on the
++        // global tick or from another region; run the damage inside the entity's region, like Paper's main thread
++        if (this.level instanceof ServerLevel serverLevel && io.github.clre20.foliage.compat.SerialMode.ENABLED) {
++            final Object foliage$token = io.github.clre20.foliage.compat.RegionContext.enterIfForeign(serverLevel, this.chunkPosition().x(), this.chunkPosition().z());
++            if (foliage$token != null) {
++                try {
++                    return this.hurtServer(serverLevel, source, damage);
++                } finally {
++                    io.github.clre20.foliage.compat.RegionContext.exit(foliage$token);
++                }
++            }
++        }
++        // Foliage end - serial mode
+         return this.level instanceof ServerLevel serverLevel ? this.hurtServer(serverLevel, source, damage) : this.hurtClient(source);
+     }
+ 

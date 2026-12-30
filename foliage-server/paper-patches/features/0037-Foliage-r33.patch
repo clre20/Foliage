@@ -1,0 +1,109 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clre20 <167730039+clre20@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 10:28:57 +0800
+Subject: [PATCH] Foliage r33
+
+
+diff --git a/src/main/java/io/github/clre20/foliage/compat/RegionBridgeTransformer.java b/src/main/java/io/github/clre20/foliage/compat/RegionBridgeTransformer.java
+index 92b08617fa693436632c3b2257df5a7fb984d47f..a1664dc95a1a3172930859a2eaf3286cb1b4bd71 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/RegionBridgeTransformer.java
++++ b/src/main/java/io/github/clre20/foliage/compat/RegionBridgeTransformer.java
+@@ -141,7 +141,11 @@ public final class RegionBridgeTransformer {
+         return -1;
+     }
+ 
+-    private record Call(int opcode, String owner, String name, String desc, boolean itf) {
++    /** {@code receiver}: type of the bridge's first parameter, the owner unless a method reference captured a subtype. */
++    private record Call(int opcode, String owner, String name, String desc, boolean itf, String receiver) {
++        Call(final int opcode, final String owner, final String name, final String desc, final boolean itf) {
++            this(opcode, owner, name, desc, itf, owner);
++        }
+     }
+ 
+     private record Bridge(String name, Call call, Kind kind, int argIndex) {
+@@ -279,7 +283,7 @@ public final class RegionBridgeTransformer {
+                     if (bootstrap.getOwner().equals("java/lang/invoke/LambdaMetafactory")) {
+                         for (int i = 0; i < args.length; i++) {
+                             if (args[i] instanceof org.objectweb.asm.Handle handle) {
+-                                final org.objectweb.asm.Handle bridged = this.bridgeHandle(handle);
++                                final org.objectweb.asm.Handle bridged = this.bridgeHandle(handle, iDesc);
+                                 if (bridged != null) {
+                                     args[i] = bridged;
+                                     BridgeClassVisitor.this.changed = true;
+@@ -290,8 +294,12 @@ public final class RegionBridgeTransformer {
+                     super.visitInvokeDynamicInsn(iName, iDesc, bootstrap, args);
+                 }
+ 
+-                /** The bridge of the referenced method as a static handle, which takes the object as its first argument; null if it needs none. */
+-                private org.objectweb.asm.Handle bridgeHandle(final org.objectweb.asm.Handle handle) {
++                /**
++                 * The bridge of the referenced method as a static handle, which takes the object as its first argument; null if it needs none.
++                 * Of {@code player::closeInventory} the object is captured, and for a static method LambdaMetafactory wants exactly
++                 * the captured type (Player) as parameter, not the interface that declares the method (HumanEntity).
++                 */
++                private org.objectweb.asm.Handle bridgeHandle(final org.objectweb.asm.Handle handle, final String captured) {
+                     final int opcode = handle.getTag() == Opcodes.H_INVOKEINTERFACE ? Opcodes.INVOKEINTERFACE
+                         : handle.getTag() == Opcodes.H_INVOKEVIRTUAL ? Opcodes.INVOKEVIRTUAL : 0;
+                     if (opcode == 0 || handle.getOwner().startsWith("[")) {
+@@ -305,7 +313,8 @@ public final class RegionBridgeTransformer {
+                     if (kind == null) {
+                         return null;
+                     }
+-                    final Bridge bridge = BridgeClassVisitor.this.bridgeFor(new Call(opcode, handle.getOwner(), handle.getName(), handle.getDesc(), handle.isInterface()), kind);
++                    final Bridge bridge = BridgeClassVisitor.this.bridgeFor(new Call(opcode, handle.getOwner(), handle.getName(), handle.getDesc(), handle.isInterface(),
++                        captured.startsWith("(L") ? Type.getArgumentTypes(captured)[0].getInternalName() : handle.getOwner()), kind);
+                     return bridge == null ? null : new org.objectweb.asm.Handle(Opcodes.H_INVOKESTATIC, BridgeClassVisitor.this.className, bridge.name(),
+                         bridgeDesc(bridge.call()), BridgeClassVisitor.this.isInterface);
+                 }
+@@ -554,7 +563,7 @@ public final class RegionBridgeTransformer {
+         if (call.opcode() == Opcodes.INVOKESTATIC) {
+             return call.desc();
+         }
+-        return "(L" + call.owner() + ";" + call.desc().substring(1);
++        return "(L" + call.receiver() + ";" + call.desc().substring(1);
+     }
+ 
+     private static Object frameType(final Type t) {
+diff --git a/src/main/java/org/bukkit/craftbukkit/block/CraftBlock.java b/src/main/java/org/bukkit/craftbukkit/block/CraftBlock.java
+index 8edc34bbad5285d4e8d65af4dcd36ce17efb70b0..b8dd8947f0e5abf72290202fa7d79cff1052bd85 100644
+--- a/src/main/java/org/bukkit/craftbukkit/block/CraftBlock.java
++++ b/src/main/java/org/bukkit/craftbukkit/block/CraftBlock.java
+@@ -91,6 +91,14 @@ public class CraftBlock implements Block {
+                     return serverWorld.isInValidBounds(this.position) ? foliageChunk.getBlockState(this.position) : net.minecraft.world.level.block.Blocks.VOID_AIR.defaultBlockState();
+                 }
+             }
++            // like on Paper an async task that reads an unloaded block waits until the server has loaded the chunk
++            if (io.github.clre20.foliage.compat.SerialMode.ENABLED && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThread()
++                && !ca.spottedleaf.moonrise.common.util.TickThread.isShutdownThread() && serverWorld.isInValidBounds(this.position)) {
++                final net.minecraft.world.level.block.state.BlockState state = this.foliage$loadAndRead(serverWorld);
++                if (state != null) {
++                    return state;
++                }
++            }
+             // Foliage end - serial mode
+             ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(serverWorld, this.position, "Cannot read world asynchronously");
+         }
+@@ -98,6 +106,23 @@ public class CraftBlock implements Block {
+         return this.level.getBlockState(this.position);
+     }
+ 
++    // Foliage start - serial mode
++    private net.minecraft.world.level.block.state.@org.jspecify.annotations.Nullable BlockState foliage$loadAndRead(final ServerLevel world) {
++        final java.util.concurrent.CompletableFuture<net.minecraft.world.level.block.state.BlockState> read = new java.util.concurrent.CompletableFuture<>();
++        ca.spottedleaf.moonrise.common.PlatformHooks.get().scheduleChunkLoad(world, this.position.getX() >> 4, this.position.getZ() >> 4, true,
++            net.minecraft.world.level.chunk.status.ChunkStatus.FULL, true, ca.spottedleaf.concurrentutil.util.Priority.BLOCKING,
++            chunk -> read.complete(chunk == null ? null : chunk.getBlockState(this.position)));
++        try {
++            return read.get(10, java.util.concurrent.TimeUnit.SECONDS); // not forever: the server may be stopping
++        } catch (final InterruptedException ex) {
++            Thread.currentThread().interrupt();
++            return null;
++        } catch (final java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException ex) {
++            return null;
++        }
++    }
++    // Foliage end - serial mode
++
+     public BlockPos getPosition() {
+         return this.position;
+     }

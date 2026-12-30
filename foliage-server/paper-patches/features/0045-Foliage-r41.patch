@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clre20 <167730039+clre20@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 02:37:10 +0800
+Subject: [PATCH] Foliage r41
+
+
+diff --git a/src/main/java/io/github/clre20/foliage/compat/ParallelTicks.java b/src/main/java/io/github/clre20/foliage/compat/ParallelTicks.java
+index b91094c54de5f8fd82a3749df8fbb85bec8bbeac..bfd6ca0d4f2a05526721732c4d97c5e92ac79231 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/ParallelTicks.java
++++ b/src/main/java/io/github/clre20/foliage/compat/ParallelTicks.java
+@@ -57,13 +57,15 @@ public final class ParallelTicks {
+     private static final AtomicBoolean TIMEOUT_WARNED = new AtomicBoolean();
+ 
+     /**
+-     * Read: every tick. Write: the global tick while it needs the server to itself. Not a ReentrantReadWriteLock: that one
+-     * clears a ThreadLocal at every unlock, which walks over whatever dead entries plugins and the server left in the
+-     * table of the thread, and by looking at them keeps the garbage collector from clearing them. After half a day of
+-     * that a tick lost 3 ms here.
++     * One permit: every tick. All permits: the global tick while it needs the server to itself. Fair, so that busy regions
++     * cannot keep the global tick waiting (a StampedLock lets readers pass a waiting writer: 15 s at a time with 30
++     * players joining). Not a ReentrantReadWriteLock: that one clears a ThreadLocal at every unlock, which walks over
++     * whatever dead entries plugins and the server left in the table of the thread, and by looking at them keeps the
++     * garbage collector from clearing them. After half a day of that a tick lost 3 ms here.
+      */
+-    private static final java.util.concurrent.locks.StampedLock GATE = new java.util.concurrent.locks.StampedLock();
+-    private static volatile Thread gateOwner; // who has the write lock
++    private static final int GATE_ALL = 1 << 20;
++    private static final java.util.concurrent.Semaphore GATE = new java.util.concurrent.Semaphore(GATE_ALL, true);
++    private static volatile Thread gateOwner; // who has all permits
+     private static final Map<Object, Thread> OWNER = new ConcurrentHashMap<>();
+     private static final Map<Thread, State> STATES = new ConcurrentHashMap<>();
+ 
+@@ -151,7 +153,7 @@ public final class ParallelTicks {
+ 
+     public static void enterTick(final boolean global) {
+         final long start = System.nanoTime();
+-        GATE.readLock();
++        GATE.acquireUninterruptibly();
+         if (global) {
+             takeLane();
+             PluginLocks.globalFrame(true);
+@@ -172,7 +174,7 @@ public final class ParallelTicks {
+                 LOGGER.info("平行模式（近 {} 分鐘）：{}", REPORT_NANOS / 60_000_000_000L, report(true));
+             }
+         }
+-        GATE.tryUnlockRead();
++        GATE.release();
+     }
+ 
+     /** Held by the global tick, and by whoever stops the world. */
+@@ -256,8 +258,8 @@ public final class ParallelTicks {
+         endFrame(1);
+         PluginLocks.globalFrame(false);
+         dropLane();
+-        GATE.tryUnlockRead();
+-        final long stamp = GATE.writeLock();
++        GATE.release();
++        GATE.acquireUninterruptibly(GATE_ALL);
+         gateOwner = Thread.currentThread();
+         final long start = System.nanoTime();
+         try {
+@@ -268,7 +270,7 @@ public final class ParallelTicks {
+             HELD_NANOS.add(end - start);
+             HELD_BY.computeIfAbsent(what, k -> new LongAdder()).increment();
+             gateOwner = null;
+-            GATE.tryConvertToReadLock(stamp); // always succeeds with a write lock
++            GATE.release(GATE_ALL - 1);
+             takeLane();
+             PluginLocks.globalFrame(true);
+         }

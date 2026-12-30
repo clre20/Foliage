@@ -1,0 +1,372 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clre20 <167730039+clre20@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 11:36:25 +0800
+Subject: [PATCH] Foliage r42
+
+
+diff --git a/src/main/java/io/github/clre20/foliage/compat/LightCone.java b/src/main/java/io/github/clre20/foliage/compat/LightCone.java
+index f4aebd928f7dd624850fd71e1a59c69260895c99..c031bd2a6ee58315ee49d53299c87cd9384765a9 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/LightCone.java
++++ b/src/main/java/io/github/clre20/foliage/compat/LightCone.java
+@@ -236,6 +236,9 @@ public final class LightCone {
+         if (owned && (SEARCHES.isEmpty() || !isWide(box))) {
+             return false;
+         }
++        if (!owned && SerialMode.ENABLED && !TickThread.isTickThread()) {
++            return false; // async plugin code (player.getTargetEntity): Paper lets it read
++        }
+         final int shift = world.regioniser.sectionChunkShift;
+         final int chunkX = net.minecraft.util.Mth.floor((box.minX + box.maxX) * 0.5) >> 4;
+         final int chunkZ = net.minecraft.util.Mth.floor((box.minZ + box.maxZ) * 0.5) >> 4;
+diff --git a/src/main/java/io/github/clre20/foliage/compat/RegionContext.java b/src/main/java/io/github/clre20/foliage/compat/RegionContext.java
+index 99a828ea4198838692e1c10dcec1a90de4cbe27e..06b798ff1add1a9c208b252991101b48ec0f39e1 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/RegionContext.java
++++ b/src/main/java/io/github/clre20/foliage/compat/RegionContext.java
+@@ -493,6 +493,23 @@ public final class RegionContext {
+         return true;
+     }
+ 
++    /** Whether this is a thread of a plugin's own, or of an async task. Many methods of the API have no check for that on Paper. */
++    public static boolean offTick() {
++        return SerialMode.ENABLED && !TickThread.isTickThread();
++    }
++
++    /**
++     * An async thread changes something at {@code pos} (sign.update() in an async task). Paper just does it on that thread;
++     * here the region does it with its next tick. False on tick threads, where the caller goes on by itself.
++     */
++    public static boolean later(final net.minecraft.world.level.Level world, final net.minecraft.core.BlockPos pos, final Runnable run) {
++        if (!offTick() || !(world instanceof ServerLevel level)) {
++            return false;
++        }
++        io.papermc.paper.threadedregions.RegionizedServer.getInstance().taskQueue.queueTickTaskQueue(level, pos.getX() >> 4, pos.getZ() >> 4, run);
++        return true;
++    }
++
+     /** Whether plugin code is running (or the global tick), not the server's own work in a region tick. */
+     public static boolean inPluginCall() {
+         return PluginLocks.depth() != 0;
+diff --git a/src/main/java/org/bukkit/craftbukkit/CraftServer.java b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
+index 54599594e2abc173ce9c566ce9d35a8bed05f5aa..8947310eefe0d7b0c1368c4f8c8b71905c1c188d 100644
+--- a/src/main/java/org/bukkit/craftbukkit/CraftServer.java
++++ b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
+@@ -2790,6 +2790,11 @@ public final class CraftServer implements Server {
+                 task = io.papermc.paper.threadedregions.TickRegionScheduler.getCurrentRegion().getData().getRegionSchedulingHandle();
+             }
+         }
++        // Foliage start - serial mode: Paper answers on every thread (plugins ask in async tasks); outside of a region it is the global tick
++        if (task == null && io.github.clre20.foliage.compat.SerialMode.ENABLED) {
++            task = io.papermc.paper.threadedregions.RegionizedServer.getGlobalTickData();
++        }
++        // Foliage end - serial mode
+         if (!(task instanceof io.papermc.paper.threadedregions.TickRegionScheduler.RegionScheduleHandle tickHandle)) {
+             throw new UnsupportedOperationException("Not on any region");
+         }
+@@ -2863,6 +2868,11 @@ public final class CraftServer implements Server {
+                 task = io.papermc.paper.threadedregions.TickRegionScheduler.getCurrentRegion().getData().getRegionSchedulingHandle();
+             }
+         }
++        // Foliage start - serial mode: Paper answers on every thread (plugins ask in async tasks); outside of a region it is the global tick
++        if (task == null && io.github.clre20.foliage.compat.SerialMode.ENABLED) {
++            task = io.papermc.paper.threadedregions.RegionizedServer.getGlobalTickData();
++        }
++        // Foliage end - serial mode
+         if (!(task instanceof io.papermc.paper.threadedregions.TickRegionScheduler.RegionScheduleHandle tickHandle)) {
+             throw new UnsupportedOperationException("Not on any region");
+         }
+diff --git a/src/main/java/org/bukkit/craftbukkit/CraftWorld.java b/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
+index f99be38706f53b13a7128367e53ddcded6253c11..3697539283dcc9561747b5fbc97965711ef5eca0 100644
+--- a/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
++++ b/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
+@@ -384,7 +384,7 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+     // Foliage start - serial mode: the server thread and the single tick thread may sync load a chunk that has no region yet
+     // (plugins call getChunkAt/loadChunk in onEnable or from the global tick, like on Paper)
+     private boolean foliage$serialSyncLoad(final int x, final int z) {
+-        return io.github.clre20.foliage.compat.SerialMode.ENABLED
++        return foliage$offTick() || io.github.clre20.foliage.compat.SerialMode.ENABLED // Paper waits for the main thread to load it
+             && io.papermc.paper.threadedregions.TickRegionScheduler.canSwapTickingRegion()
+             && this.world.regioniser.getRegionAtUnsynchronised(x, z) == null;
+     }
+@@ -544,9 +544,15 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+         return !this.isChunkLoaded(x, z);
+     }
+ 
++    // Foliage start - serial mode: Paper has no check in these methods, plugins also call them from async tasks
++    private static boolean foliage$offTick() {
++        return io.github.clre20.foliage.compat.RegionContext.offTick();
++    }
++    // Foliage end - serial mode
++
+     @Override
+     public boolean refreshChunk(int x, int z) {
+-        ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this.world, x, z, "Cannot refresh chunk asynchronously"); // Folia - region threading
++        if (!foliage$offTick()) ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this.world, x, z, "Cannot refresh chunk asynchronously"); // Folia - region threading
+         ChunkHolder playerChunk = this.world.getChunkSource().chunkMap.getVisibleChunkIfPresent(ChunkPos.pack(x, z));
+         if (playerChunk == null) return false;
+ 
+@@ -704,20 +710,20 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+ 
+     @Override
+     public boolean isChunkForceLoaded(int x, int z) {
+-        io.papermc.paper.threadedregions.RegionizedServer.ensureGlobalTickThread("Cannot read force-loaded chunk off global region"); // Folia - region threading
++        if (!foliage$offTick()) io.papermc.paper.threadedregions.RegionizedServer.ensureGlobalTickThread("Cannot read force-loaded chunk off global region"); // Folia - region threading
+         return this.getHandle().getForceLoadedChunks().contains(ChunkPos.pack(x, z));
+     }
+ 
+     @Override
+     public void setChunkForceLoaded(int x, int z, boolean forced) {
+-        io.papermc.paper.threadedregions.RegionizedServer.ensureGlobalTickThread("Cannot modify force-loaded chunks off global region"); // Folia - region threading
++        if (!foliage$offTick()) io.papermc.paper.threadedregions.RegionizedServer.ensureGlobalTickThread("Cannot modify force-loaded chunks off global region"); // Folia - region threading
+         warnUnsafeChunk("forceloading a faraway chunk", x, z); // Paper
+         this.getHandle().setChunkForced(x, z, forced);
+     }
+ 
+     @Override
+     public Collection<Chunk> getForceLoadedChunks() {
+-        io.papermc.paper.threadedregions.RegionizedServer.ensureGlobalTickThread("Cannot read force-loaded chunks off global region"); // Folia - region threading
++        if (!foliage$offTick()) io.papermc.paper.threadedregions.RegionizedServer.ensureGlobalTickThread("Cannot read force-loaded chunks off global region"); // Folia - region threading
+         Set<Chunk> chunks = new HashSet<>();
+ 
+         for (long pos : this.getHandle().getForceLoadedChunks()) {
+@@ -896,7 +902,7 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+     @Override
+     public void setTime(long time) {
+         io.github.clre20.foliage.compat.ParallelTicks.needWorld(); // Foliage - parallel mode
+-        io.papermc.paper.threadedregions.RegionizedServer.ensureGlobalTickThread("Cannot modify time off of the global region"); // Folia - region threading
++        if (!foliage$offTick()) io.papermc.paper.threadedregions.RegionizedServer.ensureGlobalTickThread("Cannot modify time off of the global region"); // Folia - region threading
+         long margin = (time - this.getFullTime()) % SharedConstants.TICKS_PER_GAME_DAY;
+         if (margin < 0) margin += SharedConstants.TICKS_PER_GAME_DAY;
+         this.setFullTime(this.getFullTime() + margin);
+@@ -934,7 +940,7 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+     }
+ 
+     private void setFullTime(final Holder<net.minecraft.world.clock.WorldClock> clock, final long time) {
+-        io.papermc.paper.threadedregions.RegionizedServer.ensureGlobalTickThread("Cannot modify time off of the global region"); // Folia - region threading
++        if (!foliage$offTick()) io.papermc.paper.threadedregions.RegionizedServer.ensureGlobalTickThread("Cannot modify time off of the global region"); // Folia - region threading
+         Preconditions.checkArgument(time >= 0, "time cannot be negative, was %s", time);
+         final long currentClockTime = this.world.clockManager().getInstance(clock).totalTicks();
+         final ClockTimeSkipEvent event = CraftEventFactory.createTimeSkipEvent(this.world, clock, ClockTimeSkipEvent.SkipReason.CUSTOM, time - currentClockTime);
+@@ -1099,7 +1105,7 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+             }
+         }
+         // Foliage end - serial mode
+-        ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this.world, pos, "Cannot retrieve chunk asynchronously"); // Folia - region threading
++        if (!foliage$offTick()) ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this.world, pos, "Cannot retrieve chunk asynchronously"); // Folia - region threading
+         if (this.world.hasChunkAt(pos)) {
+             net.minecraft.world.level.chunk.LevelChunk chunk = this.world.getChunkAt(pos);
+ 
+@@ -1373,7 +1379,7 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+     @Override
+     public void setStorm(boolean hasStorm) {
+         io.github.clre20.foliage.compat.ParallelTicks.needWorld(); // Foliage - parallel mode
+-        io.papermc.paper.threadedregions.RegionizedServer.ensureGlobalTickThread("Cannot modify weather off of the global region"); // Folia - region threading
++        if (!foliage$offTick()) io.papermc.paper.threadedregions.RegionizedServer.ensureGlobalTickThread("Cannot modify weather off of the global region"); // Folia - region threading
+         this.world.getWeatherData().setRaining(hasStorm, WeatherChangeEvent.Cause.PLUGIN);
+         this.setWeatherDuration(0); // Reset weather duration (legacy behaviour)
+         this.setClearWeatherDuration(0); // Reset clear weather duration (reset "/weather clear" commands)
+@@ -1387,7 +1393,7 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+     @Override
+     public void setWeatherDuration(int duration) {
+         io.github.clre20.foliage.compat.ParallelTicks.needWorld(); // Foliage - parallel mode
+-        io.papermc.paper.threadedregions.RegionizedServer.ensureGlobalTickThread("Cannot modify weather off of the global region"); // Folia - region threading
++        if (!foliage$offTick()) io.papermc.paper.threadedregions.RegionizedServer.ensureGlobalTickThread("Cannot modify weather off of the global region"); // Folia - region threading
+         this.world.getWeatherData().setRainTime(duration);
+     }
+ 
+@@ -1399,7 +1405,7 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+     @Override
+     public void setThundering(boolean thundering) {
+         io.github.clre20.foliage.compat.ParallelTicks.needWorld(); // Foliage - parallel mode
+-        io.papermc.paper.threadedregions.RegionizedServer.ensureGlobalTickThread("Cannot modify weather off of the global region"); // Folia - region threading
++        if (!foliage$offTick()) io.papermc.paper.threadedregions.RegionizedServer.ensureGlobalTickThread("Cannot modify weather off of the global region"); // Folia - region threading
+         this.world.getWeatherData().setThundering(thundering, ThunderChangeEvent.Cause.PLUGIN);
+         this.setThunderDuration(0); // Reset weather duration (legacy behaviour)
+         this.setClearWeatherDuration(0); // Reset clear weather duration (reset "/weather clear" commands)
+@@ -1413,7 +1419,7 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+     @Override
+     public void setThunderDuration(int duration) {
+         io.github.clre20.foliage.compat.ParallelTicks.needWorld(); // Foliage - parallel mode
+-        io.papermc.paper.threadedregions.RegionizedServer.ensureGlobalTickThread("Cannot modify weather off of the global region"); // Folia - region threading
++        if (!foliage$offTick()) io.papermc.paper.threadedregions.RegionizedServer.ensureGlobalTickThread("Cannot modify weather off of the global region"); // Folia - region threading
+         this.world.getWeatherData().setThunderTime(duration);
+     }
+ 
+@@ -1425,7 +1431,7 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+     @Override
+     public void setClearWeatherDuration(int duration) {
+         io.github.clre20.foliage.compat.ParallelTicks.needWorld(); // Foliage - parallel mode
+-        io.papermc.paper.threadedregions.RegionizedServer.ensureGlobalTickThread("Cannot modify weather off of the global region"); // Folia - region threading
++        if (!foliage$offTick()) io.papermc.paper.threadedregions.RegionizedServer.ensureGlobalTickThread("Cannot modify weather off of the global region"); // Folia - region threading
+         this.world.getWeatherData().setClearWeatherTime(duration);
+     }
+ 
+@@ -1678,13 +1684,13 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+ 
+     @Override
+     public void setHardcore(boolean hardcore) {
+-        io.papermc.paper.threadedregions.RegionizedServer.ensureGlobalTickThread("Cannot modify server settings off of the global region"); // Folia - region threading
++        if (!foliage$offTick()) io.papermc.paper.threadedregions.RegionizedServer.ensureGlobalTickThread("Cannot modify server settings off of the global region"); // Folia - region threading
+         this.world.serverLevelData.setHardcore(hardcore);
+     }
+ 
+     @Override
+     public void setTicksPerSpawns(SpawnCategory spawnCategory, int ticksPerCategorySpawn) {
+-        io.papermc.paper.threadedregions.RegionizedServer.ensureGlobalTickThread("Cannot modify server settings off of the global region"); // Folia - region threading
++        if (!foliage$offTick()) io.papermc.paper.threadedregions.RegionizedServer.ensureGlobalTickThread("Cannot modify server settings off of the global region"); // Folia - region threading
+         Preconditions.checkArgument(spawnCategory != null, "SpawnCategory cannot be null");
+         Preconditions.checkArgument(CraftSpawnCategory.isValidForLimits(spawnCategory), "SpawnCategory.%s are not supported", spawnCategory);
+ 
+@@ -1701,25 +1707,25 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+ 
+     @Override
+     public void setMetadata(String metadataKey, MetadataValue newMetadataValue) {
+-        io.papermc.paper.threadedregions.RegionizedServer.ensureGlobalTickThread("Cannot modify metadata off of the global region"); // Folia - region threading
++        if (!foliage$offTick()) io.papermc.paper.threadedregions.RegionizedServer.ensureGlobalTickThread("Cannot modify metadata off of the global region"); // Folia - region threading
+         this.server.getWorldMetadata().setMetadata(this, metadataKey, newMetadataValue);
+     }
+ 
+     @Override
+     public List<MetadataValue> getMetadata(String metadataKey) {
+-        io.papermc.paper.threadedregions.RegionizedServer.ensureGlobalTickThread("Cannot retrieve metadata off of the global region"); // Folia - region threading
++        if (!foliage$offTick()) io.papermc.paper.threadedregions.RegionizedServer.ensureGlobalTickThread("Cannot retrieve metadata off of the global region"); // Folia - region threading
+         return this.server.getWorldMetadata().getMetadata(this, metadataKey);
+     }
+ 
+     @Override
+     public boolean hasMetadata(String metadataKey) {
+-        io.papermc.paper.threadedregions.RegionizedServer.ensureGlobalTickThread("Cannot retrieve metadata off of the global region"); // Folia - region threading
++        if (!foliage$offTick()) io.papermc.paper.threadedregions.RegionizedServer.ensureGlobalTickThread("Cannot retrieve metadata off of the global region"); // Folia - region threading
+         return this.server.getWorldMetadata().hasMetadata(this, metadataKey);
+     }
+ 
+     @Override
+     public void removeMetadata(String metadataKey, Plugin owningPlugin) {
+-        io.papermc.paper.threadedregions.RegionizedServer.ensureGlobalTickThread("Cannot modify metadata off of the global region"); // Folia - region threading
++        if (!foliage$offTick()) io.papermc.paper.threadedregions.RegionizedServer.ensureGlobalTickThread("Cannot modify metadata off of the global region"); // Folia - region threading
+         this.server.getWorldMetadata().removeMetadata(this, metadataKey, owningPlugin);
+     }
+ 
+@@ -1741,7 +1747,7 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+ 
+     @Override
+     public void setSpawnLimit(SpawnCategory spawnCategory, int limit) {
+-        io.papermc.paper.threadedregions.RegionizedServer.ensureGlobalTickThread("Cannot modify server settings off of the global region"); // Folia - region threading
++        if (!foliage$offTick()) io.papermc.paper.threadedregions.RegionizedServer.ensureGlobalTickThread("Cannot modify server settings off of the global region"); // Folia - region threading
+         Preconditions.checkArgument(spawnCategory != null, "SpawnCategory cannot be null");
+         Preconditions.checkArgument(CraftSpawnCategory.isValidForLimits(spawnCategory), "SpawnCategory.%s are not supported", spawnCategory);
+ 
+@@ -1872,7 +1878,7 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+     @Override
+     public boolean setGameRuleValue(String rule, String value) {
+         io.github.clre20.foliage.compat.ParallelTicks.needWorld(); // Foliage - parallel mode
+-        io.papermc.paper.threadedregions.RegionizedServer.ensureGlobalTickThread("Cannot modify server settings off of the global region"); // Folia - region threading
++        if (!foliage$offTick()) io.papermc.paper.threadedregions.RegionizedServer.ensureGlobalTickThread("Cannot modify server settings off of the global region"); // Folia - region threading
+         // No null values allowed
+         if (rule == null || value == null) return false;
+ 
+@@ -1919,7 +1925,7 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+     @Override
+     public <T> boolean setGameRule(org.bukkit.@NotNull GameRule<T> rule, @NotNull T newValue) {
+         io.github.clre20.foliage.compat.ParallelTicks.needWorld(); // Foliage - parallel mode
+-        io.papermc.paper.threadedregions.RegionizedServer.ensureGlobalTickThread("Cannot modify server settings off of the global region"); // Folia - region threading
++        if (!foliage$offTick()) io.papermc.paper.threadedregions.RegionizedServer.ensureGlobalTickThread("Cannot modify server settings off of the global region"); // Folia - region threading
+         Preconditions.checkArgument(rule != null, "GameRule cannot be null");
+         Preconditions.checkArgument(newValue != null, "GameRule value cannot be null");
+ 
+@@ -2082,6 +2088,7 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+             }
+             return;
+         }
++        if (io.github.clre20.foliage.compat.RegionContext.later(this.world, org.bukkit.craftbukkit.util.CraftVector.toBlockPos(position), () -> this.sendGameEvent(sourceEntity, gameEvent, position))) return;
+         // Foliage end - serial mode
+         // Folia start - region threading
+         if (sourceEntity != null && !Bukkit.isOwnedByCurrentRegion(sourceEntity)) {
+diff --git a/src/main/java/org/bukkit/craftbukkit/block/CraftBlock.java b/src/main/java/org/bukkit/craftbukkit/block/CraftBlock.java
+index 5e3cd20c3e8ba4691cb2c4e9c3cffdb69c91ccf0..5d21169a65a1da22814ac4ee5cd3dc52b4e19b9b 100644
+--- a/src/main/java/org/bukkit/craftbukkit/block/CraftBlock.java
++++ b/src/main/java/org/bukkit/craftbukkit/block/CraftBlock.java
+@@ -86,14 +86,17 @@ public class CraftBlock implements Block {
+             // Foliage start - serial mode: Paper lets async tasks (Slimefun tickers and their addons) read loaded blocks,
+             // and the single tick thread may read any loaded block while it runs the global tick (no current region)
+             if (io.github.clre20.foliage.compat.SerialMode.ENABLED && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(serverWorld, this.position)) {
++                if (!serverWorld.isInValidBounds(this.position)) {
++                    return net.minecraft.world.level.block.Blocks.VOID_AIR.defaultBlockState(); // like Level#getBlockState, loaded or not
++                }
+                 final net.minecraft.world.level.chunk.LevelChunk foliageChunk = serverWorld.getChunkSource().getChunkNow(this.position.getX() >> 4, this.position.getZ() >> 4);
+                 if (foliageChunk != null) {
+-                    return serverWorld.isInValidBounds(this.position) ? foliageChunk.getBlockState(this.position) : net.minecraft.world.level.block.Blocks.VOID_AIR.defaultBlockState();
++                    return foliageChunk.getBlockState(this.position);
+                 }
+             }
+             // like on Paper an async task that reads an unloaded block waits until the server has loaded the chunk
+             if (io.github.clre20.foliage.compat.SerialMode.ENABLED && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThread()
+-                && !ca.spottedleaf.moonrise.common.util.TickThread.isShutdownThread() && serverWorld.isInValidBounds(this.position)) {
++                && !ca.spottedleaf.moonrise.common.util.TickThread.isShutdownThread()) {
+                 final net.minecraft.world.level.block.state.BlockState state = this.foliage$loadAndRead(serverWorld);
+                 if (state != null) {
+                     return state;
+@@ -101,7 +104,7 @@ public class CraftBlock implements Block {
+             }
+             // the default methods of the API read blocks without a bridge, e.g. Entity#isInBubbleColumn of a player whose new
+             // chunk is not loaded yet: load it like Paper does
+-            if (io.github.clre20.foliage.compat.SerialMode.ENABLED && serverWorld.isInValidBounds(this.position)
++            if (io.github.clre20.foliage.compat.SerialMode.ENABLED
+                 && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(serverWorld, this.position)
+                 && io.papermc.paper.threadedregions.TickRegionScheduler.canSwapTickingRegion()) {
+                 final Object token = io.github.clre20.foliage.compat.RegionContext.enterLevelChunk(serverWorld, this.position.getX() >> 4, this.position.getZ() >> 4);
+diff --git a/src/main/java/org/bukkit/craftbukkit/block/CraftBlockEntityState.java b/src/main/java/org/bukkit/craftbukkit/block/CraftBlockEntityState.java
+index ff4ba78611dfccfbc6f2a461e81ea8845c86d984..76a3f3d0f7f961975626e71366cbb010c1abb0a0 100644
+--- a/src/main/java/org/bukkit/craftbukkit/block/CraftBlockEntityState.java
++++ b/src/main/java/org/bukkit/craftbukkit/block/CraftBlockEntityState.java
+@@ -186,6 +186,7 @@ public abstract class CraftBlockEntityState<T extends BlockEntity> extends Craft
+     @Override
+     public boolean update(boolean force, boolean applyPhysics) {
+         boolean result = super.update(force, applyPhysics);
++        if (io.github.clre20.foliage.compat.RegionContext.offTick()) return result; // Foliage - serial mode: async thread, the region does all of it
+ 
+         if (result && this.isPlaced()) {
+             this.getWorldHandle().getBlockEntity(this.getPosition(), this.blockEntity.getType()).ifPresent(blockEntity -> {
+diff --git a/src/main/java/org/bukkit/craftbukkit/block/CraftBlockState.java b/src/main/java/org/bukkit/craftbukkit/block/CraftBlockState.java
+index c943b1049a86e777b542310b6466ae253563792e..827dbeaae9bf0240b749727424cb9dd4b49807ed 100644
+--- a/src/main/java/org/bukkit/craftbukkit/block/CraftBlockState.java
++++ b/src/main/java/org/bukkit/craftbukkit/block/CraftBlockState.java
+@@ -214,6 +214,7 @@ public class CraftBlockState implements BlockState {
+             return true;
+         }
+ 
++        if (io.github.clre20.foliage.compat.RegionContext.later(this.world.getHandle(), this.position, () -> this.update(force, applyPhysics))) return true; // Foliage - serial mode: async thread
+         ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this.world.getHandle(), position, "Cannot modify world asynchronously"); // Folia - region threading
+ 
+         CraftBlock block = this.getBlock();
+@@ -348,6 +349,7 @@ public class CraftBlockState implements BlockState {
+ 
+     @Override
+     public java.util.Collection<org.bukkit.inventory.ItemStack> getDrops(org.bukkit.inventory.ItemStack tool, org.bukkit.entity.Entity entity) {
++        if (!io.github.clre20.foliage.compat.RegionContext.offTick()) // Foliage - serial mode: only reads, no check on Paper
+         ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this.world.getHandle(), this.position, "Cannot modify world asynchronously"); // Folia - region threading
+         this.requirePlaced();
+         net.minecraft.world.item.ItemStack item = org.bukkit.craftbukkit.inventory.CraftItemStack.asNMSCopy(tool);
+diff --git a/src/main/java/org/bukkit/craftbukkit/block/CraftJukebox.java b/src/main/java/org/bukkit/craftbukkit/block/CraftJukebox.java
+index 70bbb20f5efb26a5fe6fff46789cb574da1347da..7cda67364a896874c2b9eda2033c9693370e71c4 100644
+--- a/src/main/java/org/bukkit/craftbukkit/block/CraftJukebox.java
++++ b/src/main/java/org/bukkit/craftbukkit/block/CraftJukebox.java
+@@ -41,6 +41,7 @@ public class CraftJukebox extends CraftBlockEntityState<JukeboxBlockEntity> impl
+     @Override
+     public boolean update(boolean force, boolean applyPhysics) {
+         boolean result = super.update(force, applyPhysics);
++        if (io.github.clre20.foliage.compat.RegionContext.offTick()) return result; // Foliage - serial mode: async thread, the region does all of it
+ 
+         if (result && this.isPlaced() && this.getType() == Material.JUKEBOX) {
+             this.getWorldHandle().setBlockAndUpdate(this.getPosition(), this.block);
+diff --git a/src/main/java/org/bukkit/craftbukkit/block/CraftLectern.java b/src/main/java/org/bukkit/craftbukkit/block/CraftLectern.java
+index 4eef25a8380a1e329d2fa73d6d9682a7235fd33c..35d5fd244b1aead5f88c105bd338cc6cb9285fa9 100644
+--- a/src/main/java/org/bukkit/craftbukkit/block/CraftLectern.java
++++ b/src/main/java/org/bukkit/craftbukkit/block/CraftLectern.java
+@@ -46,6 +46,7 @@ public class CraftLectern extends CraftBlockEntityState<LecternBlockEntity> impl
+     @Override
+     public boolean update(boolean force, boolean applyPhysics) {
+         boolean result = super.update(force, applyPhysics);
++        if (io.github.clre20.foliage.compat.RegionContext.offTick()) return result; // Foliage - serial mode: async thread, the region does all of it
+ 
+         if (result && this.getType() == Material.LECTERN && this.getWorldHandle() instanceof net.minecraft.world.level.Level) {
+             LecternBlock.signalPageChange(this.world.getHandle(), this.getPosition(), this.getHandle());

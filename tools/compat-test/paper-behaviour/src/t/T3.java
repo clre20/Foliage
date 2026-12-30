@@ -1,0 +1,24 @@
+package t;
+import java.util.*;
+import org.bukkit.*; import org.bukkit.entity.*;
+/** Vanilla commands: result seen by `execute store result` (functions, command blocks) and effect visible to the next command. */
+final class T3 {
+    final VanTest t; final org.bukkit.scoreboard.Scoreboard sb = Bukkit.getScoreboardManager().getMainScoreboard(); org.bukkit.scoreboard.Objective o; int from;
+    T3(VanTest t) { this.t = t; t.later(40, () -> { World w = Bukkit.getWorlds().get(0); o = sb.getObjective("r") != null ? sb.getObjective("r") : sb.registerNewObjective("r", org.bukkit.scoreboard.Criteria.DUMMY, "r");
+        for (int x : new int[]{0, 3000}) { run("forceload add " + x + " 0 " + (x + 40) + " 40"); } t.later(100, () -> { all("glob", 0); all("far", 3000); t.later(40, t::report); }); }); }
+    void run(String c) { Bukkit.dispatchCommand(Bukkit.getConsoleSender(), c); }
+    void r(String n, String c, int want) { n = n + " /" + c; final String N = n; t.test(n, () -> { o.getScore("s").setScore(-9); o.getScore("r").setScore(-9); run("execute store success score s r store result score r r run " + c); int s = o.getScore("s").getScore(), r = o.getScore("r").getScore(); t.check(N, r == want && s == (want == -1 ? 0 : 1) || want == -1 && s == 0 || want == -7 && s == 1 || want == -8 && s == 1 && r > 0, "success " + s + " result " + r + " want " + want); }); }
+    void all(String n, int x) {
+        String p = (x + 3) + " 100 3";
+        r(n, "setblock " + p + " stone", 1); r(n, "setblock " + p + " stone", -1); r(n, "fill " + (x + 1) + " 101 1 " + (x + 3) + " 101 3 dirt", 9); r(n, "clone " + (x + 1) + " 101 1 " + (x + 3) + " 101 3 " + (x + 1) + " 105 1", 9);
+        r(n, "setblock " + (x + 8) + " 100 8 chest", 1); r(n, "data merge block " + (x + 8) + " 100 8 {CustomName:\"abc\"}", 1); r(n, "item replace block " + (x + 8) + " 100 8 container.0 with diamond 3", 1); r(n, "data get block " + (x + 8) + " 100 8 Items[0].count", 3);
+        r(n, "summon armor_stand " + (x + 5) + " 100 5 {Tags:[\"a" + x + "\"],NoGravity:1b}", 1); r(n, "tag @e[tag=a" + x + "] add zz", 1); r(n, "summon zombie " + (x + 6) + " 100 6 {Tags:[\"z" + x + "\"],NoAI:1b,NoGravity:1b,PersistenceRequired:1b}", 1); r(n, "summon minecart " + (x + 6) + " 100 9 {Tags:[\"m" + x + "\"],NoGravity:1b}", 1);
+        String z = "@e[tag=z" + x + ",limit=1]";
+        r(n, "attribute " + z + " max_health get", 20); r(n, "attribute " + z + " max_health base set 30", 1); r(n, "attribute " + z + " max_health get 2", 60); r(n, "attribute " + z + " max_health modifier add t:a 5 add_value", 1); r(n, "attribute " + z + " max_health modifier add t:a 5 add_value", -1); r(n, "attribute " + z + " max_health modifier value get t:a", 5); r(n, "attribute " + z + " max_health modifier remove t:a", 1); r(n, "attribute " + z + " max_health base get", 30); r(n, "attribute " + z + " max_health base reset", 1);
+        r(n, "damage " + z + " 4", 1); r(n, "data get entity " + z + " Health", 16); r(n, "ride " + z + " mount @e[tag=m" + x + ",limit=1]", 1); r(n, "ride " + z + " mount @e[tag=m" + x + ",limit=1]", -1); r(n, "ride " + z + " dismount", 1); r(n, "ride " + z + " dismount", -1); r(n, "rotate " + z + " 90 0", 1); r(n, "data get entity " + z + " Rotation[0]", 90);
+        r(n, "tp " + z + " " + (x + 20) + " 100 20", 1); r(n, "data get entity " + z + " Pos[0]", x + 20); r(n, "enchant " + z + " sharpness", -1); r(n, "effect give " + z + " speed 10", 1); r(n, "item replace entity " + z + " weapon.mainhand with diamond_sword", 1); r(n, "enchant " + z + " sharpness 2", 1); r(n, "swing " + z, 1);
+        r(n, "loot spawn " + (x + 10) + " 100 10 loot minecraft:chests/village/village_weaponsmith", -8); r(n, "place feature minecraft:oak " + (x + 12) + " 101 12", -7); r(n, "fillbiome " + (x + 1) + " 101 1 " + (x + 3) + " 103 3 desert", -7); r(n, "place template minecraft:igloo/top " + (x + 20) + " 110 20", 1);
+        r(n, "kill " + z, 1); r(n, "kill @e[tag=nothing]", -1); r(n, "kill @e[tag=a" + x + "]", 1);
+        if (x == 0) { r(n, "time set 6000", 6000); r(n, "time add 100", 6100); r(n, "time query day", -7); r(n, "worldborder set 5000", -7); r(n, "worldborder get", 5000); r(n, "worldborder set 5000", -1); r(n, "worldborder add 10", 10); r(n, "worldborder center 1 1", 0); r(n, "worldborder damage amount 1", 1); r(n, "worldborder warning distance 6", 6); r(n, "worldborder set 59999968", -7); r(n, "weather rain 100", -7); r(n, "weather clear", -7); r(n, "forceload query 0 0", 1); r(n, "forceload add 600 600 650 650", -7); r(n, "forceload remove 600 600 650 650", -7); r(n, "difficulty hard", -7); r(n, "difficulty hard", -1); r(n, "gamerule keep_inventory true", 1); r(n, "scoreboard players add q r 5", 5); r(n, "team add tt", -7); r(n, "bossbar add t:b \"x\"", -7); r(n, "spawnpoint @a", -1); r(n, "setworldspawn 0 100 0", 1); r(n, "xp add @a 5", -1); r(n, "give @a stone", -1); r(n, "locate biome plains", -7); r(n, "random value 5..6", -7); }
+    }
+}

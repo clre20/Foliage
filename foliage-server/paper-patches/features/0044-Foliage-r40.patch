@@ -1,0 +1,1337 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clre20 <167730039+clre20@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:53:53 +0800
+Subject: [PATCH] Foliage r40
+
+
+diff --git a/src/main/java/ca/spottedleaf/moonrise/common/util/TickThread.java b/src/main/java/ca/spottedleaf/moonrise/common/util/TickThread.java
+index 7a58e2f7d1623f1c3ae2377c2fce1f6b5b30d743..74a9102f1905dd3e4f5e4698c6a02af38481ecaf 100644
+--- a/src/main/java/ca/spottedleaf/moonrise/common/util/TickThread.java
++++ b/src/main/java/ca/spottedleaf/moonrise/common/util/TickThread.java
+@@ -101,14 +101,21 @@ public class TickThread extends Thread {
+     private static final String ENTITY_HANDLE_REASON = "Accessing entity state off owning region's thread"; // Foliage - serial mode
+ 
+     public static void ensureTickThread(final Entity entity, final String reason) {
+-        // Foliage start - serial mode: Folia checks every CraftEntity#getHandle; Paper lets async threads read entity
+-        // state there (plugins such as ImageFrame do it from BukkitScheduler async tasks), so keep Paper's behaviour
+-        if (io.github.clre20.foliage.compat.SerialMode.ENABLED && !isTickThread()
+-            && ENTITY_HANDLE_REASON.equals(reason)) {
+-            return;
+-        }
+-        // Foliage end - serial mode
+         if (!isTickThreadFor(entity)) {
++            // Foliage start - serial mode: Folia checks every CraftEntity#getHandle; Paper lets async threads read entity
++            // state there (plugins such as ImageFrame do it from BukkitScheduler async tasks), so keep Paper's behaviour.
++            // On a tick thread it is the second object of a call (player.showEntity(plugin, entity)): take its region too
++            if (io.github.clre20.foliage.compat.SerialMode.ENABLED && ENTITY_HANDLE_REASON.equals(reason)
++                && (!isTickThread() || io.github.clre20.foliage.compat.RegionContext.reach(entity))) {
++                return;
++            }
++            // a player who arrived in the region of the destination while the call was already running (player.teleport in an
++            // event handler, then player.addPotionEffect)
++            if (io.github.clre20.foliage.compat.SerialMode.ENABLED && entity instanceof net.minecraft.server.level.ServerPlayer && isTickThread()
++                && io.github.clre20.foliage.compat.RegionContext.inPluginCall() && io.github.clre20.foliage.compat.RegionContext.reach(entity)) {
++                return;
++            }
++            // Foliage end - serial mode
+             final String ex = "Thread failed main thread check: " +
+                 reason + ", context=" + getThreadContext() + ", entity=" + EntityUtil.dumpEntity(entity);
+             LOGGER.error(ex, new Throwable());
+@@ -300,6 +307,11 @@ public class TickThread extends Thread {
+         final Level world = entity.level();
+         if (world != region.regioniser.world) {
+             // world mismatch
++            // Foliage start - serial mode: see below; the destination is not loaded yet
++            if (io.github.clre20.foliage.compat.SerialMode.ENABLED && entity instanceof net.minecraft.server.level.ServerPlayer serverPlayer && foliage$onItsWay(serverPlayer)) {
++                return serverPlayer.level().regioniser.getRegionAtUnsynchronised(serverPlayer.chunkPosition().x(), serverPlayer.chunkPosition().z()) == null;
++            }
++            // Foliage end - serial mode
+             return false;
+         }
+ 
+@@ -312,9 +324,23 @@ public class TickThread extends Thread {
+         
+         if (entity instanceof net.minecraft.server.level.ServerPlayer serverPlayer) {
+             net.minecraft.server.network.ServerGamePacketListenerImpl conn = serverPlayer.connection;
++            // Foliage start - serial mode: on its way (Paper code goes on right after player.teleport): nobody has the player
++            // until the region of the destination adds it
++            if (io.github.clre20.foliage.compat.SerialMode.ENABLED && foliage$onItsWay(serverPlayer)) {
++                final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> there =
++                    serverPlayer.level().regioniser.getRegionAtUnsynchronised(serverPlayer.chunkPosition().x(), serverPlayer.chunkPosition().z());
++                return there == null || there == region;
++            }
++            // Foliage end - serial mode
+             return conn != null && worldData.hasConnection(conn.connection);
+         } else {
+             return ((entity.hasNullCallback() || entity.isRemoved())) && isTickThreadFor((net.minecraft.server.level.ServerLevel)world, entity.chunkPosition());
+         }
+     }
++
++    // Foliage start - serial mode
++    private static boolean foliage$onItsWay(final net.minecraft.server.level.ServerPlayer player) {
++        return player.foliage$onItsWay() && io.github.clre20.foliage.compat.RegionContext.inPluginCall();
++    }
++    // Foliage end - serial mode
+ }
+diff --git a/src/main/java/io/github/clre20/foliage/compat/FoliaHider.java b/src/main/java/io/github/clre20/foliage/compat/FoliaHider.java
+index 8422bb6e70fb52a21dd4550fe1f6770d9a39bd00..13c1c5e39f47db5f23f66f362aa05fc5b69846c3 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/FoliaHider.java
++++ b/src/main/java/io/github/clre20/foliage/compat/FoliaHider.java
+@@ -13,9 +13,8 @@ import java.util.stream.Stream;
+  * plugin code to the methods below, which report Folia-only classes as missing. The plugin then takes its Paper code
+  * path, which the serial mode compatibility layer supports, instead of switching features off.
+  * <p>
+- * Plugins listed in {@code -Dfoliage.folia-visible-plugins} (comma separated, default WorldEdit and
+- * FastAsyncWorldEdit) keep seeing Folia, because their Paper path writes to the world through internals that the
+- * region bridges do not cover.
++ * Plugins listed in {@code -Dfoliage.folia-visible-plugins} (comma separated, none by default) keep seeing
++ * Folia.
+  */
+ public final class FoliaHider {
+ 
+@@ -23,7 +22,7 @@ public final class FoliaHider {
+ 
+     private static final String PREFIX = "io.papermc.paper.threadedregions.";
+     private static final Set<String> FOLIA_VISIBLE = Stream.of(
+-            System.getProperty("foliage.folia-visible-plugins", "WorldEdit,FastAsyncWorldEdit").split(","))
++            System.getProperty("foliage.folia-visible-plugins", "").split(","))
+         .map(s -> s.trim().toLowerCase(Locale.ROOT))
+         .filter(s -> !s.isEmpty())
+         .collect(Collectors.toUnmodifiableSet());
+diff --git a/src/main/java/io/github/clre20/foliage/compat/InternalAccess.java b/src/main/java/io/github/clre20/foliage/compat/InternalAccess.java
+index 0065a47c21085ff4a01cba0be196b9234aa7f165..e8c205425823ee3ee17483399496481f6e654fab 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/InternalAccess.java
++++ b/src/main/java/io/github/clre20/foliage/compat/InternalAccess.java
+@@ -54,6 +54,8 @@ public final class InternalAccess {
+         "getDataVersion", "getMinecraftServer", "getClass", "hashCode", "equals", "toString"
+     );
+     /** Lookups that Folia itself keeps thread-safe. */
++    private static final Set<String> CHUNK_LOOKUPS = Set.of("getChunk", "getChunkIfLoaded", "getChunkIfLoadedImmediately",
++        "getChunkAtIfLoadedImmediately", "getChunkAtIfCachedImmediately", "getChunkNow", "hasChunk");
+     private static final Set<String> PLAYER_LOOKUPS = Set.of("getPlayer", "getPlayerByName", "getPlayers");
+ 
+     private InternalAccess() {
+@@ -65,7 +67,7 @@ public final class InternalAccess {
+ 
+     /** Whether a call to an internal method can run while other regions tick, whatever object it is called on. */
+     static boolean harmless(final String owner, final String name, final String desc) {
+-        if (HANDLES.contains(name) || RegionBridgeTransformer.constant(owner, name, desc)) {
++        if (HANDLES.contains(name) && !(name.equals("getType") && desc.startsWith("(L")) || RegionBridgeTransformer.constant(owner, name, desc)) {
+             return true;
+         }
+         // Bukkit objects in CraftBukkit clothes: the region bridges enter their region
+@@ -78,6 +80,12 @@ public final class InternalAccess {
+         if (owner.equals("net/minecraft/server/waypoints/ServerWaypointManager")) {
+             return true; // changes are queued for the global tick
+         }
++        if (CHUNK_LOOKUPS.contains(name) && desc.startsWith("(II") && LEVELS.contains(owner)) {
++            return true; // from concurrent maps; loading a chunk enters its region by itself
++        }
++        if (name.equals("checkBlock") && owner.endsWith("LevelLightEngine")) {
++            return true; // queued for the light thread
++        }
+         if (name.equals("send") && owner.startsWith("net/minecraft/server/network/")) {
+             return true; // sending a packet
+         }
+@@ -109,22 +117,160 @@ public final class InternalAccess {
+         return isValue(owner) || desc.length() == 1 || desc.startsWith("Lnet/minecraft/") || desc.startsWith("Lorg/bukkit/") || desc.startsWith("Ljava/lang/");
+     }
+ 
+-    /** Around an internal call on {@code target}; the token goes to {@link RegionContext#exit}. */
++    /** Around an internal call on {@code target}; the token goes to {@link RegionContext#leave}. */
+     public static Object enter(final Object target) {
+-        if (!ParallelTicks.ENABLED || !ParallelTicks.mayStop() || target == null || isOwn(target)) {
++        if (!ParallelTicks.ENABLED || target == null || !ParallelTicks.inPluginTick()) {
+             return RegionContext.NONE;
+         }
++        if (target instanceof LevelChunk chunk) {
++            return !(chunk.getLevel() instanceof ServerLevel level) || TickThread.isTickThreadFor(level, chunk.locX, chunk.locZ)
++                ? RegionContext.NONE : RegionContext.enterLevel(level, chunk.locX, chunk.locZ, true);
++        }
+         if (target instanceof Entity || target instanceof BlockEntity) {
+-            return RegionContext.enterReflective(target, null);
++            return isOwn(target) ? RegionContext.NONE : RegionContext.enterReflective(target, null);
++        }
++        if (target instanceof ServerLevel) {
++            ParallelTicks.needWorld();
++            return RegionContext.NONE;
+         }
+         final Entity owner = ownerOf(target);
+         if (owner != null) {
+-            return RegionContext.enterReflective(owner, null);
++            return TickThread.isTickThreadFor(owner) ? RegionContext.NONE : RegionContext.enterReflective(owner, null);
++        }
++        if (!isOwn(target)) {
++            ParallelTicks.needWorld();
+         }
+-        ParallelTicks.needWorld();
+         return RegionContext.NONE;
+     }
+ 
++    // ---------------------------------------------------------------- calls that name a place: level.scheduleTick(pos, ...)
++
++    private static final Set<String> LEVELS = Set.of(
++        "net/minecraft/server/level/ServerLevel", "net/minecraft/world/level/Level", "net/minecraft/world/level/LevelAccessor",
++        "net/minecraft/world/level/LevelReader", "net/minecraft/world/level/BlockGetter", "net/minecraft/world/level/CommonLevelAccessor",
++        "net/minecraft/world/level/ServerLevelAccessor", "net/minecraft/world/level/WorldGenLevel", "net/minecraft/world/level/LevelWriter",
++        "net/minecraft/world/level/CollisionGetter", "net/minecraft/world/level/EntityGetter", "net/minecraft/world/level/SignalGetter",
++        "net/minecraft/world/level/ScheduledTickAccess", "net/minecraft/server/level/ServerChunkCache",
++        "net/minecraft/world/entity/ai/village/poi/PoiManager"
++    );
++    /** Parameters that say where a call happens, best first: in {@code level.playSound(player, pos, ...)} it is not the player. */
++    private static final java.util.List<Set<String>> PLACES = java.util.List.of(
++        Set.of("net/minecraft/core/BlockPos", "net/minecraft/world/phys/Vec3", "net/minecraft/world/phys/AABB", "net/minecraft/world/level/ChunkPos",
++            "net/minecraft/core/SectionPos", "net/minecraft/core/BlockPos$MutableBlockPos"),
++        Set.of("net/minecraft/world/level/block/entity/BlockEntity", "net/minecraft/world/entity/Entity", "net/minecraft/world/entity/LivingEntity",
++            "net/minecraft/world/entity/Mob", "net/minecraft/world/entity/player/Player", "net/minecraft/server/level/ServerPlayer",
++            "net/minecraft/world/entity/item/ItemEntity", "net/minecraft/world/level/chunk/LevelChunk")
++    );
++
++    static boolean isLevel(final org.objectweb.asm.Type type) {
++        return type.getSort() == org.objectweb.asm.Type.OBJECT && LEVELS.contains(type.getInternalName());
++    }
++
++    /** Index of the parameter that names the place, -1 when there is none, or -2 - i when it is the x, y, z starting at parameter i. */
++    static int placeArg(final org.objectweb.asm.Type[] args) {
++        for (int rank = 0; rank < PLACES.size(); rank++) {
++            for (int i = 0; i < args.length; i++) {
++                if (args[i].getSort() == org.objectweb.asm.Type.OBJECT && PLACES.get(rank).contains(args[i].getInternalName())) {
++                    return i;
++                }
++            }
++            if (rank == 0) {
++                for (int i = 0; i + 2 < args.length; i++) {
++                    if (args[i] == org.objectweb.asm.Type.DOUBLE_TYPE && args[i + 1] == args[i] && args[i + 2] == args[i]) {
++                        return -2 - i;
++                    }
++                }
++            }
++        }
++        return -1;
++    }
++
++    /** Whether vanilla loads the chunk for this call when it is missing. */
++    static boolean loads(final String name) {
++        return !name.contains("Loaded") && !name.contains("IfPresent") && !name.startsWith("has") && !name.contains("Now") && !name.startsWith("is")
++            && !name.startsWith("send") && !name.startsWith("level") && !name.startsWith("play") && !name.startsWith("get") || name.startsWith("getBlock") || name.startsWith("getFluid");
++    }
++
++    /** Around an internal call that names a level and a place in it, {@code level} may be null for the level of the entity. */
++    public static Object enterAt(final Object level, final Object place, final boolean load) {
++        final int x;
++        final int z;
++        if (place instanceof net.minecraft.core.BlockPos pos) {
++            x = pos.getX() >> 4;
++            z = pos.getZ() >> 4;
++        } else if (place instanceof net.minecraft.world.phys.Vec3 pos) {
++            x = net.minecraft.util.Mth.floor(pos.x) >> 4;
++            z = net.minecraft.util.Mth.floor(pos.z) >> 4;
++        } else if (place instanceof net.minecraft.world.phys.AABB box) {
++            x = net.minecraft.util.Mth.floor((box.minX + box.maxX) / 2) >> 4;
++            z = net.minecraft.util.Mth.floor((box.minZ + box.maxZ) / 2) >> 4;
++        } else if (place instanceof net.minecraft.world.level.ChunkPos pos) {
++            x = pos.x();
++            z = pos.z();
++        } else if (place instanceof net.minecraft.core.SectionPos pos) {
++            x = pos.x();
++            z = pos.z();
++        } else if (place instanceof Entity entity) {
++            x = entity.chunkPosition().x();
++            z = entity.chunkPosition().z();
++        } else if (place instanceof BlockEntity block) {
++            x = block.getBlockPos().getX() >> 4;
++            z = block.getBlockPos().getZ() >> 4;
++        } else if (place instanceof LevelChunk chunk) {
++            x = chunk.locX;
++            z = chunk.locZ;
++        } else {
++            return enter(level);
++        }
++        return enterAt(level, x, z, load);
++    }
++
++    public static Object enterAt(final Object level, final double x, final double z, final boolean load) {
++        return enterAt(level, net.minecraft.util.Mth.floor(x) >> 4, net.minecraft.util.Mth.floor(z) >> 4, load);
++    }
++
++    private static Object enterAt(final Object where, final int chunkX, final int chunkZ, final boolean load) {
++        if (!SerialMode.ENABLED || !TickThread.isTickThread()) {
++            return RegionContext.NONE;
++        }
++        final ServerLevel level = where instanceof ServerLevel l ? l
++            : where instanceof net.minecraft.server.level.ServerChunkCache cache ? (ServerLevel) cache.getLevel()
++            : where instanceof net.minecraft.world.entity.ai.village.poi.PoiManager poi ? poi.moonrise$getWorld() : null;
++        if (level == null) {
++            return enter(where);
++        }
++        if (TickThread.isTickThreadFor(level, chunkX, chunkZ)) {
++            return RegionContext.NONE;
++        }
++        final Object token = RegionContext.enterLevel(level, chunkX, chunkZ, load);
++        if (!TickThread.isTickThreadFor(level, chunkX, chunkZ)) {
++            touchWorld(); // nothing loaded there: at least nobody else changes it
++        }
++        return token;
++    }
++
++    /** The same for a call through reflection. */
++    static Object enterReflective(final java.lang.reflect.Method method, final Object target, final Object[] args) {
++        if (args != null) {
++            final org.objectweb.asm.Type[] types = org.objectweb.asm.Type.getArgumentTypes(method);
++            Object level = target;
++            for (int i = 0; i < args.length && i < types.length && target == null; i++) {
++                if (isLevel(types[i])) {
++                    level = args[i];
++                    break;
++                }
++            }
++            final int place = level == null ? -1 : placeArg(types);
++            if (place >= 0 && place < args.length && args[place] != null) {
++                return enterAt(level, args[place], loads(method.getName()));
++            }
++            if (place <= -2 && -place < args.length && args[-2 - place] instanceof Double x && args[-place] instanceof Double z) {
++                return enterAt(level, x, z, loads(method.getName()));
++            }
++        }
++        return target == null ? RegionContext.NONE : enter(target);
++    }
++
+     /** Inserted before a collection read from a field of {@code target}. */
+     public static void touch(final Object target) {
+         if (!ParallelTicks.ENABLED || !ParallelTicks.mayStop() || target == null || isOwn(target)) {
+diff --git a/src/main/java/io/github/clre20/foliage/compat/ParallelTicks.java b/src/main/java/io/github/clre20/foliage/compat/ParallelTicks.java
+index ca2be9c4fff5282e7eddc8a544f3240a8d55d9eb..b91094c54de5f8fd82a3749df8fbb85bec8bbeac 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/ParallelTicks.java
++++ b/src/main/java/io/github/clre20/foliage/compat/ParallelTicks.java
+@@ -12,7 +12,6 @@ import java.util.concurrent.ConcurrentHashMap;
+ import java.util.concurrent.atomic.AtomicBoolean;
+ import java.util.concurrent.atomic.LongAdder;
+ import java.util.concurrent.locks.LockSupport;
+-import java.util.concurrent.locks.ReentrantReadWriteLock;
+ import net.minecraft.server.MinecraftServer;
+ import net.minecraft.server.level.ServerLevel;
+ import org.slf4j.Logger;
+@@ -57,7 +56,14 @@ public final class ParallelTicks {
+     public static final LongAdder SCHEDULE_WAIT_NANOS = new LongAdder();
+     private static final AtomicBoolean TIMEOUT_WARNED = new AtomicBoolean();
+ 
+-    private static final ReentrantReadWriteLock GATE = new ReentrantReadWriteLock(true);
++    /**
++     * Read: every tick. Write: the global tick while it needs the server to itself. Not a ReentrantReadWriteLock: that one
++     * clears a ThreadLocal at every unlock, which walks over whatever dead entries plugins and the server left in the
++     * table of the thread, and by looking at them keeps the garbage collector from clearing them. After half a day of
++     * that a tick lost 3 ms here.
++     */
++    private static final java.util.concurrent.locks.StampedLock GATE = new java.util.concurrent.locks.StampedLock();
++    private static volatile Thread gateOwner; // who has the write lock
+     private static final Map<Object, Thread> OWNER = new ConcurrentHashMap<>();
+     private static final Map<Thread, State> STATES = new ConcurrentHashMap<>();
+ 
+@@ -72,6 +78,7 @@ public final class ParallelTicks {
+         final ArrayList<Loan> loans = new ArrayList<>(); // loans to give back at the end of a plugin call
+         final ArrayList<ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData>> kept = new ArrayList<>(); // regions a scheduler task touched and is not inside of now
+         final ArrayList<Loan> keptLoans = new ArrayList<>(); // the same for regions on loan
++        final ArrayList<Hold> held = new ArrayList<>(); // regions of second objects (player.showEntity(entity)), see hold
+         boolean overtook; // goes on although something of it is still lent, see goAhead
+         int busy; // > 0 while its region is in the middle of a change that nobody else may see, see beginChange
+         int keepFrame; // PluginLocks depth of the scheduler task that keeps them, 0 = none
+@@ -99,6 +106,10 @@ public final class ParallelTicks {
+         }
+     }
+ 
++    /** A region, or a loan, taken for a second object by the plugin call at {@code frame}. */
++    private record Hold(int frame, ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> region, Loan loan) {
++    }
++
+     private ParallelTicks() {
+     }
+ 
+@@ -140,7 +151,7 @@ public final class ParallelTicks {
+ 
+     public static void enterTick(final boolean global) {
+         final long start = System.nanoTime();
+-        GATE.readLock().lock();
++        GATE.readLock();
+         if (global) {
+             takeLane();
+             PluginLocks.globalFrame(true);
+@@ -161,7 +172,7 @@ public final class ParallelTicks {
+                 LOGGER.info("平行模式（近 {} 分鐘）：{}", REPORT_NANOS / 60_000_000_000L, report(true));
+             }
+         }
+-        GATE.readLock().unlock();
++        GATE.tryUnlockRead();
+     }
+ 
+     /** Held by the global tick, and by whoever stops the world. */
+@@ -245,8 +256,9 @@ public final class ParallelTicks {
+         endFrame(1);
+         PluginLocks.globalFrame(false);
+         dropLane();
+-        GATE.readLock().unlock();
+-        GATE.writeLock().lock();
++        GATE.tryUnlockRead();
++        final long stamp = GATE.writeLock();
++        gateOwner = Thread.currentThread();
+         final long start = System.nanoTime();
+         try {
+             action.run();
+@@ -255,8 +267,8 @@ public final class ParallelTicks {
+             EXCLUSIVE_WAIT_NANOS.add(start - begin);
+             HELD_NANOS.add(end - start);
+             HELD_BY.computeIfAbsent(what, k -> new LongAdder()).increment();
+-            GATE.readLock().lock();
+-            GATE.writeLock().unlock();
++            gateOwner = null;
++            GATE.tryConvertToReadLock(stamp); // always succeeds with a write lock
+             takeLane();
+             PluginLocks.globalFrame(true);
+         }
+@@ -405,7 +417,7 @@ public final class ParallelTicks {
+ 
+     /** True inside {@link #exclusive}: no region ticks and none can start. */
+     public static boolean isWorldStopped() {
+-        return GATE.isWriteLockedByCurrentThread();
++        return gateOwner == Thread.currentThread();
+     }
+ 
+     // ---------------------------------------------------------------- ownership
+@@ -627,6 +639,63 @@ public final class ParallelTicks {
+         return true;
+     }
+ 
++    // ---------------------------------------------------------------- second objects
++
++    /** How many regions are held by {@link #hold}, so that a call that needed none is over without a look at the thread. */
++    private static final java.util.concurrent.atomic.AtomicInteger HOLDS = new java.util.concurrent.atomic.AtomicInteger();
++
++    /**
++     * A bridged call runs in the region of its receiver. When it reaches into a second object of another region
++     * ({@code player.showEntity(plugin, entity)}, {@code mob.setTarget(player)}, {@code vehicle.addPassenger(entity)}) that
++     * region is taken as well, until the call is over; the current region stays the receiver's.
++     *
++     * @return false when the region is gone (merged or split), so it has to be looked up again
++     */
++    static boolean hold(final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> region) {
++        final int frame = PluginLocks.depth();
++        if (frame == 0) {
++            return true; // server code outside of any plugin call: nothing would give it back
++        }
++        Object got = acquire(region, 0);
++        if (got == Acquire.GONE) {
++            if (!acquireInactive(region)) {
++                return false;
++            }
++            got = Acquire.MARKED;
++        }
++        if (got == Acquire.MARKED) {
++            state().held.add(new Hold(frame, region, null));
++            HOLDS.incrementAndGet();
++        } else if (got instanceof Loan loan) {
++            state().held.add(new Hold(frame, null, loan));
++            HOLDS.incrementAndGet();
++        }
++        return true;
++    }
++
++    /** End of a bridged call: gives back what {@link #hold} took for it. */
++    static void endHolds() {
++        if (HOLDS.get() == 0) {
++            return;
++        }
++        final State st = STATES.get(Thread.currentThread());
++        if (st != null) {
++            endHolds(st, PluginLocks.depth());
++        }
++    }
++
++    private static void endHolds(final State st, final int frame) {
++        while (!st.held.isEmpty() && st.held.getLast().frame >= frame) {
++            final Hold hold = st.held.removeLast();
++            HOLDS.decrementAndGet();
++            if (hold.loan != null) {
++                leave(hold.loan);
++            } else {
++                release(hold.region);
++            }
++        }
++    }
++
+     private static Object acquire(final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> region, final int frame) {
+         HangShutdown.check();
+         final Thread me = Thread.currentThread();
+@@ -1047,6 +1116,16 @@ public final class ParallelTicks {
+         return TickRegionScheduler.getCurrentTickingTask() == io.papermc.paper.threadedregions.RegionizedServer.getGlobalTickData();
+     }
+ 
++    /** Whether this is the code of a scheduler task itself: no server code further up is in the middle of something. */
++    public static boolean inPlainTask() {
++        return ENABLED && isGlobalTick() && PluginLocks.depth() == 2;
++    }
++
++    /** Whether plugin code runs on a thread that works on regions. */
++    static boolean inPluginTick() {
++        return PluginLocks.depth() != 0 && TickRegionScheduler.foliage$isTickRunner();
++    }
++
+     /** Whether {@link #needWorld} would stop the other regions now. */
+     static boolean mayStop() {
+         if (PluginLocks.depth() == 0 || !TickRegionScheduler.foliage$isTickRunner() || isWorldStopped()) {
+@@ -1158,6 +1237,7 @@ public final class ParallelTicks {
+         if (st.overtook) {
+             awaitReturned(st);
+         }
++        endHolds(st, frame);
+         if (st.stopFrame == frame && frame != 0) {
+             resume(st);
+         }
+diff --git a/src/main/java/io/github/clre20/foliage/compat/PluginLocks.java b/src/main/java/io/github/clre20/foliage/compat/PluginLocks.java
+index 8729336e2077e796428f010b0ed47cc91c8322d3..48df4a6e274ae66cb0e5cf7ca821f5ac0cbe87b4 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/PluginLocks.java
++++ b/src/main/java/io/github/clre20/foliage/compat/PluginLocks.java
+@@ -18,7 +18,7 @@ import org.slf4j.Logger;
+  * Phase C, step 3: runtime plugin locks. Before plugin code runs (an event handler or a BukkitScheduler task) the locks
+  * of its {@link PluginAnalyzer.Plan} are taken:
+  * <ul>
+- *   <li>NONE - nothing (Folia-supported plugins);</li>
++ *   <li>NONE - no lock, only a frame (Folia-supported plugins);</li>
+  *   <li>PLUGIN - the plugin's own lock;</li>
+  *   <li>MULTI - the plugin's lock and the locks of the plugins it calls into;</li>
+  *   <li>GLOBAL - the global lock first, then the plugin locks (code that could not be analysed or checked).</li>
+@@ -144,13 +144,13 @@ public final class PluginLocks {
+         }
+         final Plugin plugin = registration.getPlugin();
+         final boolean foliaSupported = plugin.getPluginMeta().isFoliaSupported();
+-        if (foliaSupported && !movesPlayers(event)) {
+-            return null;
+-        }
+         final Exec exec = ACCEPTS.get(registration.getExecutor().getClass());
+         if (exec != null && !exec.event().isInstance(event)) {
+             return null; // the executor skips this event
+         }
++        if (foliaSupported && !movesPlayers(event)) {
++            return enterUnlocked();
++        }
+         if (foliaSupported) {
+             return take(plugin.getName(), OWN_LOCK.computeIfAbsent(plugin.getName(), name -> build(false, new TreeSet<>(java.util.Set.of(name)))), "事件", false);
+         }
+@@ -178,12 +178,8 @@ public final class PluginLocks {
+         final Object token;
+         if (!plugin.getPluginMeta().isFoliaSupported()) {
+             token = enterPlugin(plugin, "排程", true);
+-        } else if (ParallelTicks.ENABLED) {
+-            // written for regions that tick at once: no lock, but its server-wide calls stop the world like others' do
+-            DEPTH.get()[0]++;
+-            token = NO_LOCKS;
+         } else {
+-            return null;
++            token = enterUnlocked();
+         }
+         if (ParallelTicks.ENABLED) {
+             ParallelTicks.keepRegions(DEPTH.get()[0]);
+@@ -199,7 +195,16 @@ public final class PluginLocks {
+         if (!plugin.getPluginMeta().isFoliaSupported()) {
+             return enterPlugin(plugin, "區域排程", true);
+         }
+-        DEPTH.get()[0]++; // no lock, but its server-wide calls stop the other regions
++        return enterUnlocked();
++    }
++
++    /**
++     * Around code of a plugin that declares Folia support. It is written for regions that tick at once, so it takes no lock.
++     * It still sees a Paper server and takes its Paper code path, so whatever it reaches into has to be entered like for
++     * any other plugin, and that only happens inside a plugin frame.
++     */
++    private static Object enterUnlocked() {
++        DEPTH.get()[0]++;
+         return NO_LOCKS;
+     }
+ 
+@@ -238,8 +243,7 @@ public final class PluginLocks {
+             return null;
+         }
+         if (owner.getPluginMeta().isFoliaSupported()) {
+-            DEPTH.get()[0]++; // no lock, but its server-wide calls stop the other regions
+-            return NO_LOCKS;
++            return enterUnlocked();
+         }
+         return enterPlugin(owner, kind, false);
+     }
+@@ -276,7 +280,7 @@ public final class PluginLocks {
+     /** Whole-jar locks of the plugin. Without {@code stop} its GLOBAL plan takes the global lock but does not stop the other regions up front. */
+     private static Object enterPlugin(final Plugin owner, final String kind, final boolean stop) {
+         if (owner.getPluginMeta().isFoliaSupported()) {
+-            return null;
++            return enterUnlocked();
+         }
+         return take(owner.getName(), jarPlan(owner.getName()), kind, stop);
+     }
+@@ -355,9 +359,11 @@ public final class PluginLocks {
+         final TreeSet<String> names = new TreeSet<>();
+         String first = null;
+         boolean global = false;
++        boolean unlocked = false;
+         for (final org.bukkit.plugin.messaging.PluginMessageListenerRegistration reg : org.bukkit.Bukkit.getMessenger().getIncomingChannelRegistrations(channel)) {
+             final Plugin plugin = reg.getPlugin();
+             if (plugin.getPluginMeta().isFoliaSupported()) {
++                unlocked = true;
+                 continue;
+             }
+             final Resolved r = jarPlan(plugin.getName());
+@@ -367,7 +373,10 @@ public final class PluginLocks {
+                 first = plugin.getName();
+             }
+         }
+-        return first == null ? null : take(first, build(global, names), "訊息", false);
++        if (first == null) {
++            return unlocked ? enterUnlocked() : null;
++        }
++        return take(first, build(global, names), "訊息", false);
+     }
+ 
+     private static Plugin ownerOf(final org.bukkit.command.Command command) {
+diff --git a/src/main/java/io/github/clre20/foliage/compat/RegionBridgeTransformer.java b/src/main/java/io/github/clre20/foliage/compat/RegionBridgeTransformer.java
+index 75f3ef4519e375303959410debf63bed06a6cbe3..aa5617ed371b079f7bb4e2f318136baafbf56d6b 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/RegionBridgeTransformer.java
++++ b/src/main/java/io/github/clre20/foliage/compat/RegionBridgeTransformer.java
+@@ -127,7 +127,7 @@ public final class RegionBridgeTransformer {
+         }
+     }
+ 
+-    private enum Kind { ENTITY, BLOCK, CHUNK, INVENTORY, LOCATION, WORLD_XYZ, WORLD_XZ_BLOCK, WORLD_XZ_CHUNK, ARG_ENTITY, REFLECT, INTERNAL, PART }
++    enum Kind { ENTITY, BLOCK, CHUNK, INVENTORY, LOCATION, WORLD_XYZ, WORLD_XZ_BLOCK, WORLD_XZ_CHUNK, ARG_ENTITY, REFLECT, INTERNAL, PART }
+ 
+     private static final String[] PLATFORM_PREFIXES = {
+         "java/", "javax/", "jdk/", "sun/", "kotlin/", "scala/", "org/bukkit/", "net/minecraft/", "io/papermc/",
+@@ -441,6 +441,13 @@ public final class RegionBridgeTransformer {
+                             super.visitMethodInsn(Opcodes.INVOKESTATIC, BridgeClassVisitor.this.className, bridge.name(),
+                                 bridgeDesc(bridge.call()), BridgeClassVisitor.this.isInterface);
+                             return;
++                        } else if (opcode == Opcodes.INVOKESTATIC && levelParam(opcode, owner, Type.getArgumentTypes(mDesc)) >= 0
++                            && InternalAccess.placeArg(Type.getArgumentTypes(mDesc)) != -1) {
++                            // Block.dropResources(state, level, pos): runs where it happens
++                            final Bridge bridge = BridgeClassVisitor.this.bridgeFor(new Call(opcode, owner, mName, mDesc, itf), Kind.INTERNAL);
++                            super.visitMethodInsn(Opcodes.INVOKESTATIC, BridgeClassVisitor.this.className, bridge.name(),
++                                bridgeDesc(bridge.call()), BridgeClassVisitor.this.isInterface);
++                            return;
+                         } else if (opcode == Opcodes.INVOKESPECIAL && (access & Opcodes.ACC_STATIC) == 0) {
+                             // super.tick() of an entity class the plugin defines: the object is this
+                             super.visitVarInsn(Opcodes.ALOAD, 0);
+@@ -555,7 +562,13 @@ public final class RegionBridgeTransformer {
+                     mv.visitMethodInsn(Opcodes.INVOKESTATIC, CONTEXT, "enterInventory", "(Ljava/lang/Object;)Ljava/lang/Object;", false);
+                 }
+                 case LOCATION -> {
+-                    mv.visitVarInsn(Opcodes.ALOAD, slots[bridge.argIndex() + 1]); // +1: parameter 0 is the receiver
++                    if (bridge.argIndex() >= 0) {
++                        mv.visitVarInsn(Opcodes.ALOAD, 0);
++                        mv.visitVarInsn(Opcodes.ALOAD, slots[bridge.argIndex() + 1]); // +1: parameter 0 is the receiver
++                        mv.visitMethodInsn(Opcodes.INVOKESTATIC, CONTEXT, "enterWorldLocation", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", false);
++                        break;
++                    }
++                    mv.visitVarInsn(Opcodes.ALOAD, 0); // Location#getChunk...
+                     mv.visitMethodInsn(Opcodes.INVOKESTATIC, CONTEXT, "enterLocation", "(Ljava/lang/Object;)Ljava/lang/Object;", false);
+                 }
+                 case WORLD_XYZ -> { // (receiver, x, y, z, ...)
+@@ -575,13 +588,30 @@ public final class RegionBridgeTransformer {
+                     mv.visitMethodInsn(Opcodes.INVOKESTATIC, CONTEXT, "enterPart", "(Ljava/lang/Object;)Ljava/lang/Object;", false);
+                 }
+                 case INTERNAL -> {
+-                    mv.visitVarInsn(Opcodes.ALOAD, 0);
+-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, InternalAccess.OWNER, "enter", "(Ljava/lang/Object;)Ljava/lang/Object;", false);
++                    final int level = levelParam(call.opcode(), call.owner(), params);
++                    final int place = level < 0 ? -1 : InternalAccess.placeArg(params);
++                    if (place == -1) {
++                        mv.visitVarInsn(Opcodes.ALOAD, 0);
++                        mv.visitMethodInsn(Opcodes.INVOKESTATIC, InternalAccess.OWNER, "enter", "(Ljava/lang/Object;)Ljava/lang/Object;", false);
++                    } else {
++                        mv.visitVarInsn(Opcodes.ALOAD, slots[level]);
++                        if (place >= 0) {
++                            mv.visitVarInsn(Opcodes.ALOAD, slots[place]);
++                        } else {
++                            mv.visitVarInsn(Opcodes.DLOAD, slots[-2 - place]);
++                            mv.visitVarInsn(Opcodes.DLOAD, slots[-place]);
++                        }
++                        mv.visitInsn(InternalAccess.loads(call.name()) ? Opcodes.ICONST_1 : Opcodes.ICONST_0);
++                        mv.visitMethodInsn(Opcodes.INVOKESTATIC, InternalAccess.OWNER, "enterAt",
++                            place >= 0 ? "(Ljava/lang/Object;Ljava/lang/Object;Z)Ljava/lang/Object;" : "(Ljava/lang/Object;DDZ)Ljava/lang/Object;", false);
++                    }
+                 }
+                 case REFLECT -> { // (method, target, args)
++                    mv.visitVarInsn(Opcodes.ALOAD, slots[0]);
+                     mv.visitVarInsn(Opcodes.ALOAD, slots[1]);
+                     mv.visitVarInsn(Opcodes.ALOAD, slots[2]);
+-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, CONTEXT, "enterReflective", "(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;", false);
++                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, CONTEXT, "enterReflective",
++                        "(Ljava/lang/reflect/Method;Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;", false);
+                 }
+                 case ARG_ENTITY -> {
+                     mv.visitVarInsn(Opcodes.ALOAD, slots[bridge.argIndex() + (call.opcode() == Opcodes.INVOKESTATIC ? 0 : 1)]);
+@@ -610,7 +640,7 @@ public final class RegionBridgeTransformer {
+             }
+             mv.visitLabel(end);
+             mv.visitVarInsn(Opcodes.ALOAD, tokenSlot);
+-            mv.visitMethodInsn(Opcodes.INVOKESTATIC, CONTEXT, "exit", "(Ljava/lang/Object;)V", false);
++            mv.visitMethodInsn(Opcodes.INVOKESTATIC, CONTEXT, "leave", "(Ljava/lang/Object;)V", false);
+             if (ret.getSort() != Type.VOID) {
+                 mv.visitVarInsn(ret.getOpcode(Opcodes.ILOAD), resultSlot);
+             }
+@@ -627,7 +657,7 @@ public final class RegionBridgeTransformer {
+             }
+             mv.visitVarInsn(Opcodes.ASTORE, excSlot);
+             mv.visitVarInsn(Opcodes.ALOAD, tokenSlot);
+-            mv.visitMethodInsn(Opcodes.INVOKESTATIC, CONTEXT, "exit", "(Ljava/lang/Object;)V", false);
++            mv.visitMethodInsn(Opcodes.INVOKESTATIC, CONTEXT, "leave", "(Ljava/lang/Object;)V", false);
+             mv.visitVarInsn(Opcodes.ALOAD, excSlot);
+             mv.visitInsn(Opcodes.ATHROW);
+             mv.visitMaxs(0, 0); // computed
+@@ -635,6 +665,22 @@ public final class RegionBridgeTransformer {
+         }
+     }
+ 
++    /** Which parameter of the bridge (the receiver first) is the level the call works on; -1 for calls that belong to an entity or a chunk. */
++    static int levelParam(final int opcode, final String owner, final Type[] params) {
++        if (opcode != Opcodes.INVOKESTATIC && owner.startsWith("net/minecraft/world/entity/") && !owner.endsWith("/PoiManager")
++            || owner.startsWith("net/minecraft/world/level/block/entity/") && opcode != Opcodes.INVOKESTATIC
++            || owner.startsWith("net/minecraft/world/level/chunk/") || owner.startsWith("net/minecraft/server/level/ServerPlayer")
++            || owner.startsWith("net/minecraft/server/network/")) {
++            return -1;
++        }
++        for (int i = 0; i < params.length; i++) {
++            if (InternalAccess.isLevel(params[i])) {
++                return i;
++            }
++        }
++        return -1;
++    }
++
+     static String bridgeDesc(final Call call) {
+         if (call.opcode() == Opcodes.INVOKESTATIC) {
+             return call.desc();
+diff --git a/src/main/java/io/github/clre20/foliage/compat/RegionContext.java b/src/main/java/io/github/clre20/foliage/compat/RegionContext.java
+index b8d2e0a7f2bfcdfe328dd4b1baf5f425db37508a..99a828ea4198838692e1c10dcec1a90de4cbe27e 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/RegionContext.java
++++ b/src/main/java/io/github/clre20/foliage/compat/RegionContext.java
+@@ -106,6 +106,14 @@ public final class RegionContext {
+         return enterWorld(loc.getWorld(), loc.getBlockX() >> 4, loc.getBlockZ() >> 4);
+     }
+ 
++    /** A method of {@code world}: like Paper it uses the coordinates in that world, whatever world the location names. */
++    public static Object enterWorldLocation(final Object world, final Object location) {
++        if (!SerialMode.ENABLED || !(location instanceof Location loc)) {
++            return NONE;
++        }
++        return enterWorld(world, loc.getBlockX() >> 4, loc.getBlockZ() >> 4);
++    }
++
+     public static Object enterChunk(final Object chunk) {
+         if (!SerialMode.ENABLED || !(chunk instanceof Chunk c)) {
+             return NONE;
+@@ -141,6 +149,65 @@ public final class RegionContext {
+         return NONE;
+     }
+ 
++    /** Reflective {@code Method#invoke} of a plugin; the API is entered like the call would be without reflection. */
++    public static Object enterReflective(final java.lang.reflect.Method method, final Object target, final Object[] args) {
++        if (!SerialMode.ENABLED || target == null || method == null || !TickRegionScheduler.canSwapTickingRegion()) {
++            return NONE;
++        }
++        if (target instanceof CraftWorld || target instanceof Location) {
++            final RegionBridgeTransformer.Kind kind = RegionBridgeTransformer.classify(
++                target instanceof Location ? "org/bukkit/Location" : "org/bukkit/World", method.getName(), org.objectweb.asm.Type.getMethodDescriptor(method));
++            if (kind == null || args == null && target instanceof CraftWorld) {
++                return NONE;
++            }
++            switch (kind) {
++                case LOCATION -> {
++                    if (target instanceof Location) {
++                        return enterLocation(target);
++                    }
++                    for (final Object arg : args) {
++                        if (arg instanceof Location) {
++                            return enterWorldLocation(target, arg);
++                        }
++                    }
++                }
++                case WORLD_XYZ -> {
++                    if (args.length > 2 && args[0] instanceof Integer x && args[2] instanceof Integer z) {
++                        return enterWorldBlock(target, x, z);
++                    }
++                }
++                case WORLD_XZ_BLOCK -> {
++                    if (args.length > 1 && args[0] instanceof Integer x && args[1] instanceof Integer z) {
++                        return enterWorldBlock(target, x, z);
++                    }
++                }
++                case WORLD_XZ_CHUNK -> {
++                    if (args.length > 1 && args[0] instanceof Integer x && args[1] instanceof Integer z) {
++                        return enterWorldChunk(target, x, z);
++                    }
++                }
++                default -> {
++                }
++            }
++            return NONE;
++        }
++        if (target instanceof Chunk) {
++            return enterChunk(target);
++        }
++        if (target instanceof org.bukkit.inventory.Inventory) {
++            return enterInventory(target);
++        }
++        if (target instanceof org.bukkit.inventory.InventoryView || target instanceof org.bukkit.craftbukkit.attribute.CraftAttributeInstance
++            || target instanceof com.destroystokyo.paper.entity.PaperPathfinder) {
++            return enterPart(target);
++        }
++        if (target instanceof ServerLevel || target instanceof net.minecraft.server.level.ServerChunkCache
++            || target instanceof net.minecraft.world.entity.ai.village.poi.PoiManager || target instanceof net.minecraft.world.level.chunk.LevelChunk) {
++            return InternalAccess.enterReflective(method, target, args);
++        }
++        return enterReflective(target, args);
++    }
++
+     /** Reflective {@code Method#invoke}: enter the region of an NMS entity, block entity or level + block position target. */
+     public static Object enterReflective(final Object target, final Object[] args) {
+         if (!SerialMode.ENABLED || target == null || !TickRegionScheduler.canSwapTickingRegion()) {
+@@ -205,6 +272,27 @@ public final class RegionContext {
+         return token;
+     }
+ 
++    /**
++     * Like {@link #enterIfForeign}, for block updates requested by plugins that use server code directly (WorldEdit): loads
++     * the chunk when it is not loaded, as Paper does.
++     */
++    public static Object enterForUpdate(final net.minecraft.world.level.Level world, final net.minecraft.core.BlockPos pos) {
++        if (!SerialMode.ENABLED || !(world instanceof ServerLevel level) || !inPluginCall() || !TickThread.isTickThread()) {
++            return null;
++        }
++        final int chunkX = pos.getX() >> 4;
++        final int chunkZ = pos.getZ() >> 4;
++        if (TickThread.isTickThreadFor(level, chunkX, chunkZ)) {
++            return null;
++        }
++        final Object token = enter(level, chunkX, chunkZ, true);
++        if (token != NONE && TickThread.isTickThreadFor(level, chunkX, chunkZ)) {
++            return token;
++        }
++        exit(token);
++        return null;
++    }
++
+     /** Server code running outside any region (global tick, console, functions) that touches one chunk of a level. */
+     public static Object enterLevelChunk(final ServerLevel level, final int chunkX, final int chunkZ) {
+         if (!SerialMode.ENABLED) {
+@@ -213,6 +301,10 @@ public final class RegionContext {
+         return enter(level, chunkX, chunkZ, true);
+     }
+ 
++    static Object enterLevel(final ServerLevel level, final int chunkX, final int chunkZ, final boolean load) {
++        return enter(level, chunkX, chunkZ, load);
++    }
++
+     public static Object enterWorldChunk(final Object world, final int chunkX, final int chunkZ) {
+         if (!SerialMode.ENABLED) {
+             return NONE;
+@@ -380,6 +472,38 @@ public final class RegionContext {
+         }
+     }
+ 
++    /**
++     * A second object of a call, from {@code CraftEntity#getHandle}: Paper lets plugins combine entities anywhere in the
++     * server, so its region is taken until the call is over. False only where nothing may be switched.
++     */
++    public static boolean reach(final net.minecraft.world.entity.Entity entity) {
++        if (!SerialMode.ENABLED || !TickRegionScheduler.canSwapTickingRegion()) {
++            return false;
++        }
++        if (!ParallelTicks.ENABLED || !TickRegionScheduler.foliage$isTickRunner() || !(entity.level() instanceof ServerLevel level)) {
++            return true;
++        }
++        for (int attempt = 0; attempt < 100; attempt++) {
++            final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> region =
++                level.regioniser.getRegionAtUnsynchronised(entity.chunkPosition().x(), entity.chunkPosition().z());
++            if (region == null || region == TickRegionScheduler.getCurrentRegion() || ParallelTicks.hold(region)) {
++                break; // no region: removed, or never added to the world
++            }
++        }
++        return true;
++    }
++
++    /** Whether plugin code is running (or the global tick), not the server's own work in a region tick. */
++    public static boolean inPluginCall() {
++        return PluginLocks.depth() != 0;
++    }
++
++    /** End of a bridged call: {@link #exit}, then what {@link #reach} took. */
++    public static void leave(final Object token) {
++        exit(token);
++        ParallelTicks.endHolds();
++    }
++
+     @SuppressWarnings("unchecked")
+     public static void exit(final Object token) {
+         if (token == NONE) {
+diff --git a/src/main/java/io/papermc/paper/plugin/manager/PaperPermissionManager.java b/src/main/java/io/papermc/paper/plugin/manager/PaperPermissionManager.java
+index 9ddbb2d72e11c6abbbdb866f3010f276efceda41..06420f19f7e8a74557f047fb8260800f9d637b49 100644
+--- a/src/main/java/io/papermc/paper/plugin/manager/PaperPermissionManager.java
++++ b/src/main/java/io/papermc/paper/plugin/manager/PaperPermissionManager.java
+@@ -65,6 +65,12 @@ abstract class PaperPermissionManager implements PermissionManager {
+         } // Folia - synchronized
+         // Folia start - synchronize this class - we hold a lock now, prevent deadlock by moving this out
+         if (recalc != null) {
++            // Foliage start
++            if (perm.getDefault() == PermissionDefault.TRUE) {
++                this.dirtyPermissibles(true);
++                this.dirtyPermissibles(false);
++            } else
++            // Foliage end
+             if (recalc.booleanValue()) {
+                 this.dirtyPermissibles(true);
+             } else {
+@@ -106,6 +112,12 @@ abstract class PaperPermissionManager implements PermissionManager {
+         } // Folia - synchronized
+         // Folia start - synchronize this class - we hold a lock now, prevent deadlock by moving this out
+         if (recalc != null) {
++            // Foliage start
++            if (perm.getDefault() == PermissionDefault.TRUE) {
++                this.dirtyPermissibles(true);
++                this.dirtyPermissibles(false);
++            } else
++            // Foliage end
+             if (recalc.booleanValue()) {
+                 this.dirtyPermissibles(true);
+             } else {
+@@ -116,6 +128,14 @@ abstract class PaperPermissionManager implements PermissionManager {
+     }
+ 
+     private Boolean calculatePermissionDefault(@NotNull Permission perm, boolean dirty) { // Folia - synchronize this class
++        // Foliage start - Folia returned here after the first set, so permissions with "default: true" never reached players who are not op
++        final boolean everyone = perm.getDefault() == PermissionDefault.TRUE;
++        if (everyone) {
++            this.defaultPerms().get(true).add(perm);
++            this.defaultPerms().get(false).add(perm);
++            return dirty ? Boolean.TRUE : null;
++        }
++        // Foliage end
+         if ((perm.getDefault() == PermissionDefault.OP) || (perm.getDefault() == PermissionDefault.TRUE)) {
+             this.defaultPerms().get(true).add(perm);
+             if (dirty) {
+diff --git a/src/main/java/org/bukkit/craftbukkit/CraftRegionAccessor.java b/src/main/java/org/bukkit/craftbukkit/CraftRegionAccessor.java
+index 90ebb391f7fc4dd5499ac58567b0a587b3b5b9ba..8ad95a013bd08a922d50bb4f1e6168cb510ab5b5 100644
+--- a/src/main/java/org/bukkit/craftbukkit/CraftRegionAccessor.java
++++ b/src/main/java/org/bukkit/craftbukkit/CraftRegionAccessor.java
+@@ -161,6 +161,19 @@ public abstract class CraftRegionAccessor implements RegionAccessor {
+     }
+ 
+     public boolean generateTree(WorldGenLevel access, ChunkGenerator chunkGenerator, BlockPos pos, RandomSource random, TreeType treeType) {
++        // Foliage start - serial mode: from another region, or a chunk that is not loaded
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED && access instanceof net.minecraft.server.level.ServerLevel level && ca.spottedleaf.moonrise.common.util.TickThread.isTickThread()
++            && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(level, pos)) {
++            final Object token = io.github.clre20.foliage.compat.RegionContext.enterLevelChunk(level, pos.getX() >> 4, pos.getZ() >> 4);
++            try {
++                if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(level, pos)) {
++                    return this.generateTree(access, chunkGenerator, pos, random, treeType);
++                }
++            } finally {
++                io.github.clre20.foliage.compat.RegionContext.exit(token);
++            }
++        }
++        // Foliage end - serial mode
+         if (treeType == TreeType.CHORUS_PLANT) {
+             ChorusFlowerBlock.generatePlant(access, pos, random, 8);
+             return true;
+diff --git a/src/main/java/org/bukkit/craftbukkit/CraftServer.java b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
+index 6f58090e6432994c877f1a8a2054730bb8d4e40c..54599594e2abc173ce9c566ce9d35a8bed05f5aa 100644
+--- a/src/main/java/org/bukkit/craftbukkit/CraftServer.java
++++ b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
+@@ -310,6 +310,7 @@ public final class CraftServer implements Server {
+ 
+     @Override
+     public final boolean isOwnedByCurrentRegion(World world, io.papermc.paper.math.Position position) {
++        if (foliage$anywhere()) return true; // Foliage - serial mode
+         return ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(
+             ((CraftWorld) world).getHandle(), position.blockX() >> 4, position.blockZ() >> 4
+         );
+@@ -317,6 +318,7 @@ public final class CraftServer implements Server {
+ 
+     @Override
+     public final boolean isOwnedByCurrentRegion(World world, io.papermc.paper.math.Position position, int squareRadiusChunks) {
++        if (foliage$anywhere()) return true; // Foliage - serial mode
+         return ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(
+             ((CraftWorld) world).getHandle(), position.blockX() >> 4, position.blockZ() >> 4, squareRadiusChunks
+         );
+@@ -324,6 +326,7 @@ public final class CraftServer implements Server {
+ 
+     @Override
+     public final boolean isOwnedByCurrentRegion(Location location) {
++        if (foliage$anywhere()) return true; // Foliage - serial mode
+         World world = location.getWorld();
+         return ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(
+             ((CraftWorld) world).getHandle(), location.getBlockX() >> 4, location.getBlockZ() >> 4
+@@ -332,6 +335,7 @@ public final class CraftServer implements Server {
+ 
+     @Override
+     public final boolean isOwnedByCurrentRegion(Location location, int squareRadiusChunks) {
++        if (foliage$anywhere()) return true; // Foliage - serial mode
+         World world = location.getWorld();
+         return ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(
+             ((CraftWorld) world).getHandle(), location.getBlockX() >> 4, location.getBlockZ() >> 4, squareRadiusChunks
+@@ -340,6 +344,7 @@ public final class CraftServer implements Server {
+ 
+     @Override
+     public final boolean isOwnedByCurrentRegion(World world, int chunkX, int chunkZ) {
++        if (foliage$anywhere()) return true; // Foliage - serial mode
+         return ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(
+             ((CraftWorld) world).getHandle(), chunkX, chunkZ
+         );
+@@ -347,6 +352,7 @@ public final class CraftServer implements Server {
+ 
+     @Override
+     public final boolean isOwnedByCurrentRegion(World world, int chunkX, int chunkZ, int squareRadiusChunks) {
++        if (foliage$anywhere()) return true; // Foliage - serial mode
+         return ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(
+             ((CraftWorld) world).getHandle(), chunkX, chunkZ, squareRadiusChunks
+         );
+@@ -354,6 +360,7 @@ public final class CraftServer implements Server {
+ 
+     @Override
+     public final boolean isOwnedByCurrentRegion(World world, int minChunkX, int minChunkZ, int maxChunkX, int maxChunkZ) {
++        if (foliage$anywhere()) return true; // Foliage - serial mode
+         return ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(
+             ((CraftWorld) world).getHandle(), minChunkX, minChunkZ, maxChunkX, maxChunkZ
+         );
+@@ -361,13 +368,21 @@ public final class CraftServer implements Server {
+ 
+     @Override
+     public final boolean isOwnedByCurrentRegion(Entity entity) {
++        if (foliage$anywhere()) return true; // Foliage - serial mode
+         return ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(((org.bukkit.craftbukkit.entity.CraftEntity) entity).getHandleRaw());
+     }
+ 
+     @Override
+     public final boolean isGlobalTickThread() {
++        if (foliage$anywhere()) return true; // Foliage - serial mode
+         return io.papermc.paper.threadedregions.RegionizedServer.isGlobalTickThread(); // Folia - region threading API
+     }
++
++    // Foliage start - serial mode: as on Paper, a tick thread may work with everything (region bridges take care of it)
++    private static boolean foliage$anywhere() {
++        return io.github.clre20.foliage.compat.SerialMode.ENABLED && ca.spottedleaf.moonrise.common.util.TickThread.isTickThread();
++    }
++    // Foliage end - serial mode
+     // Paper end - Folia reagion threading API
+ 
+     static {
+@@ -923,6 +938,19 @@ public final class CraftServer implements Server {
+         Preconditions.checkArgument(rawSender != null, "sender cannot be null");
+         Preconditions.checkArgument(commandLine != null, "commandLine cannot be null");
+         org.spigotmc.AsyncCatcher.catchOp("Command Dispatched Async: " + commandLine); // Spigot // Paper - Include command in error message
++        // Foliage start - serial mode: Paper runs a command for a player from anywhere (menus do it in scheduler tasks)
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED && rawSender instanceof org.bukkit.craftbukkit.entity.CraftEntity sender
++            && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(sender.getHandleRaw())) {
++            final Object token = io.github.clre20.foliage.compat.RegionContext.enterEntity(sender);
++            try {
++                if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(sender.getHandleRaw())) {
++                    return this.dispatchCommand(rawSender, commandLine);
++                }
++            } finally {
++                io.github.clre20.foliage.compat.RegionContext.exit(token);
++            }
++        }
++        // Foliage end - serial mode
+         // Folia start - region threading
+         if ((rawSender instanceof Entity entity)) {
+             ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(((org.bukkit.craftbukkit.entity.CraftEntity)entity).getHandle(), "Dispatching command async");
+diff --git a/src/main/java/org/bukkit/craftbukkit/CraftWorld.java b/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
+index 35481c25e9b71fccc380bc950764bd5b36c93f31..f99be38706f53b13a7128367e53ddcded6253c11 100644
+--- a/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
++++ b/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
+@@ -435,6 +435,16 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+ 
+     @Override
+     public boolean isChunkGenerated(int x, int z) {
++        // Foliage start - serial mode: a tick thread must not wait for another region, or for the task queue of a chunk without
++        // one: that is worked off by the global tick, which may be the one waiting here
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED && ca.spottedleaf.moonrise.common.util.TickThread.isTickThread() && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.getHandle(), x, z)) {
++            return switch (FeatureHooks.getChunkGenerationState(this.world, x, z)) {
++                case GENERATED -> true;
++                case NOT_GENERATED, PARTIAL -> false;
++                case OUTDATED -> this.world.getChunkSource().getChunk(x, z, ChunkStatus.EMPTY, true).getPersistedStatus() == ChunkStatus.FULL; // has to be upgraded to tell
++            };
++        }
++        // Foliage end - serial mode
+         // Paper start - Fix this method
+         if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.getHandle(), x, z)) { // Folia - region threading
+             return java.util.concurrent.CompletableFuture.supplyAsync(() -> {
+@@ -507,6 +517,18 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+     }
+ 
+     private boolean unloadChunk0(int x, int z, boolean save) {
++        // Foliage start - serial mode: called from another region
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED && ca.spottedleaf.moonrise.common.util.TickThread.isTickThread() && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.world, x, z)) {
++            final Object token = io.github.clre20.foliage.compat.RegionContext.enterWorldChunk(this, x, z);
++            try {
++                if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.world, x, z)) {
++                    return this.unloadChunk0(x, z, save);
++                }
++            } finally {
++                io.github.clre20.foliage.compat.RegionContext.exit(token);
++            }
++        }
++        // Foliage end - serial mode
+         ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this.world, x, z, "Cannot unload chunk asynchronously"); // Folia - region threading
+         if (!this.isChunkLoaded(x, z)) {
+             return true;
+@@ -575,6 +597,18 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+ 
+     @Override
+     public boolean loadChunk(int x, int z, boolean generate) {
++        // Foliage start - serial mode: called from another region
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED && ca.spottedleaf.moonrise.common.util.TickThread.isTickThread() && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.world, x, z)) {
++            final Object token = io.github.clre20.foliage.compat.RegionContext.enterWorldChunk(this, x, z);
++            try {
++                if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.world, x, z)) {
++                    return this.loadChunk(x, z, generate);
++                }
++            } finally {
++                io.github.clre20.foliage.compat.RegionContext.exit(token);
++            }
++        }
++        // Foliage end - serial mode
+         if (!this.foliage$serialSyncLoad(x, z)) // Foliage - serial mode: Paper sync loads unloaded chunks here
+         ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this.getHandle(), x, z, "May not sync load chunks asynchronously"); // Folia - region threading
+         warnUnsafeChunk("loading a faraway chunk", x, z); // Paper
+@@ -792,6 +826,18 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+ 
+     @Override
+     public boolean generateTree(Location loc, TreeType type, BlockChangeDelegate delegate) {
++        // Foliage start - serial mode: from another region, or a chunk that is not loaded
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED && ca.spottedleaf.moonrise.common.util.TickThread.isTickThread() && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.world, loc.getBlockX() >> 4, loc.getBlockZ() >> 4)) {
++            final Object token = io.github.clre20.foliage.compat.RegionContext.enterWorldBlock(this, loc.getBlockX(), loc.getBlockZ());
++            try {
++                if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.world, loc.getBlockX() >> 4, loc.getBlockZ() >> 4)) {
++                    return this.generateTree(loc, type, delegate);
++                }
++            } finally {
++                io.github.clre20.foliage.compat.RegionContext.exit(token);
++            }
++        }
++        // Foliage end - serial mode
+         ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this.world, loc.getX(), loc.getZ(), "Cannot generate tree asynchronously"); // Folia - region threading
+         io.papermc.paper.threadedregions.RegionizedWorldData worldData = world.getCurrentWorldData(); // Folia - region threading
+         worldData.captureTreeGeneration = true; // Folia - region threading
+@@ -943,6 +989,18 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+ 
+     private boolean createExplosion(double x, double y, double z, float power, boolean setFire, boolean breakBlocks, Entity source, Consumer<net.minecraft.world.level.ServerExplosion> configurator) {
+         // Paper end - expand explosion API
++        // Foliage start - serial mode: called from another region
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED && ca.spottedleaf.moonrise.common.util.TickThread.isTickThread() && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.world, org.bukkit.util.NumberConversions.floor(x) >> 4, org.bukkit.util.NumberConversions.floor(z) >> 4)) {
++            final Object token = io.github.clre20.foliage.compat.RegionContext.enterWorldBlock(this, (org.bukkit.util.NumberConversions.floor(x) >> 4) << 4, (org.bukkit.util.NumberConversions.floor(z) >> 4) << 4);
++            try {
++                if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.world, org.bukkit.util.NumberConversions.floor(x) >> 4, org.bukkit.util.NumberConversions.floor(z) >> 4)) {
++                    return this.createExplosion(x, y, z, power, setFire, breakBlocks, source, configurator);
++                }
++            } finally {
++                io.github.clre20.foliage.compat.RegionContext.exit(token);
++            }
++        }
++        // Foliage end - serial mode
+         ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this.world, x, z, "Cannot create explosion asynchronously"); // Folia - region threading
+         net.minecraft.world.level.Level.ExplosionInteraction explosionType;
+         if (!breakBlocks) {
+@@ -1028,6 +1086,19 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+     @Override
+     public void setBiome(int x, int y, int z, Holder<net.minecraft.world.level.biome.Biome> biome) {
+         BlockPos pos = new BlockPos(x, 0, z);
++        // Foliage start - serial mode: called from another region
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED && ca.spottedleaf.moonrise.common.util.TickThread.isTickThread() && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.world, x >> 4, z >> 4)) {
++            final Object token = io.github.clre20.foliage.compat.RegionContext.enterWorldChunk(this, x >> 4, z >> 4);
++            try {
++                if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.world, x >> 4, z >> 4)) {
++                    this.setBiome(x, y, z, biome);
++                    return;
++                }
++            } finally {
++                io.github.clre20.foliage.compat.RegionContext.exit(token);
++            }
++        }
++        // Foliage end - serial mode
+         ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this.world, pos, "Cannot retrieve chunk asynchronously"); // Folia - region threading
+         if (this.world.hasChunkAt(pos)) {
+             net.minecraft.world.level.chunk.LevelChunk chunk = this.world.getChunkAt(pos);
+@@ -1997,6 +2068,21 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+ 
+     @Override
+     public void sendGameEvent(Entity sourceEntity, org.bukkit.GameEvent gameEvent, Vector position) {
++        // Foliage start - serial mode: Paper sends it wherever it is, and does nothing in unloaded chunks
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED && ca.spottedleaf.moonrise.common.util.TickThread.isTickThread()) {
++            final int chunkX = org.bukkit.util.NumberConversions.floor(position.getX()) >> 4;
++            final int chunkZ = org.bukkit.util.NumberConversions.floor(position.getZ()) >> 4;
++            final Object token = io.github.clre20.foliage.compat.RegionContext.enterWorldChunk(this, chunkX, chunkZ);
++            try {
++                if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.world, chunkX, chunkZ)) {
++                    getHandle().gameEvent(sourceEntity != null ? ((CraftEntity) sourceEntity).getHandle(): null, net.minecraft.core.registries.BuiltInRegistries.GAME_EVENT.get(org.bukkit.craftbukkit.util.CraftNamespacedKey.toMinecraft(gameEvent.getKey())).orElseThrow(), org.bukkit.craftbukkit.util.CraftVector.toBlockPos(position));
++                }
++            } finally {
++                io.github.clre20.foliage.compat.RegionContext.exit(token);
++            }
++            return;
++        }
++        // Foliage end - serial mode
+         // Folia start - region threading
+         if (sourceEntity != null && !Bukkit.isOwnedByCurrentRegion(sourceEntity)) {
+             throw new IllegalStateException("Cannot send game event asynchronously");
+diff --git a/src/main/java/org/bukkit/craftbukkit/entity/CraftEntity.java b/src/main/java/org/bukkit/craftbukkit/entity/CraftEntity.java
+index cf5a45e84a0c1822de0b0c96ac4606e629aa056c..6bada640c0888adf95ad79afac0cf2258f8c0911 100644
+--- a/src/main/java/org/bukkit/craftbukkit/entity/CraftEntity.java
++++ b/src/main/java/org/bukkit/craftbukkit/entity/CraftEntity.java
+@@ -333,8 +333,8 @@ public abstract class CraftEntity implements org.bukkit.entity.Entity {
+         }
+         if (location.getWorld() != this.getWorld()
+             || !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(((org.bukkit.craftbukkit.CraftWorld) location.getWorld()).getHandle(), location.getBlockX() >> 4, location.getBlockZ() >> 4)
+-            || !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.getHandleRaw())) {
+-            final java.util.concurrent.CompletableFuture<Boolean> teleport = this.teleportAsync(location, cause, flags);
++            || !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.getHandleRaw()) || this.getHandleRaw() instanceof net.minecraft.server.level.ServerPlayer moving && moving.foliage$onItsWay()) {
++            final java.util.concurrent.CompletableFuture<Boolean> teleport = this.foliage$teleport(location, cause, flags);
+             return !teleport.isDone() || teleport.join(); // false when a plugin cancelled it
+         }
+         // Foliage end - serial mode
+@@ -554,6 +554,7 @@ public abstract class CraftEntity implements org.bukkit.entity.Entity {
+         Preconditions.checkArgument(!this.equals(passenger), "Entity cannot ride itself.");
+         if (passenger instanceof CraftEntity) {
+             this.eject();
++            this.foliage$bring((CraftEntity) passenger); // Foliage - serial mode
+             return ((CraftEntity) passenger).getHandle().startRiding(this.getHandle());
+         } else {
+             return false;
+@@ -570,9 +571,29 @@ public abstract class CraftEntity implements org.bukkit.entity.Entity {
+         Preconditions.checkArgument(passenger != null, "Entity passenger cannot be null");
+         Preconditions.checkArgument(!this.equals(passenger), "Entity cannot ride itself.");
+ 
++        this.foliage$bring((CraftEntity) passenger); // Foliage - serial mode
+         return ((CraftEntity) passenger).getHandle().startRiding(this.getHandle(), true, true);
+     }
+ 
++    // Foliage start - serial mode: on Paper a passenger from far away moves to its vehicle with the next tick; vehicle and
++    // passenger have to be in the same region for that, so it moves right away
++    private void foliage$bring(final CraftEntity passenger) {
++        final Entity rider = passenger.getHandleRaw();
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED && rider.level() == this.entity.level() && !rider.isRemoved() && ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.entity)
++            && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(rider)) {
++            final Location to = this.getLocation();
++            to.setYaw(rider.getYRot());
++            to.setPitch(rider.getXRot());
++            final Object token = io.github.clre20.foliage.compat.RegionContext.enterEntity(passenger); // teleports start in the region of the entity
++            try {
++                passenger.teleport(to);
++            } finally {
++                io.github.clre20.foliage.compat.RegionContext.exit(token);
++            }
++        }
++    }
++    // Foliage end - serial mode
++
+     @Override
+     public boolean removePassenger(org.bukkit.entity.Entity passenger) {
+         Preconditions.checkArgument(passenger != null, "Entity passenger cannot be null");
+@@ -1212,9 +1233,22 @@ public abstract class CraftEntity implements org.bukkit.entity.Entity {
+         return CraftEntity.perm;
+     }
+ 
++    // Foliage start - serial mode: teleport(...), which is done when it returns on Paper. In a scheduler task it is here too when
++    // the destination is loaded; in an event the server may still be working with the entity, so it arrives a moment later
++    protected final CompletableFuture<Boolean> foliage$teleport(final Location location, final TeleportCause cause, final TeleportFlag... teleportFlags) {
++        final boolean now = io.github.clre20.foliage.compat.ParallelTicks.inPlainTask()
++            && ((CraftWorld) location.getWorld()).getHandle().getChunkIfLoaded(location.getBlockX() >> 4, location.getBlockZ() >> 4) != null;
++        return this.foliage$teleportAsync(location, cause, now ? Entity.FOLIAGE_TELEPORT_FLAG_NOW : 0L);
++    }
++    // Foliage end - serial mode
++
+     // Paper start - more teleport API / async chunk API
+     @Override
+     public CompletableFuture<Boolean> teleportAsync(final Location location, final TeleportCause cause, final TeleportFlag... teleportFlags) {
++        return this.foliage$teleportAsync(location, cause, 0L);
++    }
++
++    private CompletableFuture<Boolean> foliage$teleportAsync(final Location location, final TeleportCause cause, final long foliageFlags) {
+         Preconditions.checkArgument(location != null, "location cannot be null");
+         Preconditions.checkArgument(location.getWorld() != null, "Target world cannot be null");
+         Preconditions.checkState(!this.entity.generation, "Cannot teleport entity to an other world during world generation");
+@@ -1229,7 +1263,7 @@ public abstract class CraftEntity implements org.bukkit.entity.Entity {
+                 new net.minecraft.world.phys.Vec3(locationClone.getX(), locationClone.getY(), locationClone.getZ()),
+                 locationClone.getYaw(), locationClone.getPitch(), net.minecraft.world.phys.Vec3.ZERO,
+                 cause == null ? TeleportCause.UNKNOWN : cause,
+-                Entity.TELEPORT_FLAG_LOAD_CHUNK | Entity.TELEPORT_FLAG_TELEPORT_PASSENGERS, // preserve behavior with old API: dismount the entity so it can teleport
++                Entity.TELEPORT_FLAG_LOAD_CHUNK | Entity.TELEPORT_FLAG_TELEPORT_PASSENGERS | foliageFlags, // preserve behavior with old API: dismount the entity so it can teleport
+                 (Entity entityTp) -> {
+                     ret.complete(Boolean.TRUE);
+                 }
+@@ -1238,7 +1272,8 @@ public abstract class CraftEntity implements org.bukkit.entity.Entity {
+                 ret.complete(Boolean.FALSE);
+             }
+         };
+-        if (org.bukkit.Bukkit.isOwnedByCurrentRegion(this)) {
++        if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.getHandleRaw())
++            && !(this.getHandleRaw() instanceof net.minecraft.server.level.ServerPlayer moving && moving.foliage$onItsWay())) { // Foliage - a teleport during another one waits for its end; the API answers like Paper
+             // Foliage start - serial mode: in PlayerJoinEvent the player is not tracked yet, so it cannot leave its region;
+             // teleport as soon as the login is complete (the last request wins, like consecutive teleports)
+             if (io.github.clre20.foliage.compat.SerialMode.ENABLED && this.entity instanceof net.minecraft.server.level.ServerPlayer player && player.suppressTrackerForLogin) {
+@@ -1353,6 +1388,12 @@ public abstract class CraftEntity implements org.bukkit.entity.Entity {
+     public boolean spawnAt(Location location, CreatureSpawnEvent.SpawnReason reason) {
+         Preconditions.checkNotNull(location, "location cannot be null");
+         Preconditions.checkNotNull(reason, "reason cannot be null");
++        // Foliage start - serial mode: an entity that is in the world already is not spawned again, and cannot be moved to another region like this
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED && this.entity.valid && (this.entity.level() != ((CraftWorld) location.getWorld()).getHandle()
++            || !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.entity.level(), location.getBlockX() >> 4, location.getBlockZ() >> 4))) {
++            return false;
++        }
++        // Foliage end - serial mode
+         this.entity.setLevel(((CraftWorld) location.getWorld()).getHandle());
+         this.entity.setPos(location.getX(), location.getY(), location.getZ());
+         this.entity.setRot(location.getYaw(), location.getPitch());
+diff --git a/src/main/java/org/bukkit/craftbukkit/entity/CraftMob.java b/src/main/java/org/bukkit/craftbukkit/entity/CraftMob.java
+index c9ef1d36d8c1ea7307ccf58636b1c9ce7ee38dfe..5cafe49cbc8fc120672aab97405b584a4b69f950 100644
+--- a/src/main/java/org/bukkit/craftbukkit/entity/CraftMob.java
++++ b/src/main/java/org/bukkit/craftbukkit/entity/CraftMob.java
+@@ -70,7 +70,7 @@ public abstract class CraftMob extends CraftLivingEntity implements Mob, io.pape
+ 
+     @Override
+     public LivingEntity getTarget() {
+-        return Optionull.map(this.getHandle().getTarget(), net.minecraft.world.entity.LivingEntity::getBukkitEntity);
++        return Optionull.map((io.github.clre20.foliage.compat.SerialMode.ENABLED ? this.getHandle().foliage$getTarget() : this.getHandle().getTarget()), net.minecraft.world.entity.LivingEntity::getBukkitEntity);
+     }
+ 
+     @Override
+diff --git a/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java b/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java
+index c2818eabaea922c016d7e49248913edae1497786..5b0188c945c506d0f63f8393e2d89146cbab3d25 100644
+--- a/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java
++++ b/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java
+@@ -1349,8 +1349,8 @@ public class CraftPlayer extends CraftHumanEntity implements Player, PluginMessa
+         }
+         if (location.getWorld() != this.getWorld()
+             || !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(((org.bukkit.craftbukkit.CraftWorld) location.getWorld()).getHandle(), location.getBlockX() >> 4, location.getBlockZ() >> 4)
+-            || !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.getHandleRaw())) {
+-            final java.util.concurrent.CompletableFuture<Boolean> teleport = this.teleportAsync(location, cause, flags);
++            || !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.getHandleRaw()) || this.getHandle().foliage$onItsWay()) {
++            final java.util.concurrent.CompletableFuture<Boolean> teleport = this.foliage$teleport(location, cause, flags);
+             return !teleport.isDone() || teleport.join(); // false when a plugin cancelled it
+         }
+         // Foliage end - serial mode
+diff --git a/src/main/java/org/bukkit/craftbukkit/structure/CraftStructure.java b/src/main/java/org/bukkit/craftbukkit/structure/CraftStructure.java
+index 2184aa82229ed94c27ffa69b4877bf319f367940..df1b34cdd13bf8d7a5d7dfa90250719efb4b41a8 100644
+--- a/src/main/java/org/bukkit/craftbukkit/structure/CraftStructure.java
++++ b/src/main/java/org/bukkit/craftbukkit/structure/CraftStructure.java
+@@ -105,7 +105,14 @@ public class CraftStructure implements Structure {
+         accessor.setDelegate(handle);
+         accessor.setStructureTransformer(new CraftStructureTransformer(handle, ChunkPos.containing(pos), blockTransformers, entityTransformers));
+ 
++        // Foliage start - serial mode: blocks and entities are placed inside the region of the structure
++        final Object token = io.github.clre20.foliage.compat.RegionContext.enterWorldBlock(regionAccessor, pos.getX(), pos.getZ());
++        try {
+         this.structure.placeInWorld(accessor, pos, pos, definedstructureinfo, randomSource, Block.UPDATE_CLIENTS);
++        } finally {
++            io.github.clre20.foliage.compat.RegionContext.exit(token);
++        }
++        // Foliage end - serial mode
+         accessor.getStructureTransformer().discard();
+     }
+ 

@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clre20 <167730039+clre20@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 21:46:33 +0800
+Subject: [PATCH] Foliage r28
+
+
+diff --git a/src/main/java/io/github/clre20/foliage/compat/ParallelTicks.java b/src/main/java/io/github/clre20/foliage/compat/ParallelTicks.java
+index f9e1160952dc9f1c58d3101d25eaab8931eaaf73..2f7b4b984507b437ddfb8dd54d985ecf0ad13d56 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/ParallelTicks.java
++++ b/src/main/java/io/github/clre20/foliage/compat/ParallelTicks.java
+@@ -104,6 +104,17 @@ public final class ParallelTicks {
+         }
+     }
+ 
++    private static volatile boolean stopping;
++
++    /** A region failed and the server shuts down: its region stays marked for good, so nothing may wait for it any more. */
++    public static void stopping() {
++        stopping = true;
++    }
++
++    public static boolean isStopping() {
++        return stopping;
++    }
++
+     private static State state() {
+         return STATES.computeIfAbsent(Thread.currentThread(), t -> new State());
+     }
+@@ -338,6 +349,9 @@ public final class ParallelTicks {
+ 
+     private static void timedOut(final Thread holder) {
+         TIMEOUTS.increment();
++        if (stopping) {
++            return; // the failed region is already in the log
++        }
+         if (TIMEOUT_WARNED.compareAndSet(false, true)) {
+             final Throwable where = new Throwable("跨區域呼叫位置");
+             if (holder != null) {
+@@ -374,6 +388,9 @@ public final class ParallelTicks {
+         }
+ 
+         boolean over(final Thread holder) {
++            if (stopping || (holder != null && !holder.isAlive())) {
++                return true;
++            }
+             final long waited = System.nanoTime() - this.begin;
+             if (waited <= this.limit || waited < this.next) {
+                 return false;
+diff --git a/src/main/java/org/bukkit/craftbukkit/entity/CraftEntity.java b/src/main/java/org/bukkit/craftbukkit/entity/CraftEntity.java
+index ef52e6c5ea7a3322cc2e1e3b1965d565cdbeff32..8fc7268806a1946f53e0c5bd7b454c3a3ebb76f2 100644
+--- a/src/main/java/org/bukkit/craftbukkit/entity/CraftEntity.java
++++ b/src/main/java/org/bukkit/craftbukkit/entity/CraftEntity.java
+@@ -1239,6 +1239,13 @@ public abstract class CraftEntity implements org.bukkit.entity.Entity {
+             }
+         };
+         if (org.bukkit.Bukkit.isOwnedByCurrentRegion(this)) {
++            // Foliage start - serial mode: in PlayerJoinEvent the player is not tracked yet, so it cannot leave its region;
++            // teleport as soon as the login is complete (the last request wins, like consecutive teleports)
++            if (io.github.clre20.foliage.compat.SerialMode.ENABLED && this.entity instanceof net.minecraft.server.level.ServerPlayer player && player.suppressTrackerForLogin) {
++                player.foliage$loginTeleport = () -> run.accept(this.getHandle());
++                return ret;
++            }
++            // Foliage end - serial mode
+             run.accept(this.getHandle());
+             return ret;
+         }

@@ -1,0 +1,743 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clre20 <167730039+clre20@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 12:23:02 +0800
+Subject: [PATCH] Foliage r34
+
+
+diff --git a/src/main/java/com/destroystokyo/paper/entity/PaperPathfinder.java b/src/main/java/com/destroystokyo/paper/entity/PaperPathfinder.java
+index efb22c6535f74273ae92418a787e509fd91a8131..510836af4ca046d8492ad25a3dbc5bd2d5a9a3bf 100644
+--- a/src/main/java/com/destroystokyo/paper/entity/PaperPathfinder.java
++++ b/src/main/java/com/destroystokyo/paper/entity/PaperPathfinder.java
+@@ -26,6 +26,12 @@ public class PaperPathfinder implements com.destroystokyo.paper.entity.Pathfinde
+         return (Mob) this.entity.getBukkitEntity();
+     }
+ 
++    // Foliage start
++    public net.minecraft.world.entity.Mob foliage$entity() {
++        return this.entity;
++    }
++    // Foliage end
++
+     public void setHandle(net.minecraft.world.entity.Mob entity) {
+         this.entity = entity;
+     }
+diff --git a/src/main/java/io/github/clre20/foliage/compat/InternalAccess.java b/src/main/java/io/github/clre20/foliage/compat/InternalAccess.java
+index 59334d2381d328004e23bd868979d2d313a266af..0065a47c21085ff4a01cba0be196b9234aa7f165 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/InternalAccess.java
++++ b/src/main/java/io/github/clre20/foliage/compat/InternalAccess.java
+@@ -50,7 +50,7 @@ public final class InternalAccess {
+     /** Getters that only hand out an object or a value that never changes. */
+     private static final Set<String> HANDLES = Set.of(
+         "<init>", "getHandle", "getHandleRaw", "getServer", "getCraftServer", "getBukkitEntity", "getBukkit", "getWorld", "getCraftWorld",
+-        "registryAccess", "getMinecraftWorld", "getType", "getUUID", "getStringUUID", "getId", "level", "dimension", "getPlayerList",
++        "registryAccess", "getMinecraftWorld", "getType", "getUUID", "getStringUUID", "getId", "level", "dimension", "getPlayerList", "getWaypointManager",
+         "getDataVersion", "getMinecraftServer", "getClass", "hashCode", "equals", "toString"
+     );
+     /** Lookups that Folia itself keeps thread-safe. */
+@@ -75,6 +75,9 @@ public final class InternalAccess {
+         if (owner.equals("net/minecraft/server/players/PlayerList") && PLAYER_LOOKUPS.contains(name)) {
+             return true;
+         }
++        if (owner.equals("net/minecraft/server/waypoints/ServerWaypointManager")) {
++            return true; // changes are queued for the global tick
++        }
+         if (name.equals("send") && owner.startsWith("net/minecraft/server/network/")) {
+             return true; // sending a packet
+         }
+@@ -114,6 +117,10 @@ public final class InternalAccess {
+         if (target instanceof Entity || target instanceof BlockEntity) {
+             return RegionContext.enterReflective(target, null);
+         }
++        final Entity owner = ownerOf(target);
++        if (owner != null) {
++            return RegionContext.enterReflective(owner, null);
++        }
+         ParallelTicks.needWorld();
+         return RegionContext.NONE;
+     }
+@@ -144,6 +151,50 @@ public final class InternalAccess {
+         if (target instanceof net.minecraft.server.network.ServerGamePacketListenerImpl connection) {
+             return TickThread.isTickThreadFor(connection.player);
+         }
+-        return target instanceof net.minecraft.world.entity.player.Inventory inventory && TickThread.isTickThreadFor(inventory.player);
++        if (target instanceof net.minecraft.world.entity.player.Inventory inventory) {
++            return TickThread.isTickThreadFor(inventory.player);
++        }
++        final Entity owner = ownerOf(target);
++        return owner != null && TickThread.isTickThreadFor(owner);
++    }
++
++    /** Objects that hold the state of one entity and nothing else; each keeps that entity in a field. */
++    private static final Set<Class<?>> ENTITY_PARTS = Set.of(
++        net.minecraft.network.syncher.SynchedEntityData.class, net.minecraft.world.entity.ai.navigation.PathNavigation.class,
++        net.minecraft.world.entity.ai.sensing.Sensing.class, net.minecraft.world.entity.ai.goal.GoalSelector.class,
++        net.minecraft.world.entity.ai.control.LookControl.class, net.minecraft.world.entity.ai.control.MoveControl.class,
++        net.minecraft.world.entity.ai.control.JumpControl.class, net.minecraft.world.entity.ai.control.BodyRotationControl.class,
++        net.minecraft.world.damagesource.CombatTracker.class, net.minecraft.world.item.ServerItemCooldowns.class,
++        net.minecraft.server.level.ServerEntity.class, net.minecraft.server.level.ServerPlayerGameMode.class
++    );
++    private static final ClassValue<java.util.Optional<java.lang.reflect.Field>> ENTITY_FIELD = new ClassValue<>() {
++        @Override
++        protected java.util.Optional<java.lang.reflect.Field> computeValue(final Class<?> type) {
++            for (Class<?> c = type; c != null; c = c.getSuperclass()) {
++                if (!ENTITY_PARTS.contains(c)) {
++                    continue;
++                }
++                for (final java.lang.reflect.Field field : c.getDeclaredFields()) {
++                    if (!java.lang.reflect.Modifier.isStatic(field.getModifiers())
++                        && (Entity.class.isAssignableFrom(field.getType()) || field.getType() == net.minecraft.network.syncher.SyncedDataHolder.class)) {
++                        field.setAccessible(true);
++                        return java.util.Optional.of(field);
++                    }
++                }
++            }
++            return java.util.Optional.empty();
++        }
++    };
++
++    static Entity ownerOf(final Object target) {
++        final java.util.Optional<java.lang.reflect.Field> field = ENTITY_FIELD.get(target.getClass());
++        if (field.isEmpty()) {
++            return null;
++        }
++        try {
++            return field.get().get(target) instanceof Entity entity ? entity : null;
++        } catch (final IllegalAccessException e) {
++            return null;
++        }
+     }
+ }
+diff --git a/src/main/java/io/github/clre20/foliage/compat/PluginCallbacks.java b/src/main/java/io/github/clre20/foliage/compat/PluginCallbacks.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ead2af9a2ca75c2a052c13804c5eb86e5a54ae5b
+--- /dev/null
++++ b/src/main/java/io/github/clre20/foliage/compat/PluginCallbacks.java
+@@ -0,0 +1,107 @@
++package io.github.clre20.foliage.compat;
++
++import java.util.Set;
++import java.util.function.BiConsumer;
++import java.util.function.BiFunction;
++import java.util.function.Consumer;
++import java.util.function.Function;
++
++/**
++ * Continuations a plugin attaches to a future ({@code entity.teleportAsync(...).thenAccept(...)}) run on whichever
++ * region completes it, outside every event and task. {@link RegionBridgeTransformer} passes them through
++ * {@code wrap}, which takes the plugin's locks around them while regions tick in parallel.
++ */
++public final class PluginCallbacks {
++
++    static final String OWNER = "io/github/clre20/foliage/compat/PluginCallbacks";
++    private static final String KIND = "非同步結果";
++
++    private static final Set<String> FUTURE_METHODS = Set.of(
++        "thenApply", "thenAccept", "thenRun", "thenCombine", "thenAcceptBoth", "runAfterBoth", "applyToEither",
++        "acceptEither", "runAfterEither", "thenCompose", "handle", "whenComplete", "exceptionally", "exceptionallyCompose"
++    );
++    private static final Set<String> WRAPPED = Set.of(
++        "Ljava/util/function/Function;", "Ljava/util/function/Consumer;", "Ljava/lang/Runnable;",
++        "Ljava/util/function/BiFunction;", "Ljava/util/function/BiConsumer;"
++    );
++
++    private PluginCallbacks() {
++    }
++
++    /** Descriptor of the callback type if the last argument of the call is one that runs later on a region, else null. */
++    static String callback(final String owner, final String name, final String desc) {
++        final boolean future = (owner.equals("java/util/concurrent/CompletableFuture") || owner.equals("java/util/concurrent/CompletionStage"))
++            && FUTURE_METHODS.contains(name);
++        final boolean chunk = !future && (name.equals("getChunkAtAsync") || name.equals("getChunksAtAsync") || name.equals("getChunkAtAsyncUrgently"))
++            && (owner.equals("org/bukkit/World") || owner.equals("org/bukkit/craftbukkit/CraftWorld"));
++        if (!future && !chunk) {
++            return null;
++        }
++        final int end = desc.indexOf(')');
++        final int start = Math.max(desc.lastIndexOf(';', end - 2), desc.indexOf('(')) + 1;
++        if (start >= end) {
++            return null;
++        }
++        final int type = desc.indexOf('L', start); // skips primitives between the last two objects
++        if (type < 0 || type >= end) {
++            return null;
++        }
++        final String last = desc.substring(type, end);
++        return WRAPPED.contains(last) ? last : null;
++    }
++
++    public static <T, R> Function<T, R> wrap(final Function<T, R> callback) {
++        return callback == null ? null : value -> {
++            final Object token = PluginLocks.enterCallback(callback.getClass(), KIND);
++            try {
++                return callback.apply(value);
++            } finally {
++                PluginLocks.exit(token);
++            }
++        };
++    }
++
++    public static <T> Consumer<T> wrap(final Consumer<T> callback) {
++        return callback == null ? null : value -> {
++            final Object token = PluginLocks.enterCallback(callback.getClass(), KIND);
++            try {
++                callback.accept(value);
++            } finally {
++                PluginLocks.exit(token);
++            }
++        };
++    }
++
++    public static Runnable wrap(final Runnable callback) {
++        return callback == null ? null : () -> {
++            final Object token = PluginLocks.enterCallback(callback.getClass(), KIND);
++            try {
++                callback.run();
++            } finally {
++                PluginLocks.exit(token);
++            }
++        };
++    }
++
++    public static <T, U, R> BiFunction<T, U, R> wrap(final BiFunction<T, U, R> callback) {
++        return callback == null ? null : (first, second) -> {
++            final Object token = PluginLocks.enterCallback(callback.getClass(), KIND);
++            try {
++                return callback.apply(first, second);
++            } finally {
++                PluginLocks.exit(token);
++            }
++        };
++    }
++
++    public static <T, U> BiConsumer<T, U> wrap(final BiConsumer<T, U> callback) {
++        return callback == null ? null : (first, second) -> {
++            final Object token = PluginLocks.enterCallback(callback.getClass(), KIND);
++            try {
++                callback.accept(first, second);
++            } finally {
++                PluginLocks.exit(token);
++            }
++        };
++    }
++}
+diff --git a/src/main/java/io/github/clre20/foliage/compat/PluginLocks.java b/src/main/java/io/github/clre20/foliage/compat/PluginLocks.java
+index bcaa9a7380953447720ff94ea0a6a91a856959b5..4506a07486d3d92d37755324c16801316cfa7155 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/PluginLocks.java
++++ b/src/main/java/io/github/clre20/foliage/compat/PluginLocks.java
+@@ -202,6 +202,31 @@ public final class PluginLocks {
+         return enterPlugin(owner, kind, true);
+     }
+ 
++    /**
++     * Locks for plugin code the server calls outside events, tasks and commands: entities and AI goals a plugin
++     * defines, map renderers, conversations, click callbacks, continuations of futures. On Paper all of it runs on the
++     * main thread, so it never overlaps with the plugin's other code. {@code type} is the class of the object called;
++     * null when it belongs to no plugin or nothing else ticks.
++     */
++    public static Object enterCallback(final Class<?> type, final String kind) {
++        if (type.getClassLoader() == PluginLocks.class.getClassLoader() || !parallelRegionTick()) {
++            return null;
++        }
++        final Plugin owner = pluginOf(type);
++        return owner == null ? null : enterCallback(owner, kind);
++    }
++
++    public static Object enterCallback(final Plugin owner, final String kind) {
++        if (!parallelRegionTick()) {
++            return null;
++        }
++        if (owner.getPluginMeta().isFoliaSupported()) {
++            DEPTH.get()[0]++; // no lock, but its server-wide calls stop the other regions
++            return NO_LOCKS;
++        }
++        return enterPlugin(owner, kind, false);
++    }
++
+     private static final ClassValue<java.util.Optional<java.nio.file.Path>> EXPANSION_JAR = new ClassValue<>() {
+         @Override
+         protected java.util.Optional<java.nio.file.Path> computeValue(final Class<?> type) {
+diff --git a/src/main/java/io/github/clre20/foliage/compat/RegionBridgeTransformer.java b/src/main/java/io/github/clre20/foliage/compat/RegionBridgeTransformer.java
+index a1664dc95a1a3172930859a2eaf3286cb1b4bd71..6a691ef8e66514c321195c812e5dbcdf45d913f9 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/RegionBridgeTransformer.java
++++ b/src/main/java/io/github/clre20/foliage/compat/RegionBridgeTransformer.java
+@@ -46,7 +46,23 @@ public final class RegionBridgeTransformer {
+     /** Interfaces outside org.bukkit.entity and org.bukkit.block whose methods entities and block states have. */
+     private static final Set<String> ENTITY_PARENTS = Set.of(
+         "org/bukkit/Nameable", "org/bukkit/attribute/Attributable", "org/bukkit/loot/Lootable", "org/bukkit/material/Colorable",
+-        "org/bukkit/persistence/PersistentDataHolder", "org/bukkit/projectiles/ProjectileSource"
++        "org/bukkit/persistence/PersistentDataHolder", "org/bukkit/projectiles/ProjectileSource", "org/bukkit/inventory/Merchant"
++    );
++
++    /** Objects that work on an entity or a place without being one: {@link RegionContext#enterPart} finds whose they are. */
++    private static final Set<String> PARTS = Set.of(
++        "org/bukkit/attribute/AttributeInstance", "com/destroystokyo/paper/entity/Pathfinder", "org/bukkit/boss/DragonBattle", "org/bukkit/Raid"
++    );
++    /** Fixed for as long as a view exists. */
++    private static final Set<String> CONSTANT_VIEW = Set.of(
++        "getTopInventory", "getBottomInventory", "getPlayer", "getInventory", "convertSlot", "getSlotType", "countSlots",
++        "getTitle", "getOriginalTitle", "getMenuType", "toString"
++    );
++    /** Writes to an item that may lie in an inventory. */
++    private static final Set<String> ITEM_WRITES = Set.of(
++        "setType", "setAmount", "setData", "setDurability", "addEnchantments", "addEnchantment", "addUnsafeEnchantments",
++        "addUnsafeEnchantment", "removeEnchantment", "removeEnchantments", "editMeta", "setItemMeta", "add", "subtract",
++        "setLore", "lore", "addItemFlags", "removeItemFlags", "unsetData", "resetData", "copyDataFrom", "editPersistentDataContainer"
+     );
+ 
+     /** What never changes about an entity: read directly, without entering its region. */
+@@ -111,7 +127,7 @@ public final class RegionBridgeTransformer {
+         }
+     }
+ 
+-    private enum Kind { ENTITY, BLOCK, CHUNK, INVENTORY, LOCATION, WORLD_XYZ, WORLD_XZ_BLOCK, WORLD_XZ_CHUNK, ARG_ENTITY, REFLECT, INTERNAL }
++    private enum Kind { ENTITY, BLOCK, CHUNK, INVENTORY, LOCATION, WORLD_XYZ, WORLD_XZ_BLOCK, WORLD_XZ_CHUNK, ARG_ENTITY, REFLECT, INTERNAL, PART }
+ 
+     private static final String[] PLATFORM_PREFIXES = {
+         "java/", "javax/", "jdk/", "sun/", "kotlin/", "scala/", "org/bukkit/", "net/minecraft/", "io/papermc/",
+@@ -176,6 +192,10 @@ public final class RegionBridgeTransformer {
+         if (ENTITY_PARENTS.contains(owner)) {
+             return Kind.ENTITY; // Entity::setCustomName is compiled as Nameable::setCustomName; other implementations are left alone
+         }
++        if (PARTS.contains(owner) || owner.equals("org/bukkit/inventory/ItemStack") && ITEM_WRITES.contains(name) && !desc.startsWith("()Ljava/util/List;")
++            || (owner.equals("org/bukkit/inventory/InventoryView") || owner.startsWith("org/bukkit/inventory/view/") && owner.endsWith("View")) && !CONSTANT_VIEW.contains(name)) {
++            return Kind.PART;
++        }
+         if (owner.equals("java/lang/reflect/Method") && name.equals("invoke") && desc.equals(REFLECT_DESC)) {
+             return Kind.REFLECT; // plugins driving NMS objects through reflection from scheduler tasks (CustomLootX)
+         }
+@@ -339,6 +359,11 @@ public final class RegionBridgeTransformer {
+                         return;
+                     }
+                     if (opcode == Opcodes.INVOKEINTERFACE || opcode == Opcodes.INVOKEVIRTUAL) {
++                        final String callback = PluginCallbacks.callback(owner, mName, mDesc);
++                        if (callback != null) { // on top of the stack: the last argument
++                            super.visitMethodInsn(Opcodes.INVOKESTATIC, PluginCallbacks.OWNER, "wrap", "(" + callback + ")" + callback, false);
++                            BridgeClassVisitor.this.changed = true;
++                        }
+                         final Kind kind = classify(owner, mName, mDesc);
+                         if (kind != null) {
+                             final Bridge bridge = BridgeClassVisitor.this.bridgeFor(new Call(opcode, owner, mName, mDesc, itf), kind);
+@@ -355,7 +380,7 @@ public final class RegionBridgeTransformer {
+                     // Only interface, static and own-class virtual calls, so the bridge never needs protected access.
+                     if ((opcode == Opcodes.INVOKEINTERFACE || opcode == Opcodes.INVOKESTATIC
+                         || (opcode == Opcodes.INVOKEVIRTUAL && owner.equals(BridgeClassVisitor.this.className)))
+-                        && !mName.startsWith("foliage$") && !isPlatform(owner)) {
++                        && !mName.startsWith("foliage$") && (!isPlatform(owner) || owner.equals("com/destroystokyo/paper/entity/ai/MobGoals"))) {
+                         final int argIndex = entityArgIndex(mDesc);
+                         if (argIndex >= 0) {
+                             final Bridge bridge = BridgeClassVisitor.this.argBridgeFor(new Call(opcode, owner, mName, mDesc, itf), argIndex);
+@@ -373,6 +398,10 @@ public final class RegionBridgeTransformer {
+                             super.visitMethodInsn(Opcodes.INVOKESTATIC, BridgeClassVisitor.this.className, bridge.name(),
+                                 bridgeDesc(bridge.call()), BridgeClassVisitor.this.isInterface);
+                             return;
++                        } else if (opcode == Opcodes.INVOKESPECIAL && (access & Opcodes.ACC_STATIC) == 0) {
++                            // super.tick() of an entity class the plugin defines: the object is this
++                            super.visitVarInsn(Opcodes.ALOAD, 0);
++                            super.visitMethodInsn(Opcodes.INVOKESTATIC, InternalAccess.OWNER, "touch", "(Ljava/lang/Object;)V", false);
+                         } else {
+                             super.visitMethodInsn(Opcodes.INVOKESTATIC, InternalAccess.OWNER, "touchWorld", "()V", false);
+                         }
+@@ -498,6 +527,10 @@ public final class RegionBridgeTransformer {
+                     mv.visitVarInsn(Opcodes.ILOAD, slots[2]);
+                     mv.visitMethodInsn(Opcodes.INVOKESTATIC, CONTEXT, "enterWorldBlock", "(Ljava/lang/Object;II)Ljava/lang/Object;", false);
+                 }
++                case PART -> {
++                    mv.visitVarInsn(Opcodes.ALOAD, 0);
++                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, CONTEXT, "enterPart", "(Ljava/lang/Object;)Ljava/lang/Object;", false);
++                }
+                 case INTERNAL -> {
+                     mv.visitVarInsn(Opcodes.ALOAD, 0);
+                     mv.visitMethodInsn(Opcodes.INVOKESTATIC, InternalAccess.OWNER, "enter", "(Ljava/lang/Object;)Ljava/lang/Object;", false);
+diff --git a/src/main/java/io/github/clre20/foliage/compat/RegionContext.java b/src/main/java/io/github/clre20/foliage/compat/RegionContext.java
+index 07d0d5ca9cd8eea8a3f2876454d152d69e8e0018..b8d2e0a7f2bfcdfe328dd4b1baf5f425db37508a 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/RegionContext.java
++++ b/src/main/java/io/github/clre20/foliage/compat/RegionContext.java
+@@ -58,6 +58,34 @@ public final class RegionContext {
+         return enterNms(craft.getHandleRaw());
+     }
+ 
++    /** The region of whoever an attribute, pathfinder, inventory view, raid, dragon fight or inventory item belongs to. */
++    public static Object enterPart(final Object part) {
++        if (!SerialMode.ENABLED || !TickRegionScheduler.canSwapTickingRegion()) {
++            return NONE;
++        }
++        if (part instanceof org.bukkit.inventory.ItemStack item) {
++            final net.minecraft.world.Container holder = org.bukkit.craftbukkit.inventory.CraftItemStack.foliage$holder(item);
++            return holder == null ? NONE : enterContainer(holder);
++        }
++        if (part instanceof org.bukkit.inventory.InventoryView view) {
++            return view.getPlayer() instanceof CraftEntity player ? enterNms(player.getHandleRaw()) : NONE;
++        }
++        if (part instanceof org.bukkit.craftbukkit.attribute.CraftAttributeInstance attribute) {
++            return enterNms(attribute.foliage$owner);
++        }
++        if (part instanceof com.destroystokyo.paper.entity.PaperPathfinder pathfinder) {
++            return enterNms(pathfinder.foliage$entity());
++        }
++        if (part instanceof org.bukkit.craftbukkit.boss.CraftDragonBattle battle) {
++            return enter(battle.foliage$level(), 0, 0);
++        }
++        if (part instanceof org.bukkit.craftbukkit.CraftRaid raid) {
++            final Location center = raid.getLocation();
++            return enterWorld(center.getWorld(), center.getBlockX() >> 4, center.getBlockZ() >> 4);
++        }
++        return NONE;
++    }
++
+     public static Object enterBlock(final Object block) {
+         if (!SerialMode.ENABLED) {
+             return NONE;
+@@ -90,7 +118,10 @@ public final class RegionContext {
+             return NONE;
+         }
+         // use the underlying container directly: Bukkit's getHolder()/getLocation() may already read the world
+-        net.minecraft.world.Container container = craft.getInventory();
++        return enterContainer(craft.getInventory());
++    }
++
++    private static Object enterContainer(net.minecraft.world.Container container) {
+         if (container instanceof net.minecraft.world.CompoundContainer compound) {
+             container = compound.container1;
+         }
+@@ -104,6 +135,9 @@ public final class RegionContext {
+         if (container instanceof net.minecraft.world.entity.Entity entity) {
+             return enterNms(entity);
+         }
++        if (container instanceof net.minecraft.world.SimpleContainer simple && simple.getOwner() instanceof CraftEntity owner) {
++            return enterNms(owner.getHandleRaw()); // ender chests, inventories of villagers and mounts
++        }
+         return NONE;
+     }
+ 
+diff --git a/src/main/java/io/papermc/paper/adventure/providers/ClickCallbackProviderImpl.java b/src/main/java/io/papermc/paper/adventure/providers/ClickCallbackProviderImpl.java
+index 933de1bf9a141a827f8655e812adc1b01babab7a..73a6f9366bfef3f55e1af580bf1192a5980315e4 100644
+--- a/src/main/java/io/papermc/paper/adventure/providers/ClickCallbackProviderImpl.java
++++ b/src/main/java/io/papermc/paper/adventure/providers/ClickCallbackProviderImpl.java
+@@ -125,7 +125,10 @@ public class ClickCallbackProviderImpl implements ClickCallback.Provider {
+             final StoredCallback<C, I> callback = use[0];
+             if (callback != null) {
+                 // Folia end - region threading
++                final Object foliage$locks = io.github.clre20.foliage.compat.PluginLocks.enterCallback(callback.callback.getClass(), "點擊回呼"); // Foliage - plugin locks
++                try {
+                 callbackConsumer.accept(callback.callback);
++                } finally { io.github.clre20.foliage.compat.PluginLocks.exit(foliage$locks); } // Foliage - plugin locks
+             }
+         }
+ 
+diff --git a/src/main/java/org/bukkit/craftbukkit/attribute/CraftAttributeInstance.java b/src/main/java/org/bukkit/craftbukkit/attribute/CraftAttributeInstance.java
+index a06968b5ee04c78915e8ef494a9f37cec3244130..cb43d74fe1112ad26b392a269b986a7a7eb41125 100644
+--- a/src/main/java/org/bukkit/craftbukkit/attribute/CraftAttributeInstance.java
++++ b/src/main/java/org/bukkit/craftbukkit/attribute/CraftAttributeInstance.java
+@@ -13,8 +13,16 @@ public class CraftAttributeInstance implements AttributeInstance {
+ 
+     private final net.minecraft.world.entity.ai.attributes.AttributeInstance handle;
+     private final Attribute attribute;
++    public final net.minecraft.world.entity.@org.jspecify.annotations.Nullable Entity foliage$owner; // Foliage
+ 
+     public CraftAttributeInstance(net.minecraft.world.entity.ai.attributes.AttributeInstance handle, Attribute attribute) {
++        // Foliage start - whose region its writes belong to
++        this(handle, attribute, null);
++    }
++
++    public CraftAttributeInstance(net.minecraft.world.entity.ai.attributes.AttributeInstance handle, Attribute attribute, net.minecraft.world.entity.@org.jspecify.annotations.Nullable Entity owner) {
++        this.foliage$owner = owner;
++        // Foliage end
+         this.handle = handle;
+         this.attribute = attribute;
+     }
+diff --git a/src/main/java/org/bukkit/craftbukkit/attribute/CraftAttributeMap.java b/src/main/java/org/bukkit/craftbukkit/attribute/CraftAttributeMap.java
+index 95bc2a68e5187ab3e60a4350696dfdefacba41f2..3842dc5c44872d042a8f08e1b0ad1e0ef06ef865 100644
+--- a/src/main/java/org/bukkit/craftbukkit/attribute/CraftAttributeMap.java
++++ b/src/main/java/org/bukkit/craftbukkit/attribute/CraftAttributeMap.java
+@@ -40,6 +40,15 @@ public class CraftAttributeMap implements Attributable {
+         return nms;
+     }
+ 
++    // Foliage start
++    private net.minecraft.world.entity.Entity foliage$owner;
++
++    public CraftAttributeMap(AttributeMap handle, net.minecraft.world.entity.Entity owner) {
++        this(handle);
++        this.foliage$owner = owner;
++    }
++    // Foliage end
++
+     public CraftAttributeMap(AttributeMap handle) {
+         this.handle = handle;
+     }
+@@ -49,7 +58,7 @@ public class CraftAttributeMap implements Attributable {
+         Preconditions.checkArgument(attribute != null, "attribute");
+         net.minecraft.world.entity.ai.attributes.AttributeInstance nms = this.handle.getInstance(CraftAttribute.bukkitToMinecraftHolder(attribute));
+ 
+-        return (nms == null) ? null : new CraftAttributeInstance(nms, attribute);
++        return (nms == null) ? null : new CraftAttributeInstance(nms, attribute, this.foliage$owner);
+     }
+ 
+     @Override
+diff --git a/src/main/java/org/bukkit/craftbukkit/boss/CraftDragonBattle.java b/src/main/java/org/bukkit/craftbukkit/boss/CraftDragonBattle.java
+index 31c54a8592bf003f3658d535857891299bc26eba..19747b50c7f78605bdd13c6b644ae15819fa27c1 100644
+--- a/src/main/java/org/bukkit/craftbukkit/boss/CraftDragonBattle.java
++++ b/src/main/java/org/bukkit/craftbukkit/boss/CraftDragonBattle.java
+@@ -26,6 +26,12 @@ public class CraftDragonBattle implements DragonBattle {
+ 
+     private final EnderDragonFight handle;
+ 
++    // Foliage start
++    public net.minecraft.server.level.ServerLevel foliage$level() {
++        return this.handle.level;
++    }
++    // Foliage end
++
+     public CraftDragonBattle(EnderDragonFight handle) {
+         this.handle = handle;
+     }
+diff --git a/src/main/java/org/bukkit/craftbukkit/conversations/ConversationTracker.java b/src/main/java/org/bukkit/craftbukkit/conversations/ConversationTracker.java
+index 8c90e6fafda0fc4b706bec1727644f4799ae25a1..6be9727116515343330c59b5c762b903bf7782d0 100644
+--- a/src/main/java/org/bukkit/craftbukkit/conversations/ConversationTracker.java
++++ b/src/main/java/org/bukkit/craftbukkit/conversations/ConversationTracker.java
+@@ -50,7 +50,22 @@ public class ConversationTracker {
+         }
+     }
+ 
+-    public synchronized void acceptConversationInput(String input) {
++    // Foliage start - plugin locks, taken before this tracker's monitor: the plugin may use the tracker from other regions
++    public void acceptConversationInput(String input) {
++        final org.bukkit.plugin.Plugin plugin;
++        synchronized (this) {
++            plugin = this.conversationQueue.isEmpty() ? null : this.conversationQueue.getFirst().getContext().getPlugin();
++        }
++        final Object locks = plugin == null ? null : io.github.clre20.foliage.compat.PluginLocks.enterCallback(plugin, "對話");
++        try {
++            this.foliage$acceptInput(input);
++        } finally {
++            io.github.clre20.foliage.compat.PluginLocks.exit(locks);
++        }
++    }
++
++    private synchronized void foliage$acceptInput(String input) {
++        // Foliage end
+         if (this.isConversing()) {
+             Conversation conversation = this.conversationQueue.getFirst();
+             try {
+diff --git a/src/main/java/org/bukkit/craftbukkit/inventory/CraftInventory.java b/src/main/java/org/bukkit/craftbukkit/inventory/CraftInventory.java
+index a65075cd9393e935819ac8f07b295017f6a708b3..07da37eaae0ae7a749934343ff42dae36430cb64 100644
+--- a/src/main/java/org/bukkit/craftbukkit/inventory/CraftInventory.java
++++ b/src/main/java/org/bukkit/craftbukkit/inventory/CraftInventory.java
+@@ -40,6 +40,18 @@ public class CraftInventory implements Inventory {
+         this.inventory = inventory;
+     }
+ 
++    // Foliage start - items remember where they lie, so that writes to them run in that region; weak: plugins keep items for long
++    private java.lang.ref.WeakReference<Container> foliage$holder;
++
++    private java.lang.ref.WeakReference<Container> foliage$holder() {
++        java.lang.ref.WeakReference<Container> holder = this.foliage$holder;
++        if (holder == null) {
++            this.foliage$holder = holder = new java.lang.ref.WeakReference<>(this.getInventory());
++        }
++        return holder;
++    }
++    // Foliage end
++
+     public Container getInventory() {
+         return this.inventory;
+     }
+@@ -52,7 +64,7 @@ public class CraftInventory implements Inventory {
+     @Override
+     public ItemStack getItem(int index) {
+         net.minecraft.world.item.ItemStack item = this.getInventory().getItem(index);
+-        return item.isEmpty() ? null : CraftItemStack.asBukkitMirror(item);
++        return item.isEmpty() ? null : CraftItemStack.asBukkitMirror(item, this.foliage$holder()); // Foliage
+     }
+ 
+     protected ItemStack[] asCraftMirror(List<net.minecraft.world.item.ItemStack> mcItems) {
+@@ -61,7 +73,7 @@ public class CraftInventory implements Inventory {
+ 
+         for (int i = 0; i < size; i++) {
+             net.minecraft.world.item.ItemStack mcItem = mcItems.get(i);
+-            items[i] = (mcItem.isEmpty()) ? null : CraftItemStack.asBukkitMirror(mcItem);
++            items[i] = (mcItem.isEmpty()) ? null : CraftItemStack.asBukkitMirror(mcItem, this.foliage$holder()); // Foliage
+         }
+ 
+         return items;
+diff --git a/src/main/java/org/bukkit/craftbukkit/inventory/CraftItemStack.java b/src/main/java/org/bukkit/craftbukkit/inventory/CraftItemStack.java
+index 41a1b8f90dda3b6fb1e11e18c9ec97d0ab2af1c6..de6d6867b8722cd5deeca43e1c5396c57b52bab3 100644
+--- a/src/main/java/org/bukkit/craftbukkit/inventory/CraftItemStack.java
++++ b/src/main/java/org/bukkit/craftbukkit/inventory/CraftItemStack.java
+@@ -161,6 +161,22 @@ public final class CraftItemStack extends ItemStack {
+         };
+     }
+ 
++    // Foliage start - see CraftInventory
++    private java.lang.ref.@Nullable WeakReference<net.minecraft.world.Container> foliage$holder;
++
++    public static ItemStack asBukkitMirror(net.minecraft.world.item.ItemStack original, java.lang.ref.WeakReference<net.minecraft.world.Container> holder) {
++        final CraftItemStack mirror = new CraftItemStack((original == null || original.isEmpty()) ? null : original);
++        mirror.foliage$holder = holder;
++        return mirror;
++    }
++
++    /** The container a mirrored item was read from, null for any other item. */
++    public static net.minecraft.world.@Nullable Container foliage$holder(final ItemStack item) {
++        final java.lang.ref.WeakReference<net.minecraft.world.Container> holder = item instanceof CraftItemStack craft ? craft.foliage$holder : null;
++        return holder == null ? null : holder.get();
++    }
++    // Foliage end
++
+     public static ItemStack asBukkitMirror(net.minecraft.world.item.ItemStack original) {
+         return new CraftItemStack((original == null || original.isEmpty()) ? null : original);
+     }
+diff --git a/src/main/java/org/bukkit/craftbukkit/map/CraftMapView.java b/src/main/java/org/bukkit/craftbukkit/map/CraftMapView.java
+index 040d2cbb6e9a732fecebddd91d431b213fead0e8..10c2ea0c59aaf4cbc9b46dfbc2813128a86c43d3 100644
+--- a/src/main/java/org/bukkit/craftbukkit/map/CraftMapView.java
++++ b/src/main/java/org/bukkit/craftbukkit/map/CraftMapView.java
+@@ -2,7 +2,6 @@ package org.bukkit.craftbukkit.map;
+ 
+ import io.papermc.paper.FeatureHooks;
+ import java.util.ArrayList;
+-import java.util.Arrays;
+ import java.util.HashMap;
+ import java.util.List;
+ import java.util.Map;
+@@ -21,7 +20,6 @@ import org.bukkit.map.MapView;
+ 
+ public final class CraftMapView implements MapView {
+ 
+-    private final Map<CraftPlayer, RenderData> renderCache = new WeakHashMap<>();
+     private final List<MapRenderer> renderers = new ArrayList<>();
+     private final Map<MapRenderer, Map<CraftPlayer, CraftMapCanvas>> canvases = new HashMap<>();
+     final MapItemSavedData worldMap;
+@@ -142,15 +140,18 @@ public final class CraftMapView implements MapView {
+     @Override
+     public void addRenderer(MapRenderer renderer) {
+         synchronized (this.worldMap) { // Folia - region threading
+-        if (!this.renderers.contains(renderer)) {
++        if (this.renderers.contains(renderer)) {
++            return;
++        }
+             this.renderers.add(renderer);
+             this.canvases.put(renderer, new WeakHashMap<>());
+-            renderer.initialize(this);
++        } // Folia - region threading
++            renderer.initialize(this); // Foliage - not under the map's monitor
++        synchronized (this.worldMap) { // Folia - region threading
+             if (this.worldMap.id != null) {
+                 // Plugin renderers can keep the map loaded, load it again in case it was just unloaded
+                 FeatureHooks.markMapUsed(this.worldMap);
+             }
+-        }
+         } // Folia - region threading
+     }
+ 
+@@ -178,59 +179,55 @@ public final class CraftMapView implements MapView {
+         } // Folia - region threading
+     }
+ 
+-    private boolean isContextual() {
+-        for (MapRenderer renderer : this.renderers) {
+-            if (renderer.isContextual()) return true;
++    // Foliage start - plugin renderers run under their plugin's locks and without the map's monitor, see MapItemSavedData#getUpdatePacket
++    public RenderData render(CraftPlayer player) {
++        final RenderData render = new RenderData();
++        for (final MapRenderer renderer : this.getRenderers()) {
++            final Object locks = io.github.clre20.foliage.compat.PluginLocks.enterCallback(renderer.getClass(), "地圖");
++            try {
++                if (renderer.getClass() == CraftMapRenderer.class) {
++                    synchronized (this.worldMap) {
++                        this.render(renderer, player, render);
++                    }
++                } else {
++                    this.render(renderer, player, render);
++                }
++            } finally {
++                io.github.clre20.foliage.compat.PluginLocks.exit(locks);
++            }
+         }
+-        return false;
++        return render;
+     }
+ 
+-    public RenderData render(CraftPlayer player) {
+-        synchronized (this.worldMap) { // Folia - region threading
+-        boolean context = this.isContextual();
+-        RenderData render = this.renderCache.get(context ? player : null);
+-
+-        if (render == null) {
+-            render = new RenderData();
+-            this.renderCache.put(context ? player : null, render);
++    private void render(final MapRenderer renderer, final CraftPlayer player, final RenderData render) {
++        final CraftMapCanvas canvas;
++        synchronized (this.worldMap) {
++            final Map<CraftPlayer, CraftMapCanvas> canvases = this.canvases.get(renderer);
++            if (canvases == null) {
++                return; // just removed
++            }
++            canvas = canvases.computeIfAbsent(renderer.isContextual() ? player : null, k -> new CraftMapCanvas(this));
+         }
+ 
+-        if (context && this.renderCache.containsKey(null)) {
+-            this.renderCache.remove(null);
++        canvas.setBase(render.buffer);
++        try {
++            renderer.render(this, canvas, player);
++        } catch (Throwable ex) {
++            Bukkit.getLogger().log(Level.SEVERE, "Could not render map using renderer " + renderer.getClass().getName(), ex);
+         }
+ 
+-        Arrays.fill(render.buffer, (byte) 0);
+-        render.cursors.clear();
+-
+-        for (MapRenderer renderer : this.renderers) {
+-            CraftMapCanvas canvas = this.canvases.get(renderer).get(renderer.isContextual() ? player : null);
+-            if (canvas == null) {
+-                canvas = new CraftMapCanvas(this);
+-                this.canvases.get(renderer).put(renderer.isContextual() ? player : null, canvas);
+-            }
+-
+-            canvas.setBase(render.buffer);
+-            try {
+-                renderer.render(this, canvas, player);
+-            } catch (Throwable ex) {
+-                Bukkit.getLogger().log(Level.SEVERE, "Could not render map using renderer " + renderer.getClass().getName(), ex);
+-            }
+-
+-            byte[] buf = canvas.getBuffer();
+-            for (int i = 0; i < buf.length; ++i) {
+-                byte color = buf[i];
+-                // There are 248 valid color id's, 0 -> 127 and -128 -> -9
+-                if (color >= 0 || color <= -9) render.buffer[i] = color;
+-            }
+-
+-            for (int i = 0; i < canvas.getCursors().size(); ++i) {
+-                render.cursors.add(canvas.getCursors().getCursor(i));
+-            }
++        byte[] buf = canvas.getBuffer();
++        for (int i = 0; i < buf.length; ++i) {
++            byte color = buf[i];
++            // There are 248 valid color id's, 0 -> 127 and -128 -> -9
++            if (color >= 0 || color <= -9) render.buffer[i] = color;
+         }
+ 
+-        return render;
+-        } // Folia - region threading
++        for (int i = 0; i < canvas.getCursors().size(); ++i) {
++            render.cursors.add(canvas.getCursors().getCursor(i));
++        }
+     }
++    // Foliage end
+ 
+     @Override
+     public boolean isTrackingPosition() {
+diff --git a/src/main/java/org/bukkit/craftbukkit/persistence/CraftPersistentDataContainer.java b/src/main/java/org/bukkit/craftbukkit/persistence/CraftPersistentDataContainer.java
+index d1d10acda362d68f5f858cc3917b835e52df6cd1..c75ffc6e9618b2fe4730ca3565230abbfae5621d 100644
+--- a/src/main/java/org/bukkit/craftbukkit/persistence/CraftPersistentDataContainer.java
++++ b/src/main/java/org/bukkit/craftbukkit/persistence/CraftPersistentDataContainer.java
+@@ -19,7 +19,7 @@ import org.jetbrains.annotations.NotNull;
+ 
+ public class CraftPersistentDataContainer extends io.papermc.paper.persistence.PaperPersistentDataContainerView implements PersistentDataContainer { // Paper - split up view and mutable
+ 
+-    private final Map<String, Tag> customDataTags = new HashMap<>();
++    private final Map<String, Tag> customDataTags = new java.util.concurrent.ConcurrentHashMap<>(); // Foliage - plugin tasks write to entities of any region
+ 
+     public CraftPersistentDataContainer(Map<String, Tag> customTags, CraftPersistentDataTypeRegistry registry) {
+         this(registry);

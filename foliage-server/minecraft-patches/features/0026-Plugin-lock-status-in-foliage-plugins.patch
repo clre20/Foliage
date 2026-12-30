@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clre20 <167730039+clre20@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 21:18:15 +0800
+Subject: [PATCH] Plugin lock status in foliage plugins
+
+
+diff --git a/io/papermc/paper/threadedregions/commands/CommandFoliage.java b/io/papermc/paper/threadedregions/commands/CommandFoliage.java
+index 44ee74ecd5365794ad482b45e194d3ab6c9a4f50..73adb7da8845eb13aa3036c8445153091429d2bf 100644
+--- a/io/papermc/paper/threadedregions/commands/CommandFoliage.java
++++ b/io/papermc/paper/threadedregions/commands/CommandFoliage.java
+@@ -265,6 +265,19 @@ public final class CommandFoliage extends Command {
+                 out.append(line("原因：", info(reason)));
+             }
+             out.append(line("事件處理：", info(r.eventHandlers + " 個（" + r.events.size() + " 種事件）")));
++            int shown = 0;
++            for (final io.github.clre20.foliage.compat.PluginAnalyzer.Handler h : r.handlers) {
++                if (h.plan == io.github.clre20.foliage.compat.PluginAnalyzer.Plan.PLUGIN || h.plan == io.github.clre20.foliage.compat.PluginAnalyzer.Plan.NONE) {
++                    continue;
++                }
++                if (shown++ == 8) {
++                    out.append(Component.text("  …其餘見 foliage/analysis/plugins/\n", MUTED));
++                    break;
++                }
++                final String cls = h.listener.substring(h.listener.lastIndexOf('.') + 1);
++                final String ev = h.event.substring(h.event.lastIndexOf('.') + 1);
++                out.append(Component.text("  " + cls + "#" + h.method + "（" + ev + "）→ " + h.plan.label + "：" + h.reason + "\n", MUTED));
++            }
+             out.append(line("類別：", info(r.classes + " 個｜反射 " + r.reflectionCalls + "｜同步排程 " + r.syncScheduler
+                 + "｜寫入靜態欄位 " + r.mutableStatics + "｜鎖 " + r.syncPoints)));
+             sender.sendMessage(out.build());
+@@ -281,6 +294,25 @@ public final class CommandFoliage extends Command {
+             names.sort(String.CASE_INSENSITIVE_ORDER);
+             out.append(line(k.label + "（" + names.size() + "）：", Component.text(String.join("、", names), MUTED)));
+         }
++        final java.util.Map<io.github.clre20.foliage.compat.PluginAnalyzer.Plan, Integer> total = new java.util.EnumMap<>(io.github.clre20.foliage.compat.PluginAnalyzer.Plan.class);
++        for (final var r : reports.values()) {
++            r.planCounts().forEach((k, v) -> total.merge(k, v, Integer::sum));
++        }
++        final StringBuilder plans = new StringBuilder();
++        for (final io.github.clre20.foliage.compat.PluginAnalyzer.Plan pl : io.github.clre20.foliage.compat.PluginAnalyzer.Plan.values()) {
++            if (plans.length() > 0) {
++                plans.append("｜");
++            }
++            plans.append(pl.label).append(' ').append(total.getOrDefault(pl, 0));
++        }
++        out.append(line("事件處理：", info(plans.toString())));
++        if (io.github.clre20.foliage.compat.PluginLocks.enabled) {
++            out.append(line("插件鎖：", info("啟用｜呼叫 " + io.github.clre20.foliage.compat.PluginLocks.CALLS.sum() + "（全域 " + io.github.clre20.foliage.compat.PluginLocks.GLOBAL_CALLS.sum() + "）｜等待 "
++                + io.github.clre20.foliage.compat.PluginLocks.CONTENDED.sum() + " 次 " + String.format(Locale.ROOT, "%.1f", io.github.clre20.foliage.compat.PluginLocks.WAIT_NANOS.sum() / 1.0e6) + " ms｜略過 "
++                + io.github.clre20.foliage.compat.PluginLocks.SKIPPED.sum() + "｜鎖 " + io.github.clre20.foliage.compat.PluginLocks.pluginLockCount() + " 個")));
++        } else {
++            out.append(line("插件鎖：", info("未啟用（paper-global.yml threaded-regions.plugin-locks.enabled）")));
++        }
+         out.append(Component.text("單一插件：/foliage plugins <插件>｜檔案：foliage/analysis/", MUTED));
+         sender.sendMessage(out.build());
+         return true;

@@ -1,0 +1,706 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clre20 <167730039+clre20@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 02:51:41 +0800
+Subject: [PATCH] Foliage r46
+
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
+index 9094f6d1e79c24cf0b7f1a6b27e3c6fd6c536f64..032cdb36bf0834733f99e19b58751b3ee3601b24 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
+@@ -270,6 +270,12 @@ public final class ChunkHolderManager {
+             }
+         }
+ 
++        // Foliage start - unloaded worlds: this is not one of its regions, so nothing would be saved here
++        if (save && io.github.clre20.foliage.compat.SerialMode.ENABLED && io.papermc.paper.threadedregions.TickRegionScheduler.canSwapTickingRegion()) {
++            io.github.clre20.foliage.compat.RegionContext.inEveryRegion(this.world, () -> this.saveAllChunksRegionised(true, true, false, false, true, false, false));
++            this.foliage$flushStorage();
++        } else
++        // Foliage end - unloaded worlds
+         if (save) {
+             this.saveAllChunksRegionised(true, true, true, false, first, last, checkRegions); // Folia - region threading
+         }
+diff --git a/io/papermc/paper/threadedregions/RegionizedServer.java b/io/papermc/paper/threadedregions/RegionizedServer.java
+index 370760baa6f75b83c587772c294d3f44ca717f98..78d97e6450fd48b25168a7c641d15df5b0460a11 100644
+--- a/io/papermc/paper/threadedregions/RegionizedServer.java
++++ b/io/papermc/paper/threadedregions/RegionizedServer.java
+@@ -64,6 +64,15 @@ public final class RegionizedServer {
+         this.worlds.add(world);
+     }
+ 
++    // Foliage start - unloaded worlds: Folia cannot unload one, so nothing forgot it (its regions kept ticking, and the next auto save stopped the server)
++    /** Nothing of this world ticks or is saved any more. Its last region tick may still be the one that unloaded it. */
++    public void foliage$removeWorld(final ServerLevel world) {
++        world.foliage$unloaded = true;
++        this.worlds.remove(world);
++        TickRegions.foliage$deschedule(world);
++    }
++    // Foliage end - unloaded worlds
++
+     public void init() {
+         // call init event _before_ scheduling anything
+         new RegionizedServerInitEvent().callEvent();
+@@ -355,6 +364,7 @@ public final class RegionizedServer {
+ 
+         // tick worlds
+         for (final ServerLevel world : this.worlds) {
++            if (world.foliage$unloaded) continue; // Foliage - unloaded worlds: during this loop
+             this.globalTick(world, tickCount);
+         }
+ 
+@@ -373,7 +383,7 @@ public final class RegionizedServer {
+                 io.github.clre20.foliage.compat.ParallelTicks.exclusive("自動存檔", () -> {
+                     foliage$server.saveGlobalData(false);
+                     for (final ServerLevel world : this.worlds) {
+-                        if (!world.noSave) {
++                        if (!world.noSave && !world.foliage$unloaded) {
+                             world.saveIncrementally(true); // WorldSaveEvent + level data, like Paper
+                         }
+                     }
+diff --git a/io/papermc/paper/threadedregions/RegionizedWorldData.java b/io/papermc/paper/threadedregions/RegionizedWorldData.java
+index ec4dce06a5fafcc2da6f71b9b9a32243a9303ce8..74fecd2d2f8d95e7279f0694388d5879b2834225 100644
+--- a/io/papermc/paper/threadedregions/RegionizedWorldData.java
++++ b/io/papermc/paper/threadedregions/RegionizedWorldData.java
+@@ -660,6 +660,20 @@ public final class RegionizedWorldData {
+     public void forEachTickingEntity(final Consumer<Entity> action) {
+         final IteratorSafeOrderedReferenceSet.Iterator<Entity> iterator = this.entityTickList.iterator();
+         try {
++            // Foliage start - parallel path searches
++            final io.github.clre20.foliage.compat.ParallelSearch.Batch batch = io.github.clre20.foliage.compat.ParallelSearch.batch();
++            if (batch != null) {
++                try {
++                    while (iterator.hasNext()) {
++                        batch.tick(action, iterator.next());
++                        io.github.clre20.foliage.compat.ParallelTicks.safePoint();
++                    }
++                } finally {
++                    batch.finish();
++                }
++                return;
++            }
++            // Foliage end - parallel path searches
+             while (iterator.hasNext()) {
+                 action.accept(iterator.next());
+                 io.github.clre20.foliage.compat.ParallelTicks.safePoint(); // Foliage - parallel mode
+diff --git a/io/papermc/paper/threadedregions/TickRegionScheduler.java b/io/papermc/paper/threadedregions/TickRegionScheduler.java
+index 863fd02c1a19a1497927a748f80ede46093b0593..7e4a98518349f6dff8910a181e7c95520e6c7838 100644
+--- a/io/papermc/paper/threadedregions/TickRegionScheduler.java
++++ b/io/papermc/paper/threadedregions/TickRegionScheduler.java
+@@ -561,6 +561,17 @@ public final class TickRegionScheduler {
+ 
+         @Override
+         public final boolean runTick() {
++            // Foliage start - parallel path searches: only while a core is free
++            io.github.clre20.foliage.compat.ParallelSearch.enterTick();
++            try {
++                return this.foliage$runTickCounted();
++            } finally {
++                io.github.clre20.foliage.compat.ParallelSearch.exitTick();
++            }
++        }
++
++        private boolean foliage$runTickCounted() {
++            // Foliage end - parallel path searches
+             // Foliage start - parallel mode
+             if (!io.github.clre20.foliage.compat.ParallelTicks.ENABLED) {
+                 return this.foliage$runTick();
+diff --git a/io/papermc/paper/threadedregions/TickRegions.java b/io/papermc/paper/threadedregions/TickRegions.java
+index 4bbc98cec964804b7bb6045004843af0d8e768bb..d1fbbb82cb886b8040c61c125d3b5be4cf2a4adf 100644
+--- a/io/papermc/paper/threadedregions/TickRegions.java
++++ b/io/papermc/paper/threadedregions/TickRegions.java
+@@ -100,6 +100,7 @@ public final class TickRegions implements ThreadedRegionizer.RegionCallbacks<Tic
+         started = true;
+         scheduler.setThreads(getTickThreads(GlobalConfiguration.get().threadedRegions));
+         scheduler.start();
++        io.github.clre20.foliage.compat.ParallelSearch.start(); // Foliage - phase F: parallel path searches
+         io.github.clre20.foliage.compat.CpuPlacement.start(); // Foliage - phase E: CPU placement
+      }
+ 
+@@ -134,10 +135,17 @@ public final class TickRegions implements ThreadedRegionizer.RegionCallbacks<Tic
+     public void onRegionActive(final ThreadedRegionizer.ThreadedRegion<TickRegionData, TickRegionSectionData> region) {
+         final TickRegionData data = region.getData();
+ 
++        if (data.world.foliage$unloaded) return; // Foliage - unloaded worlds
+         data.tickHandle.checkInitialSchedule();
+         scheduler.scheduleRegion(data.tickHandle);
+     }
+ 
++    // Foliage start - unloaded worlds
++    static void foliage$deschedule(final net.minecraft.server.level.ServerLevel world) {
++        world.regioniser.computeForAllRegions(region -> scheduler.descheduleRegion(region.getData().tickHandle));
++    }
++    // Foliage end - unloaded worlds
++
+     @Override
+     public void onRegionInactive(final ThreadedRegionizer.ThreadedRegion<TickRegionData, TickRegionSectionData> region) {
+         final TickRegionData data = region.getData();
+diff --git a/io/papermc/paper/threadedregions/commands/CommandFoliage.java b/io/papermc/paper/threadedregions/commands/CommandFoliage.java
+index e7def2989a20c8b9778647d80eddaeddc52eb1b6..b7a536d1d9350edf28134a686b7377c26f648d48 100644
+--- a/io/papermc/paper/threadedregions/commands/CommandFoliage.java
++++ b/io/papermc/paper/threadedregions/commands/CommandFoliage.java
+@@ -193,7 +193,11 @@ public final class CommandFoliage extends Command {
+         } else {
+             out.append(line("CPU 分配：", Component.text("未啟用（config/paper-global.yml 的 threaded-regions.cpu-placement）", MUTED)));
+         }
+-        out.append(line("區域內實體平行：", Component.text("尚未啟用（階段 F）", MUTED)));
++        if (io.github.clre20.foliage.compat.ParallelSearch.enabled) {
++            out.append(line("區域內尋路平行：", info(io.github.clre20.foliage.compat.ParallelSearch.status())));
++        } else {
++            out.append(line("區域內尋路平行：", Component.text("未啟用（config/paper-global.yml 的 threaded-regions.parallel-pathfinding）", MUTED)));
++        }
+         out.append(Component.text("詳細區域：/tps｜執行緒分組：/foliage threads", MUTED));
+ 
+         sender.sendMessage(out.build());
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index efe6f642ae1c445a237ae8202c9c9a028597f19a..263e559d4bd888e0c7764b30b7dd8378895ed5b1 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -2067,6 +2067,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         Map<ResourceKey<Level>, ServerLevel> newLevels = Maps.newLinkedHashMap(oldLevels);
+         newLevels.remove(level.dimension());
+         this.levels = Collections.unmodifiableMap(newLevels);
++        io.papermc.paper.threadedregions.RegionizedServer.getInstance().foliage$removeWorld(level); // Foliage - unloaded worlds
+     }
+     // CraftBukkit end
+ 
+diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
+index c3d19b1319d590982269f9070a6bd43cc5c9ed5e..db29061812d4b883398c6f0b00d0242df479f1b0 100644
+--- a/net/minecraft/server/level/ServerLevel.java
++++ b/net/minecraft/server/level/ServerLevel.java
+@@ -203,6 +203,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+     // Paper - rewrite chunk system
+     private final GameEventDispatcher gameEventDispatcher;
+     public boolean noSave;
++    public volatile boolean foliage$unloaded; // Foliage - unloaded worlds: set for good by RegionizedServer#foliage$removeWorld
+     private final SleepStatus sleepStatus;
+     private int emptyTime;
+     private final PortalForcer portalForcer;
+diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
+index 5e379e6d5d7ef5153f294743fc49a8ac0666b6bb..6b3782d4ff7fce44d20d76a526171595d1838780 100644
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -387,6 +387,7 @@ public abstract class Entity
+     public boolean fixedPose = false; // Paper - Expand Pose API
+     private final int despawnTime; // Paper - entity despawn time limit
+     public int totalEntityAge; // Paper - age-like counter for all entities
++    public long foliage$ownTicks; // Foliage - like it, but no plugin and no save file changes it, see Mob#foliage$clock
+     public final io.papermc.paper.entity.activation.ActivationType activationType = io.papermc.paper.entity.activation.ActivationType.activationTypeFor(this); // Paper - EAR 2/tracking ranges
+     // Paper start - EAR 2
+     public final boolean defaultActivationState;
+@@ -902,6 +903,7 @@ public abstract class Entity
+ 
+         this.tickCount++;
+         this.totalEntityAge++; // Paper - age-like counter for all entities
++        this.foliage$ownTicks++; // Foliage
+     }
+ 
+     // CraftBukkit start
+@@ -1857,6 +1859,7 @@ public abstract class Entity
+ 
+     private void checkInsideBlocks(final List<Entity.Movement> movements, final InsideBlockEffectApplier.StepBasedCollector effectCollector) {
+         if (this.isAffectedByBlocks()) {
++            if (this.foliage$onlyInertBlocks(movements)) return; // Foliage
+             LongSet visitedBlocks = this.visitedBlocks;
+ 
+             for (Entity.Movement movement : movements) {
+@@ -1885,6 +1888,94 @@ public abstract class Entity
+         }
+     }
+ 
++    // Foliage start - entities in blocks that do nothing
++    private static final ClassValue<Boolean> foliage$WATCHES_BLOCKS = new ClassValue<>() {
++        @Override
++        protected Boolean computeValue(final Class<?> type) {
++            for (Class<?> c = type; c != null && c != Entity.class; c = c.getSuperclass()) {
++                if (c == net.minecraft.world.entity.projectile.throwableitemprojectile.ThrownEnderpearl.class) {
++                    continue; // looks for end gateways only, and those are not inert
++                }
++                for (final java.lang.reflect.Method method : c.getDeclaredMethods()) {
++                    if (method.getName().equals("onInsideBlock")) {
++                        return Boolean.TRUE;
++                    }
++                }
++            }
++            return Boolean.FALSE;
++        }
++    };
++
++    /**
++     * Whether everything the movements can touch is air, or blocks that do nothing to entities. That is almost every tick
++     * of almost every entity, and then the search along the path (which finds blocks in the box around it only) has no effect.
++     */
++    private boolean foliage$onlyInertBlocks(final List<Entity.Movement> movements) {
++        if (!(this.level instanceof final ServerLevel serverLevel) || serverLevel.getServer().debugSubscribers().hasAnySubscriberFor(DebugSubscriptions.ENTITY_BLOCK_INTERSECTIONS)) {
++            return false;
++        }
++        double minX = Double.MAX_VALUE;
++        double minY = Double.MAX_VALUE;
++        double minZ = Double.MAX_VALUE;
++        double maxX = -Double.MAX_VALUE;
++        double maxY = -Double.MAX_VALUE;
++        double maxZ = -Double.MAX_VALUE;
++        for (int i = 0, size = movements.size(); i < size; i++) {
++            final Entity.Movement movement = movements.get(i);
++            final Vec3 from = movement.from();
++            final Vec3 to = movement.to();
++            minX = Math.min(minX, Math.min(from.x, to.x));
++            minY = Math.min(minY, Math.min(from.y, to.y));
++            minZ = Math.min(minZ, Math.min(from.z, to.z));
++            maxX = Math.max(maxX, Math.max(from.x, to.x));
++            maxY = Math.max(maxY, Math.max(from.y, to.y));
++            maxZ = Math.max(maxZ, Math.max(from.z, to.z));
++        }
++        if (!(minX <= maxX)) {
++            return movements.isEmpty();
++        }
++        // the box relative to the position, whatever this entity's box looks like
++        final AABB low = this.makeBoundingBox(new Vec3(minX, minY, minZ));
++        final AABB high = this.makeBoundingBox(new Vec3(maxX, maxY, maxZ));
++        final int x0 = Mth.floor(Math.min(low.minX, high.minX));
++        final int y0 = Math.max(Mth.floor(Math.min(low.minY, high.minY)), serverLevel.getMinY());
++        final int z0 = Mth.floor(Math.min(low.minZ, high.minZ));
++        final int x1 = Mth.floor(Math.max(low.maxX, high.maxX));
++        final int y1 = Math.min(Mth.floor(Math.max(low.maxY, high.maxY)), serverLevel.getMaxY());
++        final int z1 = Mth.floor(Math.max(low.maxZ, high.maxZ));
++        if ((long) (x1 - x0 + 1) * (z1 - z0 + 1) * Math.max(0, y1 - y0 + 1) > 64L) {
++            return false;
++        }
++        final boolean airOnly = foliage$WATCHES_BLOCKS.get(this.getClass());
++        for (int cx = x0 >> 4; cx <= x1 >> 4; cx++) {
++            for (int cz = z0 >> 4; cz <= z1 >> 4; cz++) {
++                final net.minecraft.world.level.chunk.LevelChunk chunk = serverLevel.getChunkIfLoaded(cx, cz);
++                if (chunk == null) {
++                    return false;
++                }
++                final net.minecraft.world.level.chunk.LevelChunkSection[] sections = chunk.getSections();
++                for (int cy = y0 >> 4; cy <= y1 >> 4; cy++) {
++                    final net.minecraft.world.level.chunk.LevelChunkSection section = sections[cy - chunk.getMinSectionY()];
++                    if (section.hasOnlyAir()) {
++                        continue;
++                    }
++                    for (int y = Math.max(y0, cy << 4), yEnd = Math.min(y1, (cy << 4) + 15); y <= yEnd; y++) {
++                        for (int z = Math.max(z0, cz << 4), zEnd = Math.min(z1, (cz << 4) + 15); z <= zEnd; z++) {
++                            for (int x = Math.max(x0, cx << 4), xEnd = Math.min(x1, (cx << 4) + 15); x <= xEnd; x++) {
++                                final BlockState state = section.getBlockState(x & 15, y & 15, z & 15);
++                                if (airOnly ? !state.isAir() : !state.foliage$isInert()) {
++                                    return false;
++                                }
++                            }
++                        }
++                    }
++                }
++            }
++        }
++        return true;
++    }
++    // Foliage end - entities in blocks that do nothing
++
+     private int checkInsideBlocks(
+         final Vec3 from,
+         final Vec3 to,
+diff --git a/net/minecraft/world/entity/InsideBlockEffectApplier.java b/net/minecraft/world/entity/InsideBlockEffectApplier.java
+index c2f124383be06ae777c1ee7f0820c959c8359f87..4ddfa5f2f28593d3cdc19740f96a775171e0734c 100644
+--- a/net/minecraft/world/entity/InsideBlockEffectApplier.java
++++ b/net/minecraft/world/entity/InsideBlockEffectApplier.java
+@@ -65,7 +65,15 @@ public interface InsideBlockEffectApplier {
+             this.lastStep = -1;
+         }
+ 
++        private boolean foliage$pending; // Foliage - most steps have nothing
++
+         private void flushStep() {
++            // Foliage start
++            if (!this.foliage$pending) {
++                return;
++            }
++            this.foliage$pending = false;
++            // Foliage end
+             for (InsideBlockEffectType type : APPLY_ORDER) {
+                 List<Consumer<Entity>> beforeEffects = this.beforeEffectsInStep.get(type);
+                 this.finalEffects.addAll(beforeEffects);
+@@ -82,16 +90,19 @@ public interface InsideBlockEffectApplier {
+ 
+         @Override
+         public void apply(final InsideBlockEffectType type) {
++            this.foliage$pending = true; // Foliage
+             this.effectsInStep.put(type, recorded(type)); // Paper - track position inside effect was triggered on
+         }
+ 
+         @Override
+         public void runBefore(final InsideBlockEffectType type, final Consumer<Entity> effect) {
++            this.foliage$pending = true; // Foliage
+             this.beforeEffectsInStep.get(type).add(effect);
+         }
+ 
+         @Override
+         public void runAfter(final InsideBlockEffectType type, final Consumer<Entity> effect) {
++            this.foliage$pending = true; // Foliage
+             this.afterEffectsInStep.get(type).add(effect);
+         }
+ 
+diff --git a/net/minecraft/world/entity/Mob.java b/net/minecraft/world/entity/Mob.java
+index 7a2c60d28eebc7bebf55c37cb55fbdf674e263e3..b20a1a4713bf84de7f538754cfe59d44501a7066 100644
+--- a/net/minecraft/world/entity/Mob.java
++++ b/net/minecraft/world/entity/Mob.java
+@@ -886,14 +886,31 @@ public abstract class Mob extends LivingEntity implements Targeting, EquipmentUs
+             this.foliage$decides = foliage$count % this.foliage$interval == 0;
+         }
+         if ((foliage$count & io.github.clre20.foliage.ai.MobAi.SAMPLE_MASK) == 0) {
++            io.github.clre20.foliage.compat.ParallelSearch.hold(true); // a pause is not its time
+             final long start = System.nanoTime();
+             this.foliage$aiStep();
+             io.github.clre20.foliage.ai.MobAi.ticked(this, System.nanoTime() - start);
++            io.github.clre20.foliage.compat.ParallelSearch.hold(false);
+         } else {
+             this.foliage$aiStep();
+         }
+     }
+ 
++    public boolean foliage$longSearches; // its last path searches took long, see ParallelSearch
++    private long foliage$clockBase = Long.MIN_VALUE;
++
++    /**
++     * Game time as this mob lives it: the world's time when first asked, and one more with each of its own ticks. For
++     * cooldowns in front of path searches. World time runs on at 20 a second while a region lags, on Paper it slows down
++     * too; with it every cooldown was over in every tick, all mobs searched at once and the region never recovered.
++     */
++    public final long foliage$clock() {
++        if (this.foliage$clockBase == Long.MIN_VALUE) {
++            this.foliage$clockBase = this.level().getGameTime() - this.foliage$ownTicks;
++        }
++        return this.foliage$clockBase + this.foliage$ownTicks;
++    }
++
+     private void foliage$aiStep() {
+         // Foliage end
+         ProfilerFiller profiler = Profiler.get();
+diff --git a/net/minecraft/world/entity/ai/behavior/AcquirePoi.java b/net/minecraft/world/entity/ai/behavior/AcquirePoi.java
+index 553c460e8bc23eaa779cf2aaa1ac169ff89c882f..90e39c44180c0d2e55e1517b0359bd69ed8e3cf7 100644
+--- a/net/minecraft/world/entity/ai/behavior/AcquirePoi.java
++++ b/net/minecraft/world/entity/ai/behavior/AcquirePoi.java
+@@ -62,18 +62,19 @@ public class AcquirePoi {
+             i -> i.group(i.absent(memoryToAcquire))
+                 .apply(
+                     i,
+-                    toAcquire -> (level, body, timestamp) -> {
++                    toAcquire -> (level, body, foliage$worldTime) -> {
++                        final long timestamp = body.foliage$clock(); // Foliage - cooldowns count the mob's own ticks
+                         if (onlyIfAdult && body.isBaby()) {
+                             return false;
+                         }
+ 
+                         RandomSource random = level.getRandom();
+                         if (nextScheduledStart.longValue() == 0L) {
+-                            nextScheduledStart.setValue(level.getGameTime() + random.nextInt(20));
++                            nextScheduledStart.setValue(timestamp + random.nextInt(20)); // Foliage
+                             return false;
+                         }
+ 
+-                        if (level.getGameTime() < nextScheduledStart.longValue()) {
++                        if (timestamp < nextScheduledStart.longValue()) { // Foliage
+                             return false;
+                         }
+ 
+diff --git a/net/minecraft/world/entity/ai/behavior/SetClosestHomeAsWalkTarget.java b/net/minecraft/world/entity/ai/behavior/SetClosestHomeAsWalkTarget.java
+index 5bd7473b0db1a87f905c01c19ddf99e3a447bcfa..770a09433062927d84e60dcaa935706478d7f3ff 100644
+--- a/net/minecraft/world/entity/ai/behavior/SetClosestHomeAsWalkTarget.java
++++ b/net/minecraft/world/entity/ai/behavior/SetClosestHomeAsWalkTarget.java
+@@ -34,7 +34,7 @@ public class SetClosestHomeAsWalkTarget {
+                 .apply(
+                     i,
+                     (walkTarget, home) -> (level, body, timestamp) -> {
+-                        if (level.getGameTime() - lastUpdate.longValue() < RATE) {
++                        if (body.foliage$clock() - lastUpdate.longValue() < RATE) {
+                             return false;
+                         }
+ 
+@@ -44,7 +44,7 @@ public class SetClosestHomeAsWalkTarget {
+                         );
+                         if (!closest.isEmpty() && !(closest.get().distSqr(body.blockPosition()) <= OK_DISTANCE_SQR)) {
+                             MutableInt triedCount = new MutableInt(0);
+-                            lastUpdate.setValue(level.getGameTime() + level.getRandom().nextInt(RATE));
++                            lastUpdate.setValue(body.foliage$clock() + level.getRandom().nextInt(RATE)); // Foliage - cooldowns count the mob's own ticks
+                             Predicate<BlockPos> cacheTest = pos -> {
+                                 long key = pos.asLong();
+                                 if (batchCache.containsKey(key)) {
+diff --git a/net/minecraft/world/entity/ai/goal/MeleeAttackGoal.java b/net/minecraft/world/entity/ai/goal/MeleeAttackGoal.java
+index 4ac8b0f115e80b5dfe7ee315c1ec3aafdab9e79b..21b3bcc4eccb8b34141fe819e675ec8bde1601d9 100644
+--- a/net/minecraft/world/entity/ai/goal/MeleeAttackGoal.java
++++ b/net/minecraft/world/entity/ai/goal/MeleeAttackGoal.java
+@@ -31,7 +31,7 @@ public class MeleeAttackGoal extends Goal {
+ 
+     @Override
+     public boolean canUse() {
+-        long time = this.mob.level().getGameTime();
++        long time = this.mob.foliage$clock(); // Foliage - cooldowns count the mob's own ticks
+         if (time - this.lastCanUseCheck < 20L) {
+             return false;
+         }
+diff --git a/net/minecraft/world/entity/ai/navigation/PathNavigation.java b/net/minecraft/world/entity/ai/navigation/PathNavigation.java
+index 62fc0365760cca79f35f7e9c8f2371feab332544..f744d41c578c8a3605a5bc57a5145961e4d68e26 100644
+--- a/net/minecraft/world/entity/ai/navigation/PathNavigation.java
++++ b/net/minecraft/world/entity/ai/navigation/PathNavigation.java
+@@ -203,9 +203,8 @@ public abstract class PathNavigation {
+         PathNavigationRegion region = new PathNavigationRegion(this.level, fromPos.offset(-radius, -radius, -radius), fromPos.offset(radius, radius, radius));
+         // Foliage start - mob-ai settings and cost
+         final boolean server = this.level instanceof ServerLevel;
+-        final long start = server ? System.nanoTime() : 0L;
+         Path path = this.pathFinder.findPath(region, this.mob, targets, maxPathLength, reachRange, server ? this.maxVisitedNodesMultiplier * this.mob.foliage$ai().nodeMultiplier : this.maxVisitedNodesMultiplier);
+-        if (server) io.github.clre20.foliage.ai.MobAi.searched(this.mob, System.nanoTime() - start, path != null && path.canReach());
++        if (server) io.github.clre20.foliage.ai.MobAi.searched(this.mob, this.pathFinder.foliage$lastNanos, path != null && path.canReach());
+         // Foliage end
+         profiler.pop();
+         if (path != null && path.getTarget() != null) {
+@@ -377,7 +376,7 @@ public abstract class PathNavigation {
+ 
+         if (this.path != null && !this.path.isDone()) {
+             Vec3i pos = this.path.getNextNodePos();
+-            long time = this.level.getGameTime();
++            long time = this.mob.foliage$clock(); // Foliage - cooldowns count the mob's own ticks
+             if (pos.equals(this.timeoutCachedNode)) {
+                 this.timeoutTimer = this.timeoutTimer + (time - this.lastTimeoutCheck);
+             } else {
+diff --git a/net/minecraft/world/entity/ai/sensing/NearestBedSensor.java b/net/minecraft/world/entity/ai/sensing/NearestBedSensor.java
+index 55940fbe5c6e88b27c4322cea6d971d15dfa196a..b3850cf1b1523c83bea5aab4cd6d43142df83d72 100644
+--- a/net/minecraft/world/entity/ai/sensing/NearestBedSensor.java
++++ b/net/minecraft/world/entity/ai/sensing/NearestBedSensor.java
+@@ -40,7 +40,7 @@ public class NearestBedSensor extends Sensor<Mob> {
+     protected void doTick(final ServerLevel level, final Mob body) {
+         if (body.isBaby()) {
+             this.triedCount = 0;
+-            this.lastUpdate = level.getGameTime() + level.getRandom().nextInt(20);
++            this.lastUpdate = body.foliage$clock() + level.getRandom().nextInt(20); // Foliage - cooldowns count the mob's own ticks
+             PoiManager poiManager = level.getPoiManager();
+             Predicate<BlockPos> cacheTest = pos -> {
+                 long key = pos.asLong();
+diff --git a/net/minecraft/world/level/PathNavigationRegion.java b/net/minecraft/world/level/PathNavigationRegion.java
+index 5fdaf3c5c43a6e910efe1e79da2a77cc98ba8235..a5c1ab605520aaf00c76940611485feab0b0c159 100644
+--- a/net/minecraft/world/level/PathNavigationRegion.java
++++ b/net/minecraft/world/level/PathNavigationRegion.java
+@@ -52,6 +52,16 @@ public class PathNavigationRegion implements CollisionGetter {
+         return this.chunks[xc][zc] = this.level.getChunkSource().getChunkNow(xc + this.centerX, zc + this.centerZ);
+     }
+ 
++    /** For a search on another thread. */
++    public void foliage$load() {
++        for (int x = 0; x < this.chunks.length; x++) {
++            for (int z = 0; z < this.chunks[x].length; z++) {
++                this.foliage$chunk(x, z);
++            }
++        }
++        this.plains.get();
++    }
++
+     /** See {@link net.minecraft.world.level.pathfinder.PathfindingContext}. */
+     public boolean foliage$isCalmAround(final int x, final int y, final int z) {
+         final int maxX = x + 1 >> 4;
+diff --git a/net/minecraft/world/level/block/state/BlockBehaviour.java b/net/minecraft/world/level/block/state/BlockBehaviour.java
+index e6a15856e9f13ec125aae03f1d3e840da19771af..11c25f8365c6a9ab567df7b9ba6e573c1239a059 100644
+--- a/net/minecraft/world/level/block/state/BlockBehaviour.java
++++ b/net/minecraft/world/level/block/state/BlockBehaviour.java
+@@ -970,6 +970,32 @@ public abstract class BlockBehaviour implements FeatureElement {
+             this.getBlock().randomTick(this.asState(), level, pos, random);
+         }
+ 
++        // Foliage start - entities in blocks that do nothing
++        private byte foliage$inert; // 0 not looked up yet, 1 yes, 2 no
++        private static final ClassValue<Boolean> foliage$REACTS = new ClassValue<>() {
++            @Override
++            protected Boolean computeValue(final Class<?> type) {
++                for (Class<?> c = type; c != null && c != BlockBehaviour.class; c = c.getSuperclass()) {
++                    for (final java.lang.reflect.Method method : c.getDeclaredMethods()) {
++                        if (method.getName().equals("entityInside")) {
++                            return Boolean.TRUE;
++                        }
++                    }
++                }
++                return Boolean.FALSE;
++            }
++        };
++
++        /** Whether an entity can be inside this block without anything happening: it has no entityInside of its own and no fluid. */
++        public final boolean foliage$isInert() {
++            byte inert = this.foliage$inert;
++            if (inert == 0) {
++                this.foliage$inert = inert = (byte) (this.isAir() || this.getFluidState().isEmpty() && !foliage$REACTS.get(this.getBlock().getClass()) ? 1 : 2);
++            }
++            return inert == 1;
++        }
++        // Foliage end - entities in blocks that do nothing
++
+         public void entityInside(
+             final Level level, final BlockPos pos, final Entity entity, final InsideBlockEffectApplier effectApplier, final boolean isPrecise
+         ) {
+diff --git a/net/minecraft/world/level/chunk/LevelChunkSection.java b/net/minecraft/world/level/chunk/LevelChunkSection.java
+index 9caf50afe55888d88e5282843b46aa0a8f9a39a6..0252e53be0f6686490a6d98d70de712a81a957fe 100644
+--- a/net/minecraft/world/level/chunk/LevelChunkSection.java
++++ b/net/minecraft/world/level/chunk/LevelChunkSection.java
+@@ -38,7 +38,9 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+             return false;
+         }
+         final boolean found = this.maybeHas(net.minecraft.world.level.pathfinder.WalkNodeEvaluator::foliage$affectsNeighbours);
+-        this.foliage$calm = found ? -epoch : epoch;
++        if (!io.github.clre20.foliage.compat.ParallelSearch.isHelper()) { // a block may be set at the same time
++            this.foliage$calm = found ? -epoch : epoch;
++        }
+         return !found;
+     }
+     // Foliage end
+diff --git a/net/minecraft/world/level/pathfinder/NodeEvaluator.java b/net/minecraft/world/level/pathfinder/NodeEvaluator.java
+index 6bd859969bbfd11fa8288ab15d46c0f8df4b13a8..321c343af3e370bd3efa3769dca57bd0bfa956f1 100644
+--- a/net/minecraft/world/level/pathfinder/NodeEvaluator.java
++++ b/net/minecraft/world/level/pathfinder/NodeEvaluator.java
+@@ -41,6 +41,12 @@ public abstract class NodeEvaluator {
+     }
+ 
+     // Foliage start - optimise pathfinding
++    /** After prepare: the search will run on another thread. */
++    final void foliage$detach(final PathNavigationRegion level) {
++        this.currentContext.foliage$detach();
++        level.foliage$load();
++    }
++
+     final void foliage$release() {
+         final PathSearchCache cache = this.foliage$cache;
+         if (cache != null) {
+diff --git a/net/minecraft/world/level/pathfinder/PathFinder.java b/net/minecraft/world/level/pathfinder/PathFinder.java
+index 758d12e6b5a0018bc9083b032e2b3d6ffd84a705..a149067430426dab948fb3585667647efaf47468 100644
+--- a/net/minecraft/world/level/pathfinder/PathFinder.java
++++ b/net/minecraft/world/level/pathfinder/PathFinder.java
+@@ -65,8 +65,18 @@ public class PathFinder {
+         final float maxVisitedNodesMultiplier
+     ) {
+         // Foliage end
++        // Foliage start - parallel path searches
++        final io.github.clre20.foliage.compat.ParallelSearch.Search<Path> before = this.foliage$search;
++        if (before != null) { // the mob waits for a search and somebody else wants a path for it
++            before.join();
++            this.nodeEvaluator.done(); // for it: this search changes the evaluator
++            this.foliage$search = null;
++        }
++        final boolean parallel = before == null && io.github.clre20.foliage.compat.ParallelSearch.canPause(entity);
++        // Foliage end - parallel path searches
+         this.openSet.clear();
+         this.nodeEvaluator.prepare(level, entity);
++        if (parallel) this.nodeEvaluator.foliage$detach(level); // Foliage - parallel path searches
+         Node from = this.nodeEvaluator.getStart();
+         if (from == null) {
+             return null;
+@@ -78,10 +88,43 @@ public class PathFinder {
+             tos.add(new java.util.AbstractMap.SimpleEntry<>(this.nodeEvaluator.getTarget(pos.getX(), pos.getY(), pos.getZ()), pos));
+         }
+         // Paper end - Perf: remove streams and optimize collection
+-        Path path = this.findPath(from, tos, maxPathLength, reachRange, maxVisitedNodesMultiplier);
+-        this.nodeEvaluator.done();
++        // Foliage start - parallel path searches
++        Path path;
++        boolean interrupted = false; // by another search for this mob, which has cleaned up for this one
++        if (parallel) {
++            final io.github.clre20.foliage.compat.ParallelSearch.Search<Path> search = new io.github.clre20.foliage.compat.ParallelSearch.Search<>(() -> this.foliage$timed(from, tos, maxPathLength, reachRange, maxVisitedNodesMultiplier));
++            this.foliage$search = search;
++            try {
++                path = io.github.clre20.foliage.compat.ParallelSearch.await(search);
++            } finally {
++                interrupted = this.foliage$search != search;
++                if (!interrupted) this.foliage$search = null;
++            }
++            if (entity.isRemoved()) {
++                path = null;
++            }
++        } else {
++            path = this.foliage$timed(from, tos, maxPathLength, reachRange, maxVisitedNodesMultiplier);
++        }
++        entity.foliage$longSearches = this.foliage$nanos >= io.github.clre20.foliage.compat.ParallelSearch.WORTH_NANOS;
++        if (!interrupted) this.nodeEvaluator.done();
++        // Foliage end - parallel path searches
++        return path;
++    }
++
++    // Foliage start - parallel path searches
++    private io.github.clre20.foliage.compat.ParallelSearch.@Nullable Search<Path> foliage$search;
++    public long foliage$lastNanos; // what the last search took, on whatever thread
++    private long foliage$nanos; // what a search of this mob takes, moving average
++
++    private @Nullable Path foliage$timed(final Node from, final List<Map.Entry<Target, BlockPos>> targets, final float maxPathLength, final int reachRange, final float maxVisitedNodesMultiplier) {
++        final long start = System.nanoTime();
++        final Path path = this.findPath(from, targets, maxPathLength, reachRange, maxVisitedNodesMultiplier);
++        this.foliage$lastNanos = System.nanoTime() - start;
++        this.foliage$nanos += (this.foliage$lastNanos - this.foliage$nanos) / 4L;
+         return path;
+     }
++    // Foliage end - parallel path searches
+ 
+     private @Nullable Path findPath(
+         final Node from, final List<Map.Entry<Target, BlockPos>> targets, final float maxPathLength, final int reachRange, final float maxVisitedNodesMultiplier // Paper - optimize collection
+diff --git a/net/minecraft/world/level/pathfinder/PathSearchCache.java b/net/minecraft/world/level/pathfinder/PathSearchCache.java
+index 9c7aa70b86fd582aaac4e66767bb2197a7d05a1b..e219d4019e664008711ddc82ca71797b3a8d1f58 100644
+--- a/net/minecraft/world/level/pathfinder/PathSearchCache.java
++++ b/net/minecraft/world/level/pathfinder/PathSearchCache.java
+@@ -11,7 +11,7 @@ import org.jspecify.annotations.Nullable;
+ final class PathSearchCache {
+ 
+     private static final PathType[] TYPES = PathType.values();
+-    private static final ThreadLocal<PathSearchCache> LOCAL = ThreadLocal.withInitial(PathSearchCache::new);
++    private static final ThreadLocal<java.util.ArrayDeque<PathSearchCache>> LOCAL = ThreadLocal.withInitial(java.util.ArrayDeque::new); // more than one while searches run on other threads
+ 
+     private long[] keys = new long[1024];
+     private int[] epochs = new int[1024];
+@@ -21,26 +21,24 @@ final class PathSearchCache {
+     private int mask = 1023;
+     private int size;
+     private int epoch;
+-    private boolean used;
+ 
+     private final float[] malus = new float[TYPES.length];
+     float stepHeight;
+ 
+-    /** The table of this thread, or a new one while a search on this thread uses it. */
++    /** A free table of this thread. */
+     static PathSearchCache acquire() {
+-        PathSearchCache cache = LOCAL.get();
+-        if (cache.used) {
++        PathSearchCache cache = LOCAL.get().pollLast();
++        if (cache == null) {
+             cache = new PathSearchCache();
+         }
+-        cache.used = true;
+         cache.clear();
+         return cache;
+     }
+ 
+     void release() {
+-        this.used = false;
+-        if (this.keys.length > 65536) { // one huge search must not make every later one touch that much memory
+-            LOCAL.remove();
++        final java.util.ArrayDeque<PathSearchCache> free = LOCAL.get();
++        if (this.keys.length <= 65536 && free.size() < 32) { // one huge search must not make every later one touch that much memory
++            free.addLast(this);
+         }
+     }
+ 
+diff --git a/net/minecraft/world/level/pathfinder/PathfindingContext.java b/net/minecraft/world/level/pathfinder/PathfindingContext.java
+index 4f8c9ddc61003ff9b3aeb1a4fff5c2d6d32cd417..90f53aaa41ffb71acf5b9cfcd6be789df2acdb12 100644
+--- a/net/minecraft/world/level/pathfinder/PathfindingContext.java
++++ b/net/minecraft/world/level/pathfinder/PathfindingContext.java
+@@ -9,7 +9,7 @@ import org.jspecify.annotations.Nullable;
+ 
+ public class PathfindingContext {
+     private final CollisionGetter level;
+-    private final @Nullable PathTypeCache cache;
++    private @Nullable PathTypeCache cache; // Foliage - not final
+     private final BlockPos mobPosition;
+     private final BlockPos.MutableBlockPos mutablePos = new BlockPos.MutableBlockPos();
+ 
+@@ -30,6 +30,11 @@ public class PathfindingContext {
+     }
+ 
+     // Foliage start - optimise pathfinding
++    /** The cache belongs to the region's thread. */
++    void foliage$detach() {
++        this.cache = null;
++    }
++
+     /** Whether no block around the position (all within one block, whatever height) can change the path type of its neighbours. */
+     boolean foliage$isCalmAround(final int x, final int y, final int z) {
+         return this.level instanceof net.minecraft.world.level.PathNavigationRegion region && region.foliage$isCalmAround(x, y, z);

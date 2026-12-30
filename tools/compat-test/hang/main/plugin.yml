@@ -1,0 +1,8 @@
+name: HangT
+version: "1"
+main: HangT
+api-version: "26.3"
+depend: [Slimefun]
+commands:
+  ht:
+    description: x

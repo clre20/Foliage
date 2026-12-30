@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clre20 <167730039+clre20@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 17:08:31 +0800
+Subject: [PATCH] Foliage r45
+
+
+diff --git a/io/papermc/paper/threadedregions/TickRegionScheduler.java b/io/papermc/paper/threadedregions/TickRegionScheduler.java
+index d401370ea5175dd2cb86f608405e6cce527b77c8..863fd02c1a19a1497927a748f80ede46093b0593 100644
+--- a/io/papermc/paper/threadedregions/TickRegionScheduler.java
++++ b/io/papermc/paper/threadedregions/TickRegionScheduler.java
+@@ -374,6 +374,14 @@ public final class TickRegionScheduler {
+         public TickThreadRunner(final ThreadGroup group, final Runnable run, final String name) {
+             super(group, run, name);
+         }
++
++        // Foliage start - phase E: CPU placement
++        @Override
++        public void run() {
++            io.github.clre20.foliage.compat.CpuPlacement.registerTickThread();
++            super.run();
++        }
++        // Foliage end - phase E: CPU placement
+     }
+ 
+     public static abstract class RegionScheduleHandle extends SchedulableTick {
+diff --git a/io/papermc/paper/threadedregions/TickRegions.java b/io/papermc/paper/threadedregions/TickRegions.java
+index d3ac0c8a939c29654c5689d1d4b7a1b8755fb5a9..4bbc98cec964804b7bb6045004843af0d8e768bb 100644
+--- a/io/papermc/paper/threadedregions/TickRegions.java
++++ b/io/papermc/paper/threadedregions/TickRegions.java
+@@ -100,6 +100,7 @@ public final class TickRegions implements ThreadedRegionizer.RegionCallbacks<Tic
+         started = true;
+         scheduler.setThreads(getTickThreads(GlobalConfiguration.get().threadedRegions));
+         scheduler.start();
++        io.github.clre20.foliage.compat.CpuPlacement.start(); // Foliage - phase E: CPU placement
+      }
+ 
+     @Override
+diff --git a/io/papermc/paper/threadedregions/commands/CommandFoliage.java b/io/papermc/paper/threadedregions/commands/CommandFoliage.java
+index 8f068b794654401afaa3990a7925d6dfda72f9dd..e7def2989a20c8b9778647d80eddaeddc52eb1b6 100644
+--- a/io/papermc/paper/threadedregions/commands/CommandFoliage.java
++++ b/io/papermc/paper/threadedregions/commands/CommandFoliage.java
+@@ -188,7 +188,11 @@ public final class CommandFoliage extends Command {
+         } else {
+             out.append(line("光錐區域：", Component.text("未啟用（config/paper-global.yml 的 threaded-regions.light-cone.enabled）", MUTED)));
+         }
+-        out.append(line("CPU 綁定：", Component.text("尚未啟用（階段 E）", MUTED)));
++        if (io.github.clre20.foliage.compat.CpuPlacement.enabled()) {
++            out.append(line("CPU 分配：", info(io.github.clre20.foliage.compat.CpuPlacement.status())));
++        } else {
++            out.append(line("CPU 分配：", Component.text("未啟用（config/paper-global.yml 的 threaded-regions.cpu-placement）", MUTED)));
++        }
+         out.append(line("區域內實體平行：", Component.text("尚未啟用（階段 F）", MUTED)));
+         out.append(Component.text("詳細區域：/tps｜執行緒分組：/foliage threads", MUTED));
+ 

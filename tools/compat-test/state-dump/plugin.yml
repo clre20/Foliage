@@ -1,0 +1,11 @@
+name: StateT
+main: StateT
+version: '1'
+api-version: '26.3'
+softdepend: [PlaceholderAPI]
+commands:
+  statedump:
+    permission: statedump.use
+permissions:
+  statedump.use:
+    default: op

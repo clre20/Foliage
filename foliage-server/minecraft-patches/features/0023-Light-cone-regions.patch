@@ -1,0 +1,421 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clre20 <167730039+clre20@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 02:51:20 +0800
+Subject: [PATCH] Light cone regions
+
+
+diff --git a/io/papermc/paper/threadedregions/ThreadedRegionizer.java b/io/papermc/paper/threadedregions/ThreadedRegionizer.java
+index 6b142ca35fbb5d15c1b7df72f61c9b3c8d559a5a..a6783dfa43a5881794d1a2777bef87561afe46bc 100644
+--- a/io/papermc/paper/threadedregions/ThreadedRegionizer.java
++++ b/io/papermc/paper/threadedregions/ThreadedRegionizer.java
+@@ -347,106 +347,244 @@ public final class ThreadedRegionizer<R extends ThreadedRegionizer.ThreadedRegio
+                 }
+             }
+ 
+-            if (newSections.isEmpty()) {
+-                // if we didn't add any sections, then we don't need to merge any regions or create a region
+-                return;
++            this.mergeNewSections(newSections, nearbyRegions); // Foliage - light cone: shared with setSectionReach
++        } catch (final Throwable throwable) {
++            LOGGER.error("Failed to add chunk (" + chunkX + "," + chunkZ + ")", throwable);
++            SneakyThrow.sneaky(throwable);
++            return; // unreachable
++        } finally {
++            this.releaseWriteLock();
++        }
++    }
++
++    // Foliage start - light cone: merge logic shared by addChunk and setSectionReach; must hold the write lock
++    private boolean mergeNewSections(final List<ThreadedRegionSection<R, S>> newSections,
++                                  final ReferenceOpenHashSet<ThreadedRegion<R, S>> nearbyRegions) {
++        if (newSections.isEmpty()) {
++            // if we didn't add any sections, then we don't need to merge any regions or create a region
++            // Foliage start - light cone: a reach ring made of existing sections still has to merge the regions it touches
++            if (nearbyRegions == null || nearbyRegions.size() <= 1) {
++                return true;
+             }
++            boolean anyUnlocked = false;
++            for (final ThreadedRegion<R, S> region : nearbyRegions) {
++                if (!region.isTicking()) {
++                    anyUnlocked = true;
++                    break;
++                }
++            }
++            if (!anyUnlocked) {
++                return false; // every region is ticking; retried on the next reach update
++            }
++            // Foliage end - light cone
++        }
+ 
+-            final ThreadedRegion<R, S> regionOfInterest;
+-            final boolean regionOfInterestAlive;
+-            if (nearbyRegions == null) {
+-                // we can simply create a new region, don't have neighbours to worry about merging into
+-                regionOfInterest = new ThreadedRegion<>(this);
+-                regionOfInterestAlive = true;
++        final ThreadedRegion<R, S> regionOfInterest;
++        final boolean regionOfInterestAlive;
++        if (nearbyRegions == null) {
++            // we can simply create a new region, don't have neighbours to worry about merging into
++            regionOfInterest = new ThreadedRegion<>(this);
++            regionOfInterestAlive = true;
+ 
+-                for (int i = 0, len = newSections.size(); i < len; ++i) {
+-                    regionOfInterest.addSection(newSections.get(i));
++            for (int i = 0, len = newSections.size(); i < len; ++i) {
++                regionOfInterest.addSection(newSections.get(i));
++            }
++
++            // only call create callback after adding sections
++            regionOfInterest.onCreate();
++        } else {
++            // need to merge the regions
++            ThreadedRegion<R, S> firstUnlockedRegion = null;
++
++            for (final ThreadedRegion<R, S> region : nearbyRegions) {
++                if (region.isTicking()) {
++                    continue;
++                }
++                firstUnlockedRegion = region;
++                if (firstUnlockedRegion.state == ThreadedRegion.STATE_READY && (!firstUnlockedRegion.mergeIntoLater.isEmpty() || !firstUnlockedRegion.expectingMergeFrom.isEmpty())) {
++                    throw new IllegalStateException("Illegal state for unlocked region " + firstUnlockedRegion);
+                 }
++                break;
++            }
+ 
+-                // only call create callback after adding sections
+-                regionOfInterest.onCreate();
++            if (firstUnlockedRegion != null) {
++                regionOfInterest = firstUnlockedRegion;
+             } else {
+-                // need to merge the regions
+-                ThreadedRegion<R, S> firstUnlockedRegion = null;
++                regionOfInterest = new ThreadedRegion<>(this);
++            }
+ 
+-                for (final ThreadedRegion<R, S> region : nearbyRegions) {
+-                    if (region.isTicking()) {
+-                        continue;
+-                    }
+-                    firstUnlockedRegion = region;
+-                    if (firstUnlockedRegion.state == ThreadedRegion.STATE_READY && (!firstUnlockedRegion.mergeIntoLater.isEmpty() || !firstUnlockedRegion.expectingMergeFrom.isEmpty())) {
+-                        throw new IllegalStateException("Illegal state for unlocked region " + firstUnlockedRegion);
+-                    }
+-                    break;
+-                }
++            for (int i = 0, len = newSections.size(); i < len; ++i) {
++                regionOfInterest.addSection(newSections.get(i));
++            }
+ 
+-                if (firstUnlockedRegion != null) {
+-                    regionOfInterest = firstUnlockedRegion;
+-                } else {
+-                    regionOfInterest = new ThreadedRegion<>(this);
+-                }
++            // only call create callback after adding sections
++            if (firstUnlockedRegion == null) {
++                regionOfInterest.onCreate();
++            }
++
++            if (firstUnlockedRegion != null && nearbyRegions.size() == 1) {
++                // nothing to do further, no need to merge anything
++                return true;
++            }
++
++            // we need to now tell all the other regions to merge into the region we just created,
++            // and to merge all the ones we can immediately
+ 
+-                for (int i = 0, len = newSections.size(); i < len; ++i) {
+-                    regionOfInterest.addSection(newSections.get(i));
++            for (final ThreadedRegion<R, S> region : nearbyRegions) {
++                if (region == regionOfInterest) {
++                    continue;
+                 }
+ 
+-                // only call create callback after adding sections
+-                if (firstUnlockedRegion == null) {
+-                    regionOfInterest.onCreate();
++                if (!region.killAndMergeInto(regionOfInterest)) {
++                    // note: the region may already be a merge target
++                    regionOfInterest.mergeIntoLater(region);
+                 }
++            }
+ 
+-                if (firstUnlockedRegion != null && nearbyRegions.size() == 1) {
+-                    // nothing to do further, no need to merge anything
+-                    return;
++            if (firstUnlockedRegion != null && firstUnlockedRegion.state == ThreadedRegion.STATE_READY) {
++                // we need to retire this region if the merges added other pending merges
++                if (!firstUnlockedRegion.mergeIntoLater.isEmpty() || !firstUnlockedRegion.expectingMergeFrom.isEmpty()) {
++                    firstUnlockedRegion.state = ThreadedRegion.STATE_TRANSIENT;
++                    this.callbacks.onRegionInactive(firstUnlockedRegion);
+                 }
++            }
+ 
+-                // we need to now tell all the other regions to merge into the region we just created,
+-                // and to merge all the ones we can immediately
++            // need to set alive if we created it and there are no pending merges
++            regionOfInterestAlive = firstUnlockedRegion == null && regionOfInterest.mergeIntoLater.isEmpty() && regionOfInterest.expectingMergeFrom.isEmpty();
++        }
+ 
+-                for (final ThreadedRegion<R, S> region : nearbyRegions) {
+-                    if (region == regionOfInterest) {
+-                        continue;
+-                    }
++        if (regionOfInterestAlive) {
++            regionOfInterest.state = ThreadedRegion.STATE_READY;
++            if (!regionOfInterest.mergeIntoLater.isEmpty() || !regionOfInterest.expectingMergeFrom.isEmpty()) {
++                throw new IllegalStateException("Should not happen on region " + this);
++            }
++            this.callbacks.onRegionActive(regionOfInterest);
++        }
+ 
+-                    if (!region.killAndMergeInto(regionOfInterest)) {
+-                        // note: the region may already be a merge target
+-                        regionOfInterest.mergeIntoLater(region);
+-                    }
+-                }
++        if (regionOfInterest.state == ThreadedRegion.STATE_READY) {
++            if (!regionOfInterest.mergeIntoLater.isEmpty() || !regionOfInterest.expectingMergeFrom.isEmpty()) {
++                throw new IllegalStateException("Should not happen on region " + this);
++            }
++        }
++        return true;
++    }
+ 
+-                if (firstUnlockedRegion != null && firstUnlockedRegion.state == ThreadedRegion.STATE_READY) {
+-                    // we need to retire this region if the merges added other pending merges
+-                    if (!firstUnlockedRegion.mergeIntoLater.isEmpty() || !firstUnlockedRegion.expectingMergeFrom.isEmpty()) {
+-                        firstUnlockedRegion.state = ThreadedRegion.STATE_TRANSIENT;
+-                        this.callbacks.onRegionInactive(firstUnlockedRegion);
+-                    }
+-                }
++    /** Extra reach (in sections) per section key; only written under the write lock. */
++    private final java.util.concurrent.ConcurrentHashMap<Long, Integer> sectionReach = new java.util.concurrent.ConcurrentHashMap<>();
++    /** Sections whose reach ring could not merge yet because every touched region was ticking. */
++    private final java.util.Set<Long> reachMergePending = java.util.concurrent.ConcurrentHashMap.newKeySet();
+ 
+-                // need to set alive if we created it and there are no pending merges
+-                regionOfInterestAlive = firstUnlockedRegion == null && regionOfInterest.mergeIntoLater.isEmpty() && regionOfInterest.expectingMergeFrom.isEmpty();
+-            }
++    public int getSectionReach(final long sectionKey) {
++        final Integer v = this.sectionReach.get(sectionKey);
++        return v == null ? 0 : v.intValue();
++    }
++
++    public java.util.Map<Long, Integer> getSectionReachView() {
++        return java.util.Collections.unmodifiableMap(this.sectionReach);
++    }
+ 
+-            if (regionOfInterestAlive) {
+-                regionOfInterest.state = ThreadedRegion.STATE_READY;
+-                if (!regionOfInterest.mergeIntoLater.isEmpty() || !regionOfInterest.expectingMergeFrom.isEmpty()) {
+-                    throw new IllegalStateException("Should not happen on region " + this);
++    /**
++     * Light cone: keeps the sections in the ring (createRadius, createRadius + reach] around the given section alive,
++     * so that regions reaching into that ring merge with the section's region. Lowering the reach releases the ring;
++     * the region splits again on its next dead section recalculation.
++     */
++    public void setSectionReach(final int sectionX, final int sectionZ, final int reach) {
++        final long key = CoordinateUtils.getChunkKey(sectionX, sectionZ);
++        final int newReach = Math.max(0, reach);
++        if (this.getSectionReach(key) == newReach && !this.reachMergePending.contains(key)) {
++            return;
++        }
++        this.acquireWriteLock();
++        try {
++            final int oldReach = this.getSectionReach(key);
++            final int base = this.emptySectionCreateRadius;
++            if (oldReach == newReach) {
++                if (newReach > 0 && this.reachMergePending.contains(key)) {
++                    final int r = base + newReach + this.regionSectionMergeRadius;
++                    final ReferenceOpenHashSet<ThreadedRegion<R, S>> nearby = new ReferenceOpenHashSet<>();
++                    for (int dx = -r; dx <= r; ++dx) {
++                        for (int dz = -r; dz <= r; ++dz) {
++                            final ThreadedRegionSection<R, S> n = this.sections.get(CoordinateUtils.getChunkKey(sectionX + dx, sectionZ + dz));
++                            if (n != null) {
++                                nearby.add(n.getRegionPlain());
++                            }
++                        }
++                    }
++                    if (this.mergeNewSections(new ArrayList<>(), nearby)) {
++                        this.reachMergePending.remove(key);
++                    }
++                } else {
++                    this.reachMergePending.remove(key);
+                 }
+-                this.callbacks.onRegionActive(regionOfInterest);
++                return;
+             }
+-
+-            if (regionOfInterest.state == ThreadedRegion.STATE_READY) {
+-                if (!regionOfInterest.mergeIntoLater.isEmpty() || !regionOfInterest.expectingMergeFrom.isEmpty()) {
+-                    throw new IllegalStateException("Should not happen on region " + this);
++            if (newReach < oldReach) {
++                for (int dx = -(base + oldReach); dx <= base + oldReach; ++dx) {
++                    for (int dz = -(base + oldReach); dz <= base + oldReach; ++dz) {
++                        final int d = Math.max(Math.abs(dx), Math.abs(dz));
++                        if (d <= base + newReach) {
++                            continue;
++                        }
++                        final ThreadedRegionSection<R, S> n = this.sections.get(CoordinateUtils.getChunkKey(sectionX + dx, sectionZ + dz));
++                        if (n == null) {
++                            throw new IllegalStateException("Light cone ring section missing at " + (sectionX + dx) + "," + (sectionZ + dz));
++                        }
++                        n.decrementNonEmptyNeighbours();
++                        if (!n.hasNonEmptyNeighbours() && n.isEmpty()) {
++                            // the ring kept this region together; let its next release check whether it can split again
++                            n.getRegionPlain().foliage$lightConeRecalc = true;
++                        }
++                    }
++                }
++            } else {
++                final int searchRadius = base + newReach + this.regionSectionMergeRadius;
++                final List<ThreadedRegionSection<R, S>> newSections = new ArrayList<>();
++                ReferenceOpenHashSet<ThreadedRegion<R, S>> nearbyRegions = null;
++                for (int dx = -searchRadius; dx <= searchRadius; ++dx) {
++                    for (int dz = -searchRadius; dz <= searchRadius; ++dz) {
++                        final int d = Math.max(Math.abs(dx), Math.abs(dz));
++                        final long nKey = CoordinateUtils.getChunkKey(sectionX + dx, sectionZ + dz);
++                        ThreadedRegionSection<R, S> n = this.sections.get(nKey);
++                        if (n != null) {
++                            if (nearbyRegions == null) {
++                                nearbyRegions = new ReferenceOpenHashSet<>();
++                            }
++                            nearbyRegions.add(n.getRegionPlain());
++                        }
++                        if (d <= base + oldReach || d > base + newReach) {
++                            continue;
++                        }
++                        if (n != null) {
++                            n.incrementNonEmptyNeighbours();
++                            continue;
++                        }
++                        n = new ThreadedRegionSection<>(sectionX + dx, sectionZ + dz, this, 1);
++                        if (null != this.sections.put(nKey, n)) {
++                            throw new IllegalStateException("Failed to insert new section");
++                        }
++                        newSections.add(n);
++                    }
+                 }
++                if (this.mergeNewSections(newSections, nearbyRegions)) {
++                    this.reachMergePending.remove(key);
++                } else {
++                    this.reachMergePending.add(key);
++                }
++            }
++            if (newReach == 0) {
++                this.reachMergePending.remove(key);
++                this.sectionReach.remove(key);
++            } else {
++                this.sectionReach.put(key, newReach);
+             }
+         } catch (final Throwable throwable) {
+-            LOGGER.error("Failed to add chunk (" + chunkX + "," + chunkZ + ")", throwable);
++            LOGGER.error("Failed to set light cone reach of section (" + sectionX + "," + sectionZ + ")", throwable);
+             SneakyThrow.sneaky(throwable);
+-            return; // unreachable
+         } finally {
+             this.releaseWriteLock();
+         }
+     }
++    // Foliage end - light cone
+ 
+     public void removeChunk(final int chunkX, final int chunkZ) {
+         final int sectionX = chunkX >> this.sectionChunkShift;
+@@ -528,7 +666,9 @@ public final class ThreadedRegionizer<R extends ThreadedRegionizer.ThreadedRegio
+         }
+ 
+         // now check whether we need to recalculate regions
+-        final boolean removeDeadSections = hasExpectingMerges || region.hasNoAliveSections()
++        final boolean foliageLightConeRecalc = region.foliage$lightConeRecalc; // Foliage - light cone
++        region.foliage$lightConeRecalc = false; // Foliage - light cone
++        final boolean removeDeadSections = hasExpectingMerges || region.hasNoAliveSections() || foliageLightConeRecalc // Foliage - light cone
+             || (region.sectionByKey.size() >= this.minSectionRecalcCount && region.getDeadSectionPercent() >= this.maxDeadRegionPercent);
+         final boolean removedDeadSections = removeDeadSections && !region.deadSections.isEmpty();
+         if (removeDeadSections) {
+@@ -681,6 +821,7 @@ public final class ThreadedRegionizer<R extends ThreadedRegionizer.ThreadedRegio
+         private static final int STATE_DEAD          = 3;
+ 
+         public final long id;
++        boolean foliage$lightConeRecalc; // Foliage - light cone: a released reach ring left dead sections; only touched under the region lock
+ 
+         private int state;
+ 
+@@ -1157,7 +1298,8 @@ public final class ThreadedRegionizer<R extends ThreadedRegionizer.ThreadedRegio
+                 this.markAlive();
+             }
+             final int createRadius = this.regioniser.emptySectionCreateRadius;
+-            if (this.nonEmptyNeighbours >= ((createRadius * 2 + 1) * (createRadius * 2 + 1))) {
++            // Foliage - light cone: sections in a light cone ring get extra neighbour counts
++            if (!io.github.clre20.foliage.compat.LightCone.ENABLED && this.nonEmptyNeighbours >= ((createRadius * 2 + 1) * (createRadius * 2 + 1))) {
+                 throw new IllegalStateException("Non empty neighbours exceeded max value for radius " + createRadius);
+             }
+         }
+diff --git a/io/papermc/paper/threadedregions/TickRegions.java b/io/papermc/paper/threadedregions/TickRegions.java
+index d79dca29b6cd5548379ec682eabf20e070b64e88..cb4bf69e7811b987287b4c232d1704652b5e10ec 100644
+--- a/io/papermc/paper/threadedregions/TickRegions.java
++++ b/io/papermc/paper/threadedregions/TickRegions.java
+@@ -66,10 +66,26 @@ public final class TickRegions implements ThreadedRegionizer.RegionCallbacks<Tic
+             if (started) {
+                 scheduler.setThreads(tickThreads);
+             }
++            // Foliage start - light cone: tuning values reload, enabling and section size need a restart
++            final GlobalConfiguration.ThreadedRegions.LightCone lc = config.lightCone;
++            if (lc != null) {
++                io.github.clre20.foliage.compat.LightCone.configure(io.github.clre20.foliage.compat.LightCone.ENABLED,
++                    io.github.clre20.foliage.compat.LightCone.SECTION_EXPONENT, lc.lookaheadTicks, lc.bufferBlocks, lc.decoupleAfter, lc.updateIntervalTicks);
++            }
++            // Foliage end - light cone
+             return;
+         }
+         initialised = true;
+         int gridExponent = config.gridExponent;
++        // Foliage start - light cone regions: smaller sections, reach grows with entity speed
++        final GlobalConfiguration.ThreadedRegions.LightCone lc = config.lightCone;
++        if (lc != null) {
++            io.github.clre20.foliage.compat.LightCone.configure(lc.enabled, lc.sectionExponent, lc.lookaheadTicks, lc.bufferBlocks, lc.decoupleAfter, lc.updateIntervalTicks);
++            if (lc.enabled) {
++                gridExponent = io.github.clre20.foliage.compat.LightCone.SECTION_EXPONENT;
++            }
++        }
++        // Foliage end - light cone regions
+         gridExponent = Math.max(0, gridExponent);
+         gridExponent = Math.min(31, gridExponent);
+         regionShift = gridExponent;
+@@ -492,6 +508,7 @@ public final class TickRegions implements ThreadedRegionizer.RegionCallbacks<Tic
+             final ca.spottedleaf.leafprofiler.RegionizedProfiler.Handle profiler = io.papermc.paper.threadedregions.TickRegionScheduler.getProfiler(); // Folia - profiler
+             profiler.startTick(); try { // Folia - profiler
+             MinecraftServer.getServer().tickServer(startTime, scheduledEnd, TimeUnit.MILLISECONDS.toMillis(10L), this.region);
++            io.github.clre20.foliage.compat.LightCone.afterRegionTick(this.region.region, tickCount); // Foliage - light cone regions
+             } finally { profiler.stopTick(); } // Folia - profiler
+         }
+ 
+diff --git a/io/papermc/paper/threadedregions/commands/CommandFoliage.java b/io/papermc/paper/threadedregions/commands/CommandFoliage.java
+index acf770ec7b5f1203130bd0d811d2fde92b831e01..5b25def04743efe00fbce2d43594cdf078530efc 100644
+--- a/io/papermc/paper/threadedregions/commands/CommandFoliage.java
++++ b/io/papermc/paper/threadedregions/commands/CommandFoliage.java
+@@ -167,7 +167,22 @@ public final class CommandFoliage extends Command {
+         }
+         out.append(line("最差區域 TPS（近 15 秒）：", worst.build()));
+ 
+-        out.append(line("光錐區域：", Component.text("尚未啟用（階段 B）", MUTED)));
++        if (io.github.clre20.foliage.compat.LightCone.ENABLED) {
++            int boosted = 0;
++            int maxBlocks = 0;
++            int sectionBlocks = 0;
++            for (final net.minecraft.server.level.ServerLevel level : net.minecraft.server.MinecraftServer.getServer().getAllLevels()) {
++                final int[] st = io.github.clre20.foliage.compat.LightCone.stats(level);
++                boosted += st[0];
++                maxBlocks = Math.max(maxBlocks, st[1]);
++                sectionBlocks = 16 << level.regioniser.sectionChunkShift;
++            }
++            out.append(line("光錐區域：", info("啟用｜區段 " + sectionBlocks + " 格｜延伸中 " + boosted + " 個區段（最遠多 " + maxBlocks
++                + " 格）｜最快實體 " + ONE.get().format(io.github.clre20.foliage.compat.LightCone.lastFastest * 20.0) + " 格/秒"
++                + "｜合併 " + io.github.clre20.foliage.compat.LightCone.RAISES.get() + " 次、解耦 " + io.github.clre20.foliage.compat.LightCone.LOWERS.get() + " 次")));
++        } else {
++            out.append(line("光錐區域：", Component.text("未啟用（config/paper-global.yml 的 threaded-regions.light-cone.enabled）", MUTED)));
++        }
+         out.append(line("CPU 綁定：", Component.text("尚未啟用（階段 E）", MUTED)));
+         out.append(line("區域內實體平行：", Component.text("尚未啟用（階段 F）", MUTED)));
+         out.append(Component.text("詳細區域：/tps｜執行緒分組：/foliage threads", MUTED));

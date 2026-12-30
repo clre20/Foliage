@@ -1,0 +1,96 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clre20 <167730039+clre20@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 14:00:15 +0800
+Subject: [PATCH] Plugin analyzer command
+
+
+diff --git a/io/papermc/paper/threadedregions/commands/CommandFoliage.java b/io/papermc/paper/threadedregions/commands/CommandFoliage.java
+index 5b25def04743efe00fbce2d43594cdf078530efc..44ee74ecd5365794ad482b45e194d3ab6c9a4f50 100644
+--- a/io/papermc/paper/threadedregions/commands/CommandFoliage.java
++++ b/io/papermc/paper/threadedregions/commands/CommandFoliage.java
+@@ -50,7 +50,7 @@ public final class CommandFoliage extends Command {
+ 
+     public CommandFoliage() {
+         super("foliage");
+-        this.setUsage("/<command> [status|threads]");
++        this.setUsage("/<command> [status|threads|plugins [插件]]");
+         this.setDescription("Shows Foliage status: threads, spacetimes (regions) and felt TPS.");
+         this.setPermission(PERMISSION);
+         try {
+@@ -240,6 +240,52 @@ public final class CommandFoliage extends Command {
+         return true;
+     }
+ 
++    // Foliage - phase C: plugin analysis
++    private static boolean plugins(final CommandSender sender, final String name) {
++        final java.util.Map<String, io.github.clre20.foliage.compat.PluginAnalyzer.Report> reports = io.github.clre20.foliage.compat.PluginAnalyzer.reports();
++        if (!io.github.clre20.foliage.compat.PluginAnalyzer.isFinished()) {
++            sender.sendMessage(Component.text("插件分析進行中（已完成 " + reports.size() + " 個），請稍後再查", MUTED));
++            return true;
++        }
++        final TextComponent.Builder out = Component.text();
++        if (name != null) {
++            io.github.clre20.foliage.compat.PluginAnalyzer.Report r = null;
++            for (final var e : reports.entrySet()) {
++                if (e.getKey().equalsIgnoreCase(name)) {
++                    r = e.getValue();
++                }
++            }
++            if (r == null) {
++                sender.sendMessage(Component.text("找不到插件：" + name, NamedTextColor.RED));
++                return true;
++            }
++            out.append(Component.text(r.plugin + " " + r.version + "\n", HEADER, TextDecoration.BOLD));
++            out.append(line("判斷：", info(r.kind().label)));
++            for (final String reason : r.reasons()) {
++                out.append(line("原因：", info(reason)));
++            }
++            out.append(line("事件處理：", info(r.eventHandlers + " 個（" + r.events.size() + " 種事件）")));
++            out.append(line("類別：", info(r.classes + " 個｜反射 " + r.reflectionCalls + "｜同步排程 " + r.syncScheduler
++                + "｜寫入靜態欄位 " + r.mutableStatics + "｜鎖 " + r.syncPoints)));
++            sender.sendMessage(out.build());
++            return true;
++        }
++        out.append(Component.text("插件分析（階段 C，共 " + reports.size() + " 個）\n", HEADER, TextDecoration.BOLD));
++        for (final io.github.clre20.foliage.compat.PluginAnalyzer.Kind k : io.github.clre20.foliage.compat.PluginAnalyzer.Kind.values()) {
++            final List<String> names = new ArrayList<>();
++            for (final var r : reports.values()) {
++                if (r.kind() == k) {
++                    names.add(r.plugin);
++                }
++            }
++            names.sort(String.CASE_INSENSITIVE_ORDER);
++            out.append(line(k.label + "（" + names.size() + "）：", Component.text(String.join("、", names), MUTED)));
++        }
++        out.append(Component.text("單一插件：/foliage plugins <插件>｜檔案：foliage/analysis/", MUTED));
++        sender.sendMessage(out.build());
++        return true;
++    }
++
+     @Override
+     public boolean execute(final CommandSender sender, final String commandLabel, final String[] args) {
+         if (!this.testPermission(sender)) {
+@@ -251,8 +297,10 @@ public final class CommandFoliage extends Command {
+                 return status(sender);
+             case "threads":
+                 return threads(sender);
++            case "plugins":
++                return plugins(sender, args.length >= 2 ? args[1] : null);
+             default:
+-                sender.sendMessage(Component.text("用法：/foliage [status|threads]", NamedTextColor.RED));
++                sender.sendMessage(Component.text("用法：/foliage [status|threads|plugins [插件]]", NamedTextColor.RED));
+                 return true;
+         }
+     }
+@@ -263,7 +311,10 @@ public final class CommandFoliage extends Command {
+             return new ArrayList<>();
+         }
+         if (args.length <= 1) {
+-            return CommandUtil.getSortedList(List.of("status", "threads"), args.length == 0 ? "" : args[0]);
++            return CommandUtil.getSortedList(List.of("status", "threads", "plugins"), args.length == 0 ? "" : args[0]);
++        }
++        if (args.length == 2 && "plugins".equalsIgnoreCase(args[0])) {
++            return CommandUtil.getSortedList(new ArrayList<>(io.github.clre20.foliage.compat.PluginAnalyzer.reports().keySet()), args[1]);
+         }
+         return new ArrayList<>();
+     }

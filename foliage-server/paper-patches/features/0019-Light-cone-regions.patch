@@ -1,0 +1,194 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clre20 <167730039+clre20@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 02:51:19 +0800
+Subject: [PATCH] Light cone regions
+
+
+diff --git a/src/main/java/io/github/clre20/foliage/compat/LightCone.java b/src/main/java/io/github/clre20/foliage/compat/LightCone.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..fe1236f404e636c879787f31a3f485a25015de20
+--- /dev/null
++++ b/src/main/java/io/github/clre20/foliage/compat/LightCone.java
+@@ -0,0 +1,153 @@
++package io.github.clre20.foliage.compat;
++
++import ca.spottedleaf.moonrise.common.util.CoordinateUtils;
++import io.papermc.paper.threadedregions.ThreadedRegionizer;
++import io.papermc.paper.threadedregions.TickRegions;
++import it.unimi.dsi.fastutil.longs.Long2DoubleOpenHashMap;
++import java.util.Map;
++import java.util.concurrent.ConcurrentHashMap;
++import java.util.concurrent.atomic.AtomicLong;
++import net.minecraft.server.level.ServerLevel;
++import net.minecraft.world.entity.Entity;
++import net.minecraft.world.phys.Vec3;
++
++/**
++ * Light cone regions (phase B): a section that holds a fast entity reaches further, so the regions it could touch within
++ * the lookahead merge in advance; when the entity slows down the reach is released after a few quiet updates (hysteresis)
++ * and the region splits again on Folia's normal dead section recalculation.
++ *
++ * <p>Reach (in sections) = ceil((speed x lookahead + buffer) / section width) - base create radius, capped by the
++ * simulation distance. Updated from each region's own tick thread at the end of its tick.</p>
++ */
++public final class LightCone {
++
++    public static volatile boolean ENABLED = false;
++    public static volatile int SECTION_EXPONENT = 2;
++    public static volatile int LOOKAHEAD_TICKS = 20;
++    public static volatile int BUFFER_BLOCKS = 32;
++    public static volatile int DECOUPLE_AFTER = 5;
++    public static volatile int UPDATE_INTERVAL = 20;
++    /** Below this horizontal speed (blocks/tick) an entity does not extend the reach; players walk at ~0.22. */
++    public static final double MIN_SPEED = 0.05;
++    /** Faster than this is a teleport, not movement. */
++    public static final double MAX_SPEED = 20.0;
++
++    public static final AtomicLong RAISES = new AtomicLong();
++    public static final AtomicLong LOWERS = new AtomicLong();
++    public static volatile double lastFastest;
++    private static volatile long lastFastestAt;
++
++    /** world -> section key -> consecutive updates that wanted a lower reach */
++    private static final Map<ServerLevel, ConcurrentHashMap<Long, Integer>> LOWER_STREAK = new ConcurrentHashMap<>();
++
++    private LightCone() {
++    }
++
++    public static void configure(final boolean enabled, final int sectionExponent, final int lookaheadTicks, final int bufferBlocks,
++                                 final int decoupleAfter, final int updateIntervalTicks) {
++        ENABLED = enabled;
++        SECTION_EXPONENT = Math.max(0, Math.min(4, sectionExponent));
++        LOOKAHEAD_TICKS = Math.max(1, Math.min(200, lookaheadTicks));
++        BUFFER_BLOCKS = Math.max(0, Math.min(256, bufferBlocks));
++        DECOUPLE_AFTER = Math.max(1, Math.min(100, decoupleAfter));
++        UPDATE_INTERVAL = Math.max(1, Math.min(200, updateIntervalTicks));
++    }
++
++    /** Called on the region's tick thread right after its tick. */
++    public static void afterRegionTick(final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> region,
++                                       final long ignoredTicksRun) {
++        if (!ENABLED || region.getData().getCurrentTick() % UPDATE_INTERVAL != 0) {
++            return;
++        }
++        final long tickCount = region.getData().getCurrentTick();
++        final ServerLevel world = region.getData().world;
++        final ThreadedRegionizer<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> rz = world.regioniser;
++        final int shift = rz.sectionChunkShift;
++        final int sectionBlocks = 16 << shift;
++        final int base = rz.emptySectionCreateRadius;
++        final int simChunks = Math.max(2, world.spigotConfig.simulationDistance);
++        final int maxReach = Math.max(0, (simChunks + (1 << shift) - 1) / (1 << shift) - base);
++
++        final Long2DoubleOpenHashMap fastest = new Long2DoubleOpenHashMap();
++        double top = 0.0;
++        for (final Entity entity : world.getCurrentWorldData().getLocalEntities()) {
++            if (entity == null || entity.isRemoved()) {
++                continue;
++            }
++            final Vec3 d = entity.getDeltaMovement();
++            final double v = Math.sqrt(d.x * d.x + d.z * d.z);
++            if (!(v >= MIN_SPEED) || v > MAX_SPEED) {
++                continue;
++            }
++            top = Math.max(top, v);
++            final long key = CoordinateUtils.getChunkKey(entity.getBlockX() >> (4 + shift), entity.getBlockZ() >> (4 + shift));
++            if (v > fastest.get(key)) {
++                fastest.put(key, v);
++            }
++        }
++        // shown by /foliage: the fastest entity of any region within the last 2 seconds
++        final long now = System.nanoTime();
++        if (top >= lastFastest || now - lastFastestAt > 2_000_000_000L) {
++            lastFastest = top;
++            lastFastestAt = now;
++        }
++
++        final ConcurrentHashMap<Long, Integer> streak = LOWER_STREAK.computeIfAbsent(world, w -> new ConcurrentHashMap<>());
++        // raise (or keep) sections that have fast entities now
++        for (final Long2DoubleOpenHashMap.Entry e : fastest.long2DoubleEntrySet()) {
++            final long key = e.getLongKey();
++            final int want = Math.min(maxReach, Math.max(0,
++                (int) Math.ceil((e.getDoubleValue() * LOOKAHEAD_TICKS + BUFFER_BLOCKS) / sectionBlocks) - base));
++            apply(rz, streak, key, want);
++        }
++        // sections of this region that reach further than they need to; orphaned sections (no region) are released too
++        for (final Map.Entry<Long, Integer> e : rz.getSectionReachView().entrySet()) {
++            final long key = e.getKey();
++            if (fastest.containsKey(key)) {
++                continue;
++            }
++            final int cx = CoordinateUtils.getChunkX(key) << shift;
++            final int cz = CoordinateUtils.getChunkZ(key) << shift;
++            final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> owner = rz.getRegionAtUnsynchronised(cx, cz);
++            if (owner == region) {
++                apply(rz, streak, key, 0);
++            } else if (owner == null) {
++                streak.remove(key);
++                rz.setSectionReach(CoordinateUtils.getChunkX(key), CoordinateUtils.getChunkZ(key), 0);
++                LOWERS.incrementAndGet();
++            }
++        }
++    }
++
++    private static void apply(final ThreadedRegionizer<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> rz,
++                              final ConcurrentHashMap<Long, Integer> streak, final long key, final int want) {
++        final int cur = rz.getSectionReach(key);
++        final int sx = CoordinateUtils.getChunkX(key);
++        final int sz = CoordinateUtils.getChunkZ(key);
++        if (want > cur) {
++            streak.remove(key);
++            rz.setSectionReach(sx, sz, want);
++            RAISES.incrementAndGet();
++        } else if (want < cur) {
++            final int n = streak.merge(key, 1, Integer::sum);
++            if (n >= DECOUPLE_AFTER) {
++                streak.remove(key);
++                rz.setSectionReach(sx, sz, want);
++                LOWERS.incrementAndGet();
++            }
++        } else {
++            streak.remove(key);
++            rz.setSectionReach(sx, sz, want); // retries a pending merge, no-op otherwise
++        }
++    }
++
++    /** {sections with reach, largest reach in blocks} for one world */
++    public static int[] stats(final ServerLevel world) {
++        final Map<Long, Integer> view = world.regioniser.getSectionReachView();
++        int max = 0;
++        for (final Integer r : view.values()) {
++            max = Math.max(max, r);
++        }
++        return new int[] {view.size(), max * (16 << world.regioniser.sectionChunkShift)};
++    }
++}
+diff --git a/src/main/java/io/papermc/paper/configuration/GlobalConfiguration.java b/src/main/java/io/papermc/paper/configuration/GlobalConfiguration.java
+index 4494faf9d916815b21e9021dba7c15c6387aad21..303ab5aea57af24b6114b9fc63d7ac379735e021 100644
+--- a/src/main/java/io/papermc/paper/configuration/GlobalConfiguration.java
++++ b/src/main/java/io/papermc/paper/configuration/GlobalConfiguration.java
+@@ -403,6 +403,24 @@ public class GlobalConfiguration extends ConfigurationPart {
+         public int threads = -1;
+         public int gridExponent = 4;
+         public io.papermc.paper.threadedregions.TickRegionScheduler.SchedulerType scheduler = io.papermc.paper.threadedregions.TickRegionScheduler.SchedulerType.EDF;
++        // Foliage start - light cone regions (phase B)
++        public LightCone lightCone;
++
++        public class LightCone extends ConfigurationPart {
++            @Comment("Light cone regions: sections with fast entities reach further so regions merge before anything can cross. Restart required.")
++            public boolean enabled = false;
++            @Comment("Region section size when enabled: 2 = 4x4 chunks (grid-exponent is used when disabled). Restart required.")
++            public int sectionExponent = 2;
++            @Comment("How far ahead (ticks) the fastest entity of a section is projected")
++            public int lookaheadTicks = 20;
++            @Comment("Extra blocks added to the projected distance")
++            public int bufferBlocks = 32;
++            @Comment("Consecutive quiet updates before a section's reach shrinks (hysteresis)")
++            public int decoupleAfter = 5;
++            @Comment("Ticks between reach updates of a region")
++            public int updateIntervalTicks = 20;
++        }
++        // Foliage end - light cone regions
+ 
+         @PostProcess
+         public void postProcess() {

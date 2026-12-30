@@ -1,0 +1,314 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clre20 <167730039+clre20@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 00:28:24 +0800
+Subject: [PATCH] Foliage r36
+
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/io/MoonriseRegionFileIO.java b/ca/spottedleaf/moonrise/patches/chunk_system/io/MoonriseRegionFileIO.java
+index e9dc38d934ede23f17e18893ee207d9fbbd26449..b4ab86ede82592b61bf3d088bd1c7ee834eb1fa9 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/io/MoonriseRegionFileIO.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/io/MoonriseRegionFileIO.java
+@@ -1140,7 +1140,7 @@ public final class MoonriseRegionFileIO {
+         private void scheduleReadDecompress() {
+             final PrioritisedExecutor.PrioritisedTask task;
+             synchronized (this) {
+-                task = this.regionDataController.compressionExecutor.createTask(this::performReadDecompress, this.priority);
++                task = ca.spottedleaf.moonrise.patches.chunk_system.scheduling.ChunkTaskScheduler.foliage$createLoadTask(this.regionDataController.compressionExecutor, this::performReadDecompress, this.priority); // Foliage - chunks that exist go ahead of new terrain
+                 this.currentTask = task;
+             }
+             task.queue();
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkTaskScheduler.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkTaskScheduler.java
+index f1952fbdf9cadef9095b5de8777c466f7bbd77a7..1e4152ca2a1f843cdf951766755ca68fdfb92459 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkTaskScheduler.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkTaskScheduler.java
+@@ -260,6 +260,21 @@ public final class ChunkTaskScheduler {
+         return this.shutdown;
+     }
+ 
++    // Foliage start - chunks that exist go ahead of new terrain
++    // Tasks of the same priority run in the order they came. Generating a chunk takes ten times as long as reading one, so
++    // players arriving at an existing place used to wait behind everybody who explores. Reading steps are put this many tasks
++    // further ahead in the order: they overtake generation and saving, but nothing older than that, so those always go on.
++    private static final long FOLIAGE_LOAD_HEAD_START = 8192L;
++
++    public static PrioritisedExecutor.PrioritisedTask foliage$createLoadTask(final PrioritisedExecutor executor, final Runnable run, final Priority priority) {
++        return executor.createTask(run, priority, executor.generateNextSubOrder() - FOLIAGE_LOAD_HEAD_START, 0L);
++    }
++
++    public static void foliage$goAhead(final PrioritisedExecutor.PrioritisedTask task) {
++        task.setSubOrder(task.getSubOrder() - FOLIAGE_LOAD_HEAD_START);
++    }
++    // Foliage end - chunks that exist go ahead of new terrain
++
+     public void setShutdown(final boolean shutdown) {
+         this.shutdown = shutdown;
+     }
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/task/ChunkLightTask.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/task/ChunkLightTask.java
+index 4538ccfaea83d217ed85eaf16e82393c7f286489..270adfdf8c03d326fa5427eb0c8dfb36ea5f90a2 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/task/ChunkLightTask.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/task/ChunkLightTask.java
+@@ -101,6 +101,7 @@ public final class ChunkLightTask extends ChunkProgressionTask {
+             final StarLightInterface starLightInterface = ((StarLightLightingProvider)task.world.getChunkSource().getLightEngine()).starlight$getLightEngine();
+             final StarLightInterface.ServerLightQueue lightQueue = starLightInterface.getServerLightQueue();
+             lightQueue.queueChunkLightTask(new ChunkPos(task.chunkX, task.chunkZ), new LightTask(starLightInterface, task), priority);
++            if (task.fromChunk.getPersistedStatus().isOrAfter(ChunkStatus.LIGHT)) lightQueue.foliage$goAhead(task.chunkX, task.chunkZ); // Foliage - chunks that exist go ahead of new terrain
+             lightQueue.setPriority(task.chunkX, task.chunkZ, priority);
+         }
+ 
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/task/ChunkLoadTask.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/task/ChunkLoadTask.java
+index 7463cf5bf871033a0e5f6d54dd0d427c474d7cd4..7d12fad9d66f28cd3df90ce715477de549d7f4ea 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/task/ChunkLoadTask.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/task/ChunkLoadTask.java
+@@ -294,7 +294,7 @@ public final class ChunkLoadTask extends ChunkProgressionTask {
+ 
+         @Override
+         protected PrioritisedExecutor.PrioritisedTask createOffMain(final Runnable run, final Priority priority) {
+-            return this.scheduler.loadExecutor.createTask(run, priority);
++            return ChunkTaskScheduler.foliage$createLoadTask(this.scheduler.loadExecutor, run, priority); // Foliage - chunks that exist go ahead of new terrain
+         }
+ 
+         @Override
+@@ -391,7 +391,7 @@ public final class ChunkLoadTask extends ChunkProgressionTask {
+ 
+         @Override
+         protected PrioritisedExecutor.PrioritisedTask createOffMain(final Runnable run, final Priority priority) {
+-            return this.scheduler.loadExecutor.createTask(run, priority);
++            return ChunkTaskScheduler.foliage$createLoadTask(this.scheduler.loadExecutor, run, priority); // Foliage - chunks that exist go ahead of new terrain
+         }
+ 
+         @Override
+@@ -453,7 +453,7 @@ public final class ChunkLoadTask extends ChunkProgressionTask {
+ 
+         @Override
+         protected PrioritisedExecutor.PrioritisedTask createOffMain(final Runnable run, final Priority priority) {
+-            return this.scheduler.loadExecutor.createTask(run, priority);
++            return ChunkTaskScheduler.foliage$createLoadTask(this.scheduler.loadExecutor, run, priority); // Foliage - chunks that exist go ahead of new terrain
+         }
+ 
+         @Override
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/task/ChunkUpgradeGenericStatusTask.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/task/ChunkUpgradeGenericStatusTask.java
+index 78fd90e0aa4d84ab13de8c101c5d31596e9ba1f7..fc60b5c95d8f4ca1a3236716e7d8c5f6ee9a72a9 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/task/ChunkUpgradeGenericStatusTask.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/task/ChunkUpgradeGenericStatusTask.java
+@@ -44,14 +44,16 @@ public final class ChunkUpgradeGenericStatusTask extends ChunkProgressionTask im
+         this.fromStatus = chunk.getPersistedStatus();
+         this.toStatus = toStatus;
+         this.neighbours = neighbours;
++        final boolean foliageLoad = this.fromStatus.isOrAfter(this.toStatus); // Foliage - chunks that exist go ahead of new terrain
+         if (((ChunkSystemChunkStatus)this.toStatus).moonrise$isParallelCapable()) {
+-            this.generateTask = this.scheduler.parallelGenExecutor.createTask(this, priority);
++            this.generateTask = foliageLoad ? ChunkTaskScheduler.foliage$createLoadTask(this.scheduler.parallelGenExecutor, this, priority) : this.scheduler.parallelGenExecutor.createTask(this, priority); // Foliage - chunks that exist go ahead of new terrain
+         } else {
+             final int writeRadius = ((ChunkSystemChunkStatus)this.toStatus).moonrise$getWriteRadius();
+             if (writeRadius < 0) {
+                 throw new IllegalStateException("Infinite write radius is not supported");
+             } else {
+                 this.generateTask = this.scheduler.radiusAwareScheduler.createTask(chunkX, chunkZ, writeRadius, this, priority);
++                if (foliageLoad) ChunkTaskScheduler.foliage$goAhead(this.generateTask); // Foliage - chunks that exist go ahead of new terrain
+             }
+         }
+     }
+diff --git a/ca/spottedleaf/moonrise/patches/starlight/light/StarLightInterface.java b/ca/spottedleaf/moonrise/patches/starlight/light/StarLightInterface.java
+index ef896fd3cad9ad8b67f5048fab2cfe28559bdca5..ac2306e06d9e5486352091d609aac7468c68e61b 100644
+--- a/ca/spottedleaf/moonrise/patches/starlight/light/StarLightInterface.java
++++ b/ca/spottedleaf/moonrise/patches/starlight/light/StarLightInterface.java
+@@ -765,6 +765,15 @@ public final class StarLightInterface {
+             }
+         }
+ 
++        // Foliage start - chunks that exist go ahead of new terrain
++        public void foliage$goAhead(final int chunkX, final int chunkZ) {
++            final ServerChunkTasks task = this.chunkTasks.get(CoordinateUtils.getChunkKey(chunkX, chunkZ));
++            if (task != null) {
++                ca.spottedleaf.moonrise.patches.chunk_system.scheduling.ChunkTaskScheduler.foliage$goAhead(task.task);
++            }
++        }
++        // Foliage end - chunks that exist go ahead of new terrain
++
+         public void raisePriority(final int chunkX, final int chunkZ, final Priority priority) {
+             final ServerChunkTasks task = this.chunkTasks.get(CoordinateUtils.getChunkKey(chunkX, chunkZ));
+             if (task != null) {
+diff --git a/io/papermc/paper/threadedregions/RegionizedServer.java b/io/papermc/paper/threadedregions/RegionizedServer.java
+index e2e0b6ec8dd7c1b718489884b2ea7de72d75058f..370760baa6f75b83c587772c294d3f44ca717f98 100644
+--- a/io/papermc/paper/threadedregions/RegionizedServer.java
++++ b/io/papermc/paper/threadedregions/RegionizedServer.java
+@@ -297,6 +297,7 @@ public final class RegionizedServer {
+ 
+     private void globalTick(final long tickCount) {
+         ++this.tickCount;
++        ++MinecraftServer.currentTick; // Foliage - plugin compatibility
+         // Foliage start - serial mode: /tick
+         final MinecraftServer foliage$server = MinecraftServer.getServer();
+         final boolean foliage$sprinting = io.github.clre20.foliage.compat.SerialMode.ENABLED && foliage$server.tickRateManager().isSprinting() && foliage$server.tickRateManager().checkShouldSprintThisTick();
+diff --git a/io/papermc/paper/threadedregions/RegionizedWorldData.java b/io/papermc/paper/threadedregions/RegionizedWorldData.java
+index db1aa6b6e5750a833c7f2728e6aa6d6360a24868..ec4dce06a5fafcc2da6f71b9b9a32243a9303ce8 100644
+--- a/io/papermc/paper/threadedregions/RegionizedWorldData.java
++++ b/io/papermc/paper/threadedregions/RegionizedWorldData.java
+@@ -369,6 +369,19 @@ public final class RegionizedWorldData {
+     }
+     // Foliage end - serial mode
+ 
++    // Foliage start - plugin compatibility: Level.blockEntityTickers
++    public static List<List<TickingBlockEntity>> foliage$blockEntityTickers(final ServerLevel world) {
++        final List<List<TickingBlockEntity>> all = new ArrayList<>();
++        world.regioniser.computeForAllRegionsUnsynchronised(region -> {
++            final RegionizedWorldData data = region.getData().getRegionizedData(world.worldRegionData);
++            if (data != null) {
++                all.add(data.blockEntityTickers);
++            }
++        });
++        return all;
++    }
++    // Foliage end - plugin compatibility
++
+     public static void forEachTrackerEntity(final ServerLevel world, final java.util.function.Consumer<Entity> consumer) {
+         world.regioniser.computeForAllRegionsUnsynchronised(region -> {
+             final RegionizedWorldData data = region.getData().getRegionizedData(world.worldRegionData);
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index a416cd8cc5c016d50c4b5bef1703ee20ea449179..ade80995dc669740f0dc3dd8252bbe2d58b6c39e 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -314,7 +314,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+     public org.bukkit.craftbukkit.CraftServer server;
+     public joptsimple.OptionSet options;
+     public org.bukkit.command.ConsoleCommandSender console;
+-    //public static int currentTick; // Paper - improve tick loop // Folia - region threading
++    public static volatile int currentTick; // Paper - improve tick loop // Folia - region threading // Foliage - plugin compatibility: counts global ticks
+     public java.util.Queue<Runnable> processQueue = new java.util.concurrent.ConcurrentLinkedQueue<Runnable>();
+     public int autosavePeriod;
+     // Paper - don't store the vanilla dispatcher
+diff --git a/net/minecraft/world/entity/raid/Raids.java b/net/minecraft/world/entity/raid/Raids.java
+index 8adacae6942da486e6858abfb02f933891ab64b4..4042cc152de5342d3b5c5a29eba672a700e6cf7b 100644
+--- a/net/minecraft/world/entity/raid/Raids.java
++++ b/net/minecraft/world/entity/raid/Raids.java
+@@ -182,6 +182,21 @@ public class Raids extends SavedData {
+         return this.nextAvailableID.incrementAndGet(); // Folia - make raids thread-safe
+     }
+ 
++    // Foliage start - plugin compatibility: Paper's signature
++    public @Nullable Raid getNearbyRaid(final BlockPos pos, final int maxDistSqr) {
++        Raid closest = null;
++        double closestDistanceSqr = maxDistSqr;
++        for (final Raid raid : this.raidMap.values()) {
++            final double distance = raid.getCenter().distSqr(pos);
++            if (raid.isActive() && distance < closestDistanceSqr) {
++                closest = raid;
++                closestDistanceSqr = distance;
++            }
++        }
++        return closest;
++    }
++    // Foliage end - plugin compatibility
++
+     public @Nullable Raid getNearbyRaid(final ServerLevel world, final BlockPos pos, final int maxDistSqr) { // Folia - make raids thread-safe - add ServerLevel param
+         Raid closest = null;
+         double closestDistanceSqr = maxDistSqr;
+diff --git a/net/minecraft/world/level/Level.java b/net/minecraft/world/level/Level.java
+index 2515cc0939fb29d678dabb6755098de7dd7922e9..2dd2599131e96fbad5a289d752365a2ad8356acc 100644
+--- a/net/minecraft/world/level/Level.java
++++ b/net/minecraft/world/level/Level.java
+@@ -117,7 +117,7 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+         .add(new ExplosionParticleInfo(ParticleTypes.POOF, 0.5F, 1.0F))
+         .add(new ExplosionParticleInfo(ParticleTypes.SMOKE, 1.0F, 1.0F))
+         .build();
+-    //public final List<TickingBlockEntity> blockEntityTickers = Lists.newArrayList(); // Folia - region threading
++    public final List<TickingBlockEntity> blockEntityTickers = new io.github.clre20.foliage.compat.BlockEntityTickerList(this); // Folia - region threading // Foliage - plugin compatibility: view of the lists of the regions
+     public final int neighbourUpdateMax; //protected final CollectingNeighborUpdater neighborUpdater; // Folia - region threading
+     // Foliage start - plugin NMS compatibility: unused placeholder for plugins that replace it via reflection (neighbour updates are per region)
+     @SuppressWarnings("unused")
+@@ -1567,7 +1567,14 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+ 
+     public void addBlockEntityTicker(final TickingBlockEntity ticker) {
+         if (!this.paperConfig().unsupportedSettings.ticking.blockEntities) return; // Paper - option to disable ticking
+-        this.getCurrentWorldData().addBlockEntityTicker(ticker); // Folia - regionised ticking
++        // Foliage start - plugin compatibility: plugins may add a ticker from the global tick
++        final io.papermc.paper.threadedregions.RegionizedWorldData foliageWorldData = this.getCurrentWorldData(); // Folia - regionised ticking
++        if (foliageWorldData == null) {
++            this.blockEntityTickers.add(ticker);
++            return;
++        }
++        foliageWorldData.addBlockEntityTicker(ticker); // Folia - regionised ticking
++        // Foliage end - plugin compatibility
+     }
+ 
+     public void tickBlockEntities() {
+diff --git a/net/minecraft/world/level/StructureManager.java b/net/minecraft/world/level/StructureManager.java
+index 8176d86dbd2dfae5b394c7ab3bef623493c70d7a..98d001c24fb248e8da1aec6f71dbbc15300fac9b 100644
+--- a/net/minecraft/world/level/StructureManager.java
++++ b/net/minecraft/world/level/StructureManager.java
+@@ -142,6 +142,24 @@ public class StructureManager {
+         return StructureStart.INVALID_START;
+     }
+ 
++    // Foliage start - plugin compatibility: Paper's signatures
++    public List<StructureStart> startsForStructure(final int sectionX, final int sectionZ, final Predicate<Structure> matcher, final @Nullable LevelAccessor access) {
++        return this.startsForStructure(sectionX, sectionZ, matcher);
++    }
++
++    public StructureStart getStructureWithPieceAt(final BlockPos blockPos, final TagKey<Structure> structureTag, final net.minecraft.world.level.@Nullable ServerLevelAccessor access) {
++        return this.getStructureWithPieceAt(blockPos, structureTag);
++    }
++
++    public StructureStart getStructureWithPieceAt(final BlockPos blockPos, final HolderSet<Structure> structures, final net.minecraft.world.level.@Nullable ServerLevelAccessor access) {
++        return this.getStructureWithPieceAt(blockPos, structures);
++    }
++
++    public StructureStart getStructureWithPieceAt(final BlockPos blockPos, final Predicate<Holder<Structure>> predicate, final net.minecraft.world.level.@Nullable ServerLevelAccessor access) {
++        return this.getStructureWithPieceAt(blockPos, predicate);
++    }
++    // Foliage end - plugin compatibility
++
+     private Predicate<Structure> matching(final Predicate<Holder<Structure>> predicate) {
+         Registry<Structure> structures = this.registryAccess().lookupOrThrow(Registries.STRUCTURE);
+         return structure -> structures.get(structures.getId(structure)).map(predicate::test).orElse(false);
+diff --git a/net/minecraft/world/level/block/Portal.java b/net/minecraft/world/level/block/Portal.java
+index e6e8a8815f34f077200eea4dc755677c8571dc80..595fb23e7ca19b671e03f0405623b017efaf3191 100644
+--- a/net/minecraft/world/level/block/Portal.java
++++ b/net/minecraft/world/level/block/Portal.java
+@@ -14,7 +14,13 @@ public interface Portal {
+     @Nullable TeleportTransition getPortalDestination(final ServerLevel currentLevel, final Entity entity, final BlockPos portalEntryPos);
+ 
+     // Folia start - region threading
+-    public boolean portalAsync(ServerLevel sourceWorld, Entity portalTarget, BlockPos portalPos);
++    // Foliage start - plugin compatibility: portal blocks written for Paper only have getPortalDestination
++    default boolean portalAsync(ServerLevel sourceWorld, Entity portalTarget, BlockPos portalPos) {
++        io.github.clre20.foliage.compat.ParallelTicks.needWorld();
++        final TeleportTransition destination = this.getPortalDestination(sourceWorld, portalTarget, portalPos);
++        return destination != null && portalTarget.teleport(destination) != null;
++    }
++    // Foliage end - plugin compatibility
+     // Folia end - region threading
+ 
+     default Portal.Transition getLocalTransition() {
+diff --git a/net/minecraft/world/level/block/entity/BlockEntityType.java b/net/minecraft/world/level/block/entity/BlockEntityType.java
+index cda0d6d01035570844f03e523db7721cc6cc3e6d..169eb0c6b43face932aa9062653ca532c9bc7d6e 100644
+--- a/net/minecraft/world/level/block/entity/BlockEntityType.java
++++ b/net/minecraft/world/level/block/entity/BlockEntityType.java
+@@ -14,6 +14,12 @@ public class BlockEntityType<T extends BlockEntity> {
+     public final Set<Block> validBlocks;
+     private final Holder.Reference<BlockEntityType<?>> builtInRegistryHolder = BuiltInRegistries.BLOCK_ENTITY_TYPE.createIntrusiveHolder(this);
+ 
++    // Foliage start - plugin compatibility: Paper's constructor
++    public BlockEntityType(final BlockEntityType.BlockEntitySupplier<? extends T> factory, final Set<Block> validBlocks) {
++        this(factory, validBlocks, net.minecraft.resources.Identifier.withDefaultNamespace("plugin"));
++    }
++    // Foliage end - plugin compatibility
++
+     // Folia start - profiler
+     public final int tileEntityTimingId;
+     public BlockEntityType(final BlockEntityType.BlockEntitySupplier<? extends T> factory, final Set<Block> validBlocks, net.minecraft.resources.Identifier id) {
+diff --git a/net/minecraft/world/level/block/entity/TickingBlockEntity.java b/net/minecraft/world/level/block/entity/TickingBlockEntity.java
+index c8facee29ee08e0975528083f89b64f0b593957f..f3e2067e19a0582cce6dcc7579f2eef7125fe676 100644
+--- a/net/minecraft/world/level/block/entity/TickingBlockEntity.java
++++ b/net/minecraft/world/level/block/entity/TickingBlockEntity.java
+@@ -11,5 +11,9 @@ public interface TickingBlockEntity {
+ 
+     String getType();
+ 
+-    BlockEntity getTileEntity(); // Folia - region threading
++    // Foliage start - plugin compatibility: tickers of plugins do not know this method; a region merge would crash the server
++    default BlockEntity getTileEntity() { // Folia - region threading
++        return null;
++    }
++    // Foliage end - plugin compatibility
+ }

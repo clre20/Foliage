@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clre20 <167730039+clre20@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 02:58:53 +0800
+Subject: [PATCH] Serial mode sync chunk loads from plugins
+
+
+diff --git a/src/main/java/org/bukkit/craftbukkit/CraftWorld.java b/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
+index 81a118a4fe4c263ad515f6ab3e1418615d29c839..c73d68bce6d2bfcde8bd21ae5cb276ecb0441a69 100644
+--- a/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
++++ b/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
+@@ -375,8 +375,18 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+     }
+     // Paper end
+ 
++    // Foliage start - serial mode: the server thread and the single tick thread may sync load a chunk that has no region yet
++    // (plugins call getChunkAt/loadChunk in onEnable or from the global tick, like on Paper)
++    private boolean foliage$serialSyncLoad(final int x, final int z) {
++        return io.github.clre20.foliage.compat.SerialMode.ENABLED
++            && io.papermc.paper.threadedregions.TickRegionScheduler.canSwapTickingRegion()
++            && this.world.regioniser.getRegionAtUnsynchronised(x, z) == null;
++    }
++    // Foliage end - serial mode
++
+     @Override
+     public Chunk getChunkAt(int x, int z) {
++        if (!this.foliage$serialSyncLoad(x, z)) // Foliage - serial mode: Paper sync loads unloaded chunks here
+         ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this.getHandle(), x, z, "Async chunk retrieval"); // Folia - region threading
+         warnUnsafeChunk("getting a faraway chunk", x, z); // Paper
+         net.minecraft.world.level.chunk.LevelChunk chunk = (net.minecraft.world.level.chunk.LevelChunk) this.world.getChunk(x, z, ChunkStatus.FULL, true);
+@@ -546,6 +556,7 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+ 
+     @Override
+     public boolean loadChunk(int x, int z, boolean generate) {
++        if (!this.foliage$serialSyncLoad(x, z)) // Foliage - serial mode: Paper sync loads unloaded chunks here
+         ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this.getHandle(), x, z, "May not sync load chunks asynchronously"); // Folia - region threading
+         warnUnsafeChunk("loading a faraway chunk", x, z); // Paper
+         ChunkAccess chunk = this.world.getChunkSource().getChunk(x, z, generate || isChunkGenerated(x, z) ? ChunkStatus.FULL : ChunkStatus.EMPTY, true); // Paper

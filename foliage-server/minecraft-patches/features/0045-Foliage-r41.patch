@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clre20 <167730039+clre20@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 02:37:10 +0800
+Subject: [PATCH] Foliage r41
+
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkTaskScheduler.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkTaskScheduler.java
+index 1e4152ca2a1f843cdf951766755ca68fdfb92459..b4377b143a2b0b08521786745c86815d457379f8 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkTaskScheduler.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkTaskScheduler.java
+@@ -366,6 +366,25 @@ public final class ChunkTaskScheduler {
+         final int radius = toStatus.ordinal() - 1; // 0 -> BORDER, 1 -> TICKING, 2 -> ENTITY_TICKING
+ 
+         if (!TickThread.isTickThreadFor(this.world, chunkX, chunkZ, Math.max(0, radius))) {
++            // Foliage start - light cone: the chunk may be alone in a small region, kept only by this very task. The chunks
++            // around it never become part of the region then, and the task would be put off every tick for good (a player
++            // whose spawn ticket ran out while joining). The ticket brings them in.
++            if (addTicket && TickThread.isTickThreadFor(this.world, chunkX, chunkZ)) {
++                final Long foliage$reference = getNextChunkLoadId();
++                final int foliage$level = ChunkLevel.byStatus(toStatus);
++                final long foliage$key = CoordinateUtils.getChunkKey(chunkX, chunkZ);
++                this.chunkHolderManager.addTicketAtLevel(CHUNK_LOAD, foliage$key, foliage$level, foliage$reference);
++                this.chunkHolderManager.processTicketUpdates();
++                this.scheduleChunkTask(chunkX, chunkZ, () -> {
++                    try {
++                        ChunkTaskScheduler.this.scheduleTickingState(chunkX, chunkZ, toStatus, true, priority, onComplete);
++                    } finally {
++                        ChunkTaskScheduler.this.chunkHolderManager.removeTicketAtLevel(CHUNK_LOAD, foliage$key, foliage$level, foliage$reference);
++                    }
++                }, priority);
++                return;
++            }
++            // Foliage end - light cone
+             this.scheduleChunkTask(chunkX, chunkZ, () -> {
+                 ChunkTaskScheduler.this.scheduleTickingState(chunkX, chunkZ, toStatus, addTicket, priority, onComplete);
+             }, priority);

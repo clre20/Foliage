@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clre20 <167730039+clre20@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 10:10:41 +0800
+Subject: [PATCH] Show task plans and global lock users in foliage plugins
+
+
+diff --git a/io/papermc/paper/threadedregions/commands/CommandFoliage.java b/io/papermc/paper/threadedregions/commands/CommandFoliage.java
+index 73adb7da8845eb13aa3036c8445153091429d2bf..b9385378f0a4b5f0b8243106719ad18dd6cba2d3 100644
+--- a/io/papermc/paper/threadedregions/commands/CommandFoliage.java
++++ b/io/papermc/paper/threadedregions/commands/CommandFoliage.java
+@@ -265,6 +265,10 @@ public final class CommandFoliage extends Command {
+                 out.append(line("原因：", info(reason)));
+             }
+             out.append(line("事件處理：", info(r.eventHandlers + " 個（" + r.events.size() + " 種事件）")));
++            if (!r.foliaSupported) {
++                out.append(line("排程任務：", info((r.taskGlobal ? "全域鎖（" + r.taskReason + "）" : "插件鎖")
++                    + (r.taskPlugins.isEmpty() ? "" : "＋" + String.join("、", r.taskPlugins)))));
++            }
+             int shown = 0;
+             for (final io.github.clre20.foliage.compat.PluginAnalyzer.Handler h : r.handlers) {
+                 if (h.plan == io.github.clre20.foliage.compat.PluginAnalyzer.Plan.PLUGIN || h.plan == io.github.clre20.foliage.compat.PluginAnalyzer.Plan.NONE) {
+@@ -310,6 +314,10 @@ public final class CommandFoliage extends Command {
+             out.append(line("插件鎖：", info("啟用｜呼叫 " + io.github.clre20.foliage.compat.PluginLocks.CALLS.sum() + "（全域 " + io.github.clre20.foliage.compat.PluginLocks.GLOBAL_CALLS.sum() + "）｜等待 "
+                 + io.github.clre20.foliage.compat.PluginLocks.CONTENDED.sum() + " 次 " + String.format(Locale.ROOT, "%.1f", io.github.clre20.foliage.compat.PluginLocks.WAIT_NANOS.sum() / 1.0e6) + " ms｜略過 "
+                 + io.github.clre20.foliage.compat.PluginLocks.SKIPPED.sum() + "｜鎖 " + io.github.clre20.foliage.compat.PluginLocks.pluginLockCount() + " 個")));
++            final java.util.List<String> top = io.github.clre20.foliage.compat.PluginLocks.topGlobal(5);
++            if (!top.isEmpty()) {
++                out.append(line("全域鎖最多：", info(String.join("｜", top))));
++            }
+         } else {
+             out.append(line("插件鎖：", info("未啟用（paper-global.yml threaded-regions.plugin-locks.enabled）")));
+         }

@@ -1,0 +1,7 @@
+name: TwoArg
+version: "1"
+main: TwoArg
+api-version: "26.3"
+commands:
+  ta:
+    description: x

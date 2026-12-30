@@ -1,0 +1,185 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clre20 <167730039+clre20@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 20:01:41 +0800
+Subject: [PATCH] Foliage r47
+
+
+diff --git a/src/main/java/io/github/clre20/foliage/compat/ParallelTicks.java b/src/main/java/io/github/clre20/foliage/compat/ParallelTicks.java
+index 1c896f9e83d9959d555e58f7ab09d1ea414513b2..11ac18c0fd5b1d43691975e577121289a3e4cc88 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/ParallelTicks.java
++++ b/src/main/java/io/github/clre20/foliage/compat/ParallelTicks.java
+@@ -127,13 +127,18 @@ public final class ParallelTicks {
+             return;
+         }
+         ENABLED = enabled;
+-        THREADS = Math.max(1, Math.min(64, threads));
++        THREADS = threads > 0 ? Math.min(64, threads) : automaticThreads(Runtime.getRuntime().availableProcessors());
+         if (enabled) {
+             PluginLocks.enabled = true;
+             LOGGER.info("平行模式：{} 條區域執行緒，插件鎖已一併開啟", THREADS);
+         }
+     }
+ 
++    /** One per CPU up to four, then one for every two more: the rest is needed for the network, chunks and garbage collection. */
++    static int automaticThreads(final int processors) {
++        return processors <= 4 ? Math.max(2, processors) : Math.min(16, 4 + (processors - 4) / 2);
++    }
++
+     private static volatile boolean stopping;
+ 
+     /** A region failed and the server shuts down: its region stays marked for good, so nothing may wait for it any more. */
+@@ -981,6 +986,9 @@ public final class ParallelTicks {
+ 
+     enum LockResult { LOCKED, BORROWED, TIMEOUT }
+ 
++    /** As the frame of {@link #acquireLock}: a wait that could only end with a loan is given up (TIMEOUT). */
++    static final int NO_LOAN = -1;
++
+     /**
+      * How long the holder gets to go on first. Only time in which this thread itself kept running counts (at most
+      * {@link #LOCK_STEP_NANOS} per look): with a CPU quota all threads stand still for tens of milliseconds, and the
+@@ -1010,7 +1018,8 @@ public final class ParallelTicks {
+      * Waits for a contended plugin lock for the plugin call that will run at {@code frame}. A borrowed lock is not held:
+      * its holder stays parked until the call ends. {@code limitNanos} counts only while the holder could go on.
+      * A holder parked on this thread first gets the chance to go on by borrowing from this thread, which is short (one
+-     * cross-region call); borrowing the lock instead would keep it parked for the rest of this region's tick.
++     * cross-region call); borrowing the lock instead would keep it parked for the rest of this region's tick. While this
++     * thread is busy ({@link #beginChange}) nobody borrows from it, so there it is no use to wait for that.
+      */
+     static LockResult acquireLock(final PluginLocks.OwnedLock lock, final int frame, final long limitNanos) {
+         HangShutdown.check();
+@@ -1057,12 +1066,17 @@ public final class ParallelTicks {
+                         return LockResult.LOCKED;
+                     }
+                     final Thread holder = lock.holder();
+-                    if (ahead && holder != null && waitsOn(holder, me, true)) {
++                    if (frame == NO_LOAN) {
++                        if (ahead || waited > LOCK_GO_FIRST_NANOS && waitsOn(holder, me)) {
++                            st.waitingFor = null;
++                            return LockResult.TIMEOUT;
++                        }
++                    } else if (ahead && holder != null && waitsOn(holder, me, true)) {
+                         MONITOR_CYCLES.increment();
+                         borrow(st, STATES.get(holder), me, frame);
+                         return LockResult.BORROWED;
+                     }
+-                    if ((lock == LANE || waited > (st.busy == 0 && isFree(holder) ? LOCK_GO_FIRST_NANOS : LOCK_BORROW_DELAY_NANOS) || lentToMe(holder, me)) && tryBorrow(st, holder, me, frame) != null) {
++                    if (frame != NO_LOAN && (lock == LANE || st.busy != 0 || waited > (isFree(holder) ? LOCK_GO_FIRST_NANOS : LOCK_BORROW_DELAY_NANOS) || lentToMe(holder, me)) && tryBorrow(st, holder, me, frame) != null) {
+                         return LockResult.BORROWED;
+                     }
+                     if (patience.over(holder)) {
+diff --git a/src/main/java/io/github/clre20/foliage/compat/PluginLocks.java b/src/main/java/io/github/clre20/foliage/compat/PluginLocks.java
+index 48df4a6e274ae66cb0e5cf7ca821f5ac0cbe87b4..db81fc7e17e020f9615314bd3defce54bbc79a2b 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/PluginLocks.java
++++ b/src/main/java/io/github/clre20/foliage/compat/PluginLocks.java
+@@ -469,6 +469,16 @@ public final class PluginLocks {
+         final int[] depth = DEPTH.get();
+         final boolean nested = depth[0] > depth[1];
+         final ReentrantLock[] locks = r.locks();
++        // Foliage start - parallel mode: nothing is held while waiting for the rest
++        if (!nested && ParallelTicks.ENABLED && takeTogether(r)) {
++            depth[0]++;
++            LOCKED.increment();
++            if (stop && r.global()) {
++                ParallelTicks.stopWorld(depth[0]);
++            }
++            return r;
++        }
++        // Foliage end - parallel mode
+         boolean all = true;
+         boolean globalTaken = false;
+         if (r.global()) {
+@@ -494,6 +504,65 @@ public final class PluginLocks {
+         return all ? r : new Partial(r, globalTaken, mask);
+     }
+ 
++    /** How often {@link #takeTogether} starts again before the locks are taken one after the other and kept. */
++    private static final int TOGETHER_TRIES = 64;
++
++    /**
++     * Takes all locks of a call that needs several, or none of them (false). A call that kept the first ones while it
++     * waited for the last one was in the way of whoever had that last one: a plugin that spawns hundreds of entities in
++     * one handler needed the locks of the listeners for each of them, and got them with a delay every time.
++     */
++    private static boolean takeTogether(final Resolved r) {
++        final int count = r.locks().length + (r.global() ? 1 : 0);
++        if (count < 2 || !ParallelTicks.isRegionThread()) {
++            return false;
++        }
++        ReentrantLock busy = tryAll(r, count, null);
++        if (busy == null) {
++            return true;
++        }
++        CONTENDED.increment();
++        final long start = System.nanoTime();
++        try {
++            for (int i = 0; i < TOGETHER_TRIES; i++) {
++                // no loan here: with none of these locks held its holder can only wait for the region of this thread
++                if (!(busy instanceof final OwnedLock owned) || ParallelTicks.acquireLock(owned, ParallelTicks.NO_LOAN, Long.MAX_VALUE) != ParallelTicks.LockResult.LOCKED) {
++                    return false;
++                }
++                busy = tryAll(r, count, busy);
++                if (busy == null) {
++                    return true;
++                }
++            }
++            return false;
++        } finally {
++            WAIT_NANOS.add(System.nanoTime() - start);
++        }
++    }
++
++    /** Null when all are held now ({@code held} already is); otherwise the one somebody else has, and none is held. */
++    private static ReentrantLock tryAll(final Resolved r, final int count, final ReentrantLock held) {
++        for (int i = 0; i < count; i++) {
++            final ReentrantLock lock = lockAt(r, i);
++            if (lock != held && !lock.tryLock()) {
++                for (int k = i - 1; k >= 0; k--) {
++                    if (lockAt(r, k) != held) {
++                        lockAt(r, k).unlock();
++                    }
++                }
++                if (held != null) {
++                    held.unlock();
++                }
++                return lock;
++            }
++        }
++        return null;
++    }
++
++    private static ReentrantLock lockAt(final Resolved r, final int i) {
++        return !r.global() ? r.locks()[i] : i == 0 ? GLOBAL : r.locks()[i - 1];
++    }
++
+     /** Locks of a call where a lock was borrowed (parallel mode) or skipped. */
+     private record Partial(Resolved r, boolean global, long mask) {
+     }
+diff --git a/src/main/java/io/papermc/paper/configuration/GlobalConfiguration.java b/src/main/java/io/papermc/paper/configuration/GlobalConfiguration.java
+index 3b240364d62e7c903f45ce6f3dad7bf4074d1834..06cd39a0699808cf1e4c2cc63f218b6f55a96109 100644
+--- a/src/main/java/io/papermc/paper/configuration/GlobalConfiguration.java
++++ b/src/main/java/io/papermc/paper/configuration/GlobalConfiguration.java
+@@ -408,7 +408,7 @@ public class GlobalConfiguration extends ConfigurationPart {
+ 
+         public class LightCone extends ConfigurationPart {
+             @Comment("Light cone regions: sections with fast entities reach further so regions merge before anything can cross. Restart required.")
+-            public boolean enabled = false;
++            public boolean enabled = true;
+             @Comment("Empty chunks every region keeps around its loaded area; regions whose gaps would touch merge (Folia: 8). Fast entities add to it. Restart required.")
+             public int gapChunks = 2;
+             @Comment("Largest region section size when enabled: 2 = 4x4 chunks; a smaller gap uses smaller sections. Restart required.")
+@@ -443,10 +443,10 @@ public class GlobalConfiguration extends ConfigurationPart {
+         public Parallel parallel;
+ 
+         public class Parallel extends ConfigurationPart {
+-            @Comment("Experimental: tick regions on several threads while keeping Paper plugin behaviour (plugin locks are turned on with it). Restart required.")
+-            public boolean enabled = false;
+-            @Comment("Region tick threads in parallel mode. Restart required.")
+-            public int threads = 4;
++            @Comment("Tick regions on several threads while keeping Paper plugin behaviour (plugin locks are turned on with it); false = one after the other on one thread. Restart required.")
++            public boolean enabled = true;
++            @Comment("Region tick threads in parallel mode: -1 = automatic, from the CPUs the server may use. Restart required.")
++            public int threads = -1;
+             @Comment("Longest wait (ms) for another region held by a different thread before the call goes ahead anyway")
+             public int bridgeWaitMillis = 1000;
+ 

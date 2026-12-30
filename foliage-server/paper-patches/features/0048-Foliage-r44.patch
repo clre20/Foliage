@@ -1,0 +1,292 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clre20 <167730039+clre20@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 21:58:50 +0800
+Subject: [PATCH] Foliage r44
+
+
+diff --git a/src/main/java/io/github/clre20/foliage/compat/RegionBridgeTransformer.java b/src/main/java/io/github/clre20/foliage/compat/RegionBridgeTransformer.java
+index aa5617ed371b079f7bb4e2f318136baafbf56d6b..453647bf829906173234fe117e82b8f9e06801c9 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/RegionBridgeTransformer.java
++++ b/src/main/java/io/github/clre20/foliage/compat/RegionBridgeTransformer.java
+@@ -28,6 +28,10 @@ import org.slf4j.Logger;
+  * </pre>
+  * The replacement {@code invokestatic} has exactly the same stack effect as the original call, so the original methods'
+  * stack map frames stay valid and are copied unchanged.
++ * <p>
++ * Types the server itself does not have are {@code Object} in the bridge's signature, with a cast where they are used:
++ * {@code Class#getDeclaredMethods} loads every type of every signature, and a class of an optional dependency that is not
++ * installed would make it fail, which lost all event handlers of such a listener.
+  */
+ public final class RegionBridgeTransformer {
+ 
+@@ -157,7 +161,7 @@ public final class RegionBridgeTransformer {
+         return -1;
+     }
+ 
+-    /** {@code receiver}: type of the bridge's first parameter, the owner unless a method reference captured a subtype. */
++    /** {@code receiver}: type of the bridge's first parameter, the owner; Object for a method reference that captured it. */
+     private record Call(int opcode, String owner, String name, String desc, boolean itf, String receiver) {
+         Call(final int opcode, final String owner, final String name, final String desc, final boolean itf) {
+             this(opcode, owner, name, desc, itf, owner);
+@@ -325,13 +329,16 @@ public final class RegionBridgeTransformer {
+ 
+                 // method references: runTask(plugin, entity::remove), players.forEach(Player::updateInventory)
+                 @Override
+-                public void visitInvokeDynamicInsn(final String iName, final String iDesc, final org.objectweb.asm.Handle bootstrap, final Object... args) {
++                public void visitInvokeDynamicInsn(final String iName, String iDesc, final org.objectweb.asm.Handle bootstrap, final Object... args) {
+                     if (bootstrap.getOwner().equals("java/lang/invoke/LambdaMetafactory")) {
+                         for (int i = 0; i < args.length; i++) {
+                             if (args[i] instanceof org.objectweb.asm.Handle handle) {
+                                 final org.objectweb.asm.Handle bridged = this.bridgeHandle(handle, iDesc);
+                                 if (bridged != null) {
+                                     args[i] = bridged;
++                                    if (iDesc.startsWith("(L")) {
++                                        iDesc = "(L" + OBJECT + iDesc.substring(iDesc.indexOf(';')); // the captured object, as in the bridge
++                                    }
+                                     BridgeClassVisitor.this.changed = true;
+                                 }
+                             }
+@@ -343,7 +350,7 @@ public final class RegionBridgeTransformer {
+                 /**
+                  * The bridge of the referenced method as a static handle, which takes the object as its first argument; null if it needs none.
+                  * Of {@code player::closeInventory} the object is captured, and for a static method LambdaMetafactory wants exactly
+-                 * the captured type (Player) as parameter, not the interface that declares the method (HumanEntity).
++                 * the captured type (Player) as parameter, not the interface that declares the method (HumanEntity): both are made Object.
+                  */
+                 private org.objectweb.asm.Handle bridgeHandle(final org.objectweb.asm.Handle handle, final String captured) {
+                     final int opcode = handle.getTag() == Opcodes.H_INVOKEINTERFACE ? Opcodes.INVOKEINTERFACE
+@@ -360,7 +367,7 @@ public final class RegionBridgeTransformer {
+                         return null;
+                     }
+                     final Bridge bridge = BridgeClassVisitor.this.bridgeFor(new Call(opcode, handle.getOwner(), handle.getName(), handle.getDesc(), handle.isInterface(),
+-                        captured.startsWith("(L") ? Type.getArgumentTypes(captured)[0].getInternalName() : handle.getOwner()), kind);
++                        captured.startsWith("(L") ? OBJECT : handle.getOwner()), kind);
+                     return bridge == null ? null : new org.objectweb.asm.Handle(Opcodes.H_INVOKESTATIC, BridgeClassVisitor.this.className, bridge.name(),
+                         bridgeDesc(bridge.call()), BridgeClassVisitor.this.isInterface);
+                 }
+@@ -411,8 +418,7 @@ public final class RegionBridgeTransformer {
+                         if (kind != null) {
+                             final Bridge bridge = BridgeClassVisitor.this.bridgeFor(new Call(opcode, owner, mName, mDesc, itf), kind);
+                             if (bridge != null) {
+-                                super.visitMethodInsn(Opcodes.INVOKESTATIC, BridgeClassVisitor.this.className, bridge.name(),
+-                                    bridgeDesc(bridge.call()), BridgeClassVisitor.this.isInterface);
++                                this.callBridge(bridge);
+                                 BridgeClassVisitor.this.changed = true;
+                                 return;
+                             }
+@@ -427,8 +433,7 @@ public final class RegionBridgeTransformer {
+                         final int argIndex = entityArgIndex(mDesc);
+                         if (argIndex >= 0) {
+                             final Bridge bridge = BridgeClassVisitor.this.argBridgeFor(new Call(opcode, owner, mName, mDesc, itf), argIndex);
+-                            super.visitMethodInsn(Opcodes.INVOKESTATIC, BridgeClassVisitor.this.className, bridge.name(),
+-                                bridgeDesc(bridge.call()), BridgeClassVisitor.this.isInterface);
++                            this.callBridge(bridge);
+                             BridgeClassVisitor.this.changed = true;
+                             return;
+                         }
+@@ -438,15 +443,13 @@ public final class RegionBridgeTransformer {
+                         BridgeClassVisitor.this.changed = true;
+                         if ((opcode == Opcodes.INVOKEVIRTUAL || opcode == Opcodes.INVOKEINTERFACE) && !owner.equals(BridgeClassVisitor.this.superName)) {
+                             final Bridge bridge = BridgeClassVisitor.this.bridgeFor(new Call(opcode, owner, mName, mDesc, itf), Kind.INTERNAL);
+-                            super.visitMethodInsn(Opcodes.INVOKESTATIC, BridgeClassVisitor.this.className, bridge.name(),
+-                                bridgeDesc(bridge.call()), BridgeClassVisitor.this.isInterface);
++                            this.callBridge(bridge);
+                             return;
+                         } else if (opcode == Opcodes.INVOKESTATIC && levelParam(opcode, owner, Type.getArgumentTypes(mDesc)) >= 0
+                             && InternalAccess.placeArg(Type.getArgumentTypes(mDesc)) != -1) {
+                             // Block.dropResources(state, level, pos): runs where it happens
+                             final Bridge bridge = BridgeClassVisitor.this.bridgeFor(new Call(opcode, owner, mName, mDesc, itf), Kind.INTERNAL);
+-                            super.visitMethodInsn(Opcodes.INVOKESTATIC, BridgeClassVisitor.this.className, bridge.name(),
+-                                bridgeDesc(bridge.call()), BridgeClassVisitor.this.isInterface);
++                            this.callBridge(bridge);
+                             return;
+                         } else if (opcode == Opcodes.INVOKESPECIAL && (access & Opcodes.ACC_STATIC) == 0) {
+                             // super.tick() of an entity class the plugin defines: the object is this
+@@ -459,6 +462,15 @@ public final class RegionBridgeTransformer {
+                     super.visitMethodInsn(opcode, owner, mName, mDesc, itf);
+                 }
+ 
++                private void callBridge(final Bridge bridge) {
++                    super.visitMethodInsn(Opcodes.INVOKESTATIC, BridgeClassVisitor.this.className, bridge.name(),
++                        bridgeDesc(bridge.call()), BridgeClassVisitor.this.isInterface);
++                    final Type ret = Type.getReturnType(bridge.call().desc());
++                    if (!inSignature(ret).equals(ret)) {
++                        super.visitTypeInsn(Opcodes.CHECKCAST, ret.getInternalName());
++                    }
++                }
++
+                 // Folia detection: Class.forName / ClassLoader.loadClass -> FoliaHider
+                 private boolean rewriteClassLookup(final int opcode, final String owner, final String mName, final String mDesc) {
+                     if (opcode == Opcodes.INVOKESTATIC && owner.equals("java/lang/Class") && mName.equals("forName")) {
+@@ -531,7 +543,9 @@ public final class RegionBridgeTransformer {
+             final MethodVisitor mv = this.cv.visitMethod(access, bridge.name(), desc, null, null);
+             mv.visitCode();
+ 
+-            final Type[] params = Type.getArgumentTypes(desc);
++            final Type[] declared = Type.getArgumentTypes(desc);
++            final Type[] params = Type.getArgumentTypes(call.opcode() == Opcodes.INVOKESTATIC ? call.desc() // as the call wants them
++                : "(L" + call.owner() + ";" + call.desc().substring(1));
+             final int[] slots = new int[params.length];
+             int slot = 0;
+             for (int i = 0; i < params.length; i++) {
+@@ -633,6 +647,9 @@ public final class RegionBridgeTransformer {
+             mv.visitLabel(start);
+             for (int i = 0; i < params.length; i++) {
+                 mv.visitVarInsn(params[i].getOpcode(Opcodes.ILOAD), slots[i]);
++                if (!declared[i].equals(params[i])) {
++                    mv.visitTypeInsn(Opcodes.CHECKCAST, params[i].getInternalName());
++                }
+             }
+             mv.visitMethodInsn(call.opcode(), call.owner(), call.name(), call.desc(), call.itf());
+             if (ret.getSort() != Type.VOID) {
+@@ -649,7 +666,7 @@ public final class RegionBridgeTransformer {
+             mv.visitLabel(handler);
+             if (this.version >= Opcodes.V1_6) {
+                 final List<Object> locals = new ArrayList<>();
+-                for (final Type p : params) {
++                for (final Type p : declared) {
+                     locals.add(frameType(p));
+                 }
+                 locals.add(OBJECT);
+@@ -681,11 +698,28 @@ public final class RegionBridgeTransformer {
+         return -1;
+     }
+ 
+-    static String bridgeDesc(final Call call) {
+-        if (call.opcode() == Opcodes.INVOKESTATIC) {
+-            return call.desc();
++    private static String bridgeDesc(final Call call) {
++        final StringBuilder desc = new StringBuilder("(");
++        if (call.opcode() != Opcodes.INVOKESTATIC) {
++            desc.append(inSignature(Type.getObjectType(call.receiver())).getDescriptor());
++        }
++        for (final Type param : Type.getArgumentTypes(call.desc())) {
++            desc.append(inSignature(param).getDescriptor());
++        }
++        return desc.append(')').append(inSignature(Type.getReturnType(call.desc())).getDescriptor()).toString();
++    }
++
++    private static final Type OBJECT_TYPE = Type.getObjectType(OBJECT);
++    private static final Map<String, Boolean> ON_SERVER = new java.util.concurrent.ConcurrentHashMap<>();
++
++    /** The type itself if the server has it, else Object: it may belong to a plugin that is not installed. */
++    private static Type inSignature(final Type type) {
++        final Type element = type.getSort() == Type.ARRAY ? type.getElementType() : type;
++        if (element.getSort() != Type.OBJECT || element.getInternalName().startsWith("java/")) {
++            return type;
+         }
+-        return "(L" + call.receiver() + ";" + call.desc().substring(1);
++        return ON_SERVER.computeIfAbsent(element.getInternalName(),
++            name -> RegionBridgeTransformer.class.getClassLoader().getResource(name + ".class") != null) ? type : OBJECT_TYPE;
+     }
+ 
+     private static Object frameType(final Type t) {
+diff --git a/src/main/java/io/github/clre20/foliage/compat/SerialTickFrame.java b/src/main/java/io/github/clre20/foliage/compat/SerialTickFrame.java
+index 77eb89f3cdb6df2c2681cf45f0e593b371936154..93936562a603466155b3ce8f4dbb323a5ce7a7be 100644
+--- a/src/main/java/io/github/clre20/foliage/compat/SerialTickFrame.java
++++ b/src/main/java/io/github/clre20/foliage/compat/SerialTickFrame.java
+@@ -26,6 +26,8 @@ public final class SerialTickFrame {
+ 
+     private static volatile boolean open;
+     private static long busyNs;
++    private static long startNs;
++    private static long previousStartNs = ca.spottedleaf.common.util.TimeUtil.DEADLINE_NOT_SET;
+     private static int number;
+ 
+     private SerialTickFrame() {
+@@ -63,6 +65,7 @@ public final class SerialTickFrame {
+     private static void open(final int tick) {
+         open = true;
+         busyNs = 0L;
++        startNs = System.nanoTime();
+         number = tick;
+         spark().tickStart();
+         new ServerTickStartEvent(tick).callEvent();
+@@ -89,6 +92,10 @@ public final class SerialTickFrame {
+         final int w = written;
+         history[w % HISTORY] = busy;
+         written = w + 1;
++        // the server's own tick times, as Paper keeps them: /mspt, MinecraftServer.getTPS()
++        net.minecraft.server.MinecraftServer.getServer().addTickTime(new ca.spottedleaf.common.time.TickTime(
++            previousStartNs, startNs, startNs, 0L, startNs + busy, 0L, 0L, 0L, false));
++        previousStartNs = startNs;
+         new ServerTickEndEvent(number, busy / 1.0E6, TICK_NS - busy).callEvent();
+         spark().tickEnd(busy / 1.0E6);
+     }
+diff --git a/src/main/java/io/papermc/paper/command/PaperCommands.java b/src/main/java/io/papermc/paper/command/PaperCommands.java
+index 8886f4230264f522d21080510518fd9d3bd5dfc9..4030003b587d94c049cc651edf90bf912a52121b 100644
+--- a/src/main/java/io/papermc/paper/command/PaperCommands.java
++++ b/src/main/java/io/papermc/paper/command/PaperCommands.java
+@@ -34,7 +34,7 @@ public final class PaperCommands {
+ 
+     public static void registerCommands() {
+         // Paper commands go here
+-        //registerInternalCommand(PaperMSPTCommand.create(), "paper", PaperMSPTCommand.DESCRIPTION, List.of(), Set.of()); // Folia - region threading
++        registerInternalCommand(PaperMSPTCommand.create(), "paper", PaperMSPTCommand.DESCRIPTION, List.of(), Set.of()); // Foliage - the server's tick times are kept, see SerialTickFrame
+         registerInternalCommand(PaperVersionCommand.create(), "bukkit", PaperVersionCommand.DESCRIPTION, List.of("ver", "about"), Set.of());
+         registerInternalCommand(PaperPluginsCommand.create(), "bukkit", PaperPluginsCommand.DESCRIPTION, List.of("pl"), Set.of());
+     }
+diff --git a/src/main/java/org/bukkit/craftbukkit/CraftCrashReport.java b/src/main/java/org/bukkit/craftbukkit/CraftCrashReport.java
+index b568f90116dc0b7e57298f9ecada1c6b1dcb337d..fcad0361379cfe6069e62ef8017ceafee0537913 100644
+--- a/src/main/java/org/bukkit/craftbukkit/CraftCrashReport.java
++++ b/src/main/java/org/bukkit/craftbukkit/CraftCrashReport.java
+@@ -22,7 +22,7 @@ public class CraftCrashReport implements CrashReportDetail<Object> {
+         StringWriter value = new StringWriter();
+         try {
+             value.append("\n   BrandInfo: ").append(String.format("%s (%s) version %s", build.brandName(), build.brandId(), build.asString(io.papermc.paper.ServerBuildInfo.StringRepresentation.VERSION_FULL)));
+-            value.append("\n   Running: ").append(Bukkit.getName()).append(" version ").append(Bukkit.getVersion()).append(" (Implementing API version ").append(Bukkit.getBukkitVersion()).append(") ").append(String.valueOf(MinecraftServer.getServer().usesAuthentication()));
++            value.append("\n   Running: ").append(io.papermc.paper.ServerBuildInfo.buildInfo().brandName() /* Foliage - Bukkit.getName() is what plugins see */).append(" version ").append(Bukkit.getVersion()).append(" (Implementing API version ").append(Bukkit.getBukkitVersion()).append(") ").append(String.valueOf(MinecraftServer.getServer().usesAuthentication()));
+             value.append("\n   Plugins: {");
+             for (Plugin plugin : Bukkit.getPluginManager().getPlugins()) {
+                 PluginDescriptionFile description = plugin.getDescription();
+diff --git a/src/main/java/org/bukkit/craftbukkit/CraftServer.java b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
+index 8947310eefe0d7b0c1368c4f8c8b71905c1c188d..61dc9792801fc2bc2948bf4f3c8cb1f1f2c0db75 100644
+--- a/src/main/java/org/bukkit/craftbukkit/CraftServer.java
++++ b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
+@@ -637,7 +637,12 @@ public final class CraftServer implements Server {
+ 
+     @Override
+     public String getName() {
+-        return this.serverName;
++        // Foliage start - plugins look for "folia" in the name and in Bukkit.getVersionMessage(), also by reflection, and "Foliage" contains it
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED && this.pluginManager != null) {
++            return "Paper";
++        }
++        // Foliage end
++        return this.serverName; // Foliage - the line in the log at startup
+     }
+ 
+     @Override
+diff --git a/src/main/java/org/spigotmc/RestartCommand.java b/src/main/java/org/spigotmc/RestartCommand.java
+index f2be113d9032215b824e8189e137d3959ad37127..a4253791b7bb7faf907d330507f8867b7461b930 100644
+--- a/src/main/java/org/spigotmc/RestartCommand.java
++++ b/src/main/java/org/spigotmc/RestartCommand.java
+@@ -50,6 +50,15 @@ public class RestartCommand extends Command {
+ 
+     // Paper start - sync copied from above with minor changes, async added
+     private static void shutdownServer(boolean isRestarting) {
++        // Foliage start - no thread owns the whole server: say why, then stop as /stop does; the shutdown hook starts the script
++        if (io.github.clre20.foliage.compat.SerialMode.ENABLED) {
++            for (final ServerPlayer p : com.google.common.collect.ImmutableList.copyOf(MinecraftServer.getServer().getPlayerList().getPlayers())) {
++                p.connection.disconnectAsync(CraftChatMessage.fromStringOrEmpty(SpigotConfig.restartMessage, true), org.bukkit.event.player.PlayerKickEvent.Cause.RESTART_COMMAND);
++            }
++            MinecraftServer.getServer().halt(false, isRestarting);
++            return;
++        }
++        // Foliage end
+         if (MinecraftServer.getServer().isSameThread()) {
+             // Kick all players
+             for (ServerPlayer p : com.google.common.collect.ImmutableList.copyOf(MinecraftServer.getServer().getPlayerList().getPlayers())) {
+diff --git a/src/main/java/org/spigotmc/SpigotConfig.java b/src/main/java/org/spigotmc/SpigotConfig.java
+index 8bc392bad6f0f4003c698f3d6fd3d093f6a03cd8..a4b9a0318493c8799ab09c312223c2e50cca22de 100644
+--- a/src/main/java/org/spigotmc/SpigotConfig.java
++++ b/src/main/java/org/spigotmc/SpigotConfig.java
+@@ -177,7 +177,7 @@ public class SpigotConfig {
+         SpigotConfig.restartOnCrash = SpigotConfig.getBoolean("settings.restart-on-crash", SpigotConfig.restartOnCrash);
+         SpigotConfig.restartScript = SpigotConfig.getString("settings.restart-script", SpigotConfig.restartScript);
+         SpigotConfig.restartMessage = SpigotConfig.transform(SpigotConfig.getString("messages.restart", "Server is restarting"));
+-        //SpigotConfig.commands.put("restart", new RestartCommand("restart")); // Folia - region threading
++        SpigotConfig.commands.put("restart", new RestartCommand("restart")); // Foliage - see RestartCommand
+     }
+ 
+     public static boolean bungee;

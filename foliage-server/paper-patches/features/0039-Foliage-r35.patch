@@ -1,0 +1,318 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clre20 <167730039+clre20@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 16:21:36 +0800
+Subject: [PATCH] Foliage r35
+
+
+diff --git a/src/main/java/com/destroystokyo/paper/entity/ai/MobGoalHelper.java b/src/main/java/com/destroystokyo/paper/entity/ai/MobGoalHelper.java
+index 0388d663152458feaddf2fb8cf19b8bf64f3ad74..b7937a6bd1ae5427b8c19c812f0663fa319e1f1d 100644
+--- a/src/main/java/com/destroystokyo/paper/entity/ai/MobGoalHelper.java
++++ b/src/main/java/com/destroystokyo/paper/entity/ai/MobGoalHelper.java
+@@ -22,7 +22,7 @@ import org.bukkit.entity.*;
+ 
+ public class MobGoalHelper {
+ 
+-    private static final Map<Class<? extends Goal>, Class<? extends Mob>> GENERIC_TYPE_CACHE = new HashMap<>();
++    private static final Map<Class<? extends Goal>, Class<? extends Mob>> GENERIC_TYPE_CACHE = new java.util.concurrent.ConcurrentHashMap<>(); // Foliage - used from every region
+     public static final Map<Class<? extends net.minecraft.world.entity.Mob>, Class<? extends Mob>> BUKKIT_BRIDGE = Util.make(new LinkedHashMap<>(), map -> {
+         //<editor-fold defaultstate="collapsed" desc="bukkitMap Entities">
+         // Start generate - MobGoalHelper#BUKKIT_BRIDGE
+diff --git a/src/main/java/io/github/clre20/foliage/ai/MobAi.java b/src/main/java/io/github/clre20/foliage/ai/MobAi.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..f7422e3b627a9af6ac93df298c6da4db75e658e3
+--- /dev/null
++++ b/src/main/java/io/github/clre20/foliage/ai/MobAi.java
+@@ -0,0 +1,209 @@
++package io.github.clre20.foliage.ai;
++
++import io.papermc.paper.configuration.WorldConfiguration;
++import java.util.ArrayList;
++import java.util.Comparator;
++import java.util.List;
++import java.util.Map;
++import java.util.Set;
++import java.util.concurrent.ConcurrentHashMap;
++import java.util.concurrent.ConcurrentSkipListSet;
++import java.util.concurrent.atomic.LongAdder;
++import net.minecraft.server.level.ServerLevel;
++import net.minecraft.server.level.ServerPlayer;
++import net.minecraft.world.entity.EntityType;
++import net.minecraft.world.entity.Mob;
++import net.minecraft.world.entity.ai.goal.Goal;
++import org.jspecify.annotations.Nullable;
++
++/**
++ * The {@code mob-ai} settings of one entity type in one world, with the values of {@code per-type} already applied, and
++ * how much time AI takes per entity type ({@code /foliage ai}). The defaults behave exactly like Paper.
++ */
++public final class MobAi {
++
++    /** Changes when a world configuration is loaded; mobs then look their settings up again. */
++    private static volatile int version = 1;
++
++    public static void changed() {
++        version++;
++    }
++
++    public final int version0;
++    public final ServerLevel level;
++    public final boolean enabled;
++    public final int decisionInterval;
++    /** -1: the interval of the goal itself. */
++    public final int targetSearchInterval;
++    public final boolean throttle;
++    public final double throttleStart;
++    public final double throttleStep;
++    public final int throttleMax;
++    public final boolean throttleSpareTargets;
++    public final boolean pathfinding;
++    public final float nodeMultiplier;
++    public final int recomputeInterval;
++    public final int failuresBeforeCooldown;
++    public final int failureCooldown;
++    public final int poiSearchInterval;
++    /** Neither decision-interval nor the throttle can skip anything. */
++    public final boolean everyTick;
++    private final Set<String> disabledGoals;
++
++    private MobAi(final ServerLevel level, final EntityType<?> type, final int version) {
++        this.version0 = version;
++        this.level = level;
++        final WorldConfiguration.MobAi config = level.paperConfig().mobAi;
++        final WorldConfiguration.MobAi.PerType own = config.perType.getOrDefault(type, WorldConfiguration.MobAi.PerType.NONE);
++        this.enabled = own.enabled() == null || own.enabled().or(true);
++        this.decisionInterval = Math.max(1, or(own.decisionInterval(), config.decisionInterval));
++        this.targetSearchInterval = or(own.targetSearchInterval(), config.targetSearchInterval.or(-1));
++        this.throttle = own.distanceThrottle() == null ? config.distanceThrottle.enabled : own.distanceThrottle().or(config.distanceThrottle.enabled);
++        this.throttleStart = Math.max(0, config.distanceThrottle.startDistance);
++        this.throttleStep = Math.max(1, config.distanceThrottle.blocksPerStep);
++        this.throttleMax = Math.max(1, config.distanceThrottle.maxInterval);
++        this.throttleSpareTargets = config.distanceThrottle.fullRateWithTarget;
++        this.pathfinding = own.pathfinding() == null ? config.pathfinding.enabled : own.pathfinding().or(config.pathfinding.enabled);
++        this.nodeMultiplier = (float) Math.max(0.0, own.nodeMultiplier() == null ? config.pathfinding.nodeMultiplier : own.nodeMultiplier().or(config.pathfinding.nodeMultiplier));
++        this.recomputeInterval = Math.max(0, or(own.recomputeInterval(), config.pathfinding.recomputeInterval));
++        this.failuresBeforeCooldown = config.pathfinding.failuresBeforeCooldown;
++        this.failureCooldown = config.pathfinding.failureCooldown;
++        this.poiSearchInterval = Math.max(1, config.villagerPoiSearchInterval);
++        this.everyTick = this.decisionInterval == 1 && !this.throttle;
++        final List<String> goals = config.disabledGoals.get(type);
++        this.disabledGoals = goals == null || goals.isEmpty() ? Set.of() : Set.copyOf(goals.stream().map(MobAi::normalize).toList());
++    }
++
++    private static int or(final io.papermc.paper.configuration.type.number.IntOr.@Nullable Default value, final int other) {
++        return value == null ? other : value.or(other);
++    }
++
++    private static String normalize(final String goal) {
++        final String name = goal.trim().toLowerCase(java.util.Locale.ROOT);
++        return name.indexOf(':') < 0 ? "minecraft:" + name : name;
++    }
++
++    /** {@code known} is what this returned for the mob last time. */
++    public static MobAi of(final Mob mob, final @Nullable MobAi known) {
++        final int now = version;
++        if (known != null && known.version0 == now && known.level == mob.level()) {
++            return known;
++        }
++        final ServerLevel level = (ServerLevel) mob.level();
++        return level.foliage$mobAi.compute(mob.getType(), (type, old) -> old != null && old.version0 == now ? old : new MobAi(level, type, now));
++    }
++
++    /** One decision per this many usual ones. */
++    public int interval(final Mob mob) {
++        int interval = this.decisionInterval;
++        if (this.throttle && !(this.throttleSpareTargets && mob.getTarget() != null)) {
++            double nearest = Double.MAX_VALUE;
++            for (final ServerPlayer player : this.level.getLocalPlayers()) {
++                if (!player.isSpectator()) {
++                    nearest = Math.min(nearest, player.distanceToSqr(mob));
++                }
++            }
++            final double beyond = nearest == Double.MAX_VALUE ? Double.MAX_VALUE : Math.sqrt(nearest) - this.throttleStart;
++            if (beyond > 0.0) {
++                interval = Math.max(interval, (int) Math.min(this.throttleMax, 1.0 + Math.ceil(beyond / this.throttleStep)));
++            }
++        }
++        return interval;
++    }
++
++    // ---------------------------------------------------------------- goals
++
++    private static final ClassValue<String> GOAL_NAMES = new ClassValue<>() {
++        @Override
++        @SuppressWarnings("unchecked")
++        protected String computeValue(final Class<?> type) {
++            try {
++                return com.destroystokyo.paper.entity.ai.MobGoalHelper.getKey((Class<? extends Goal>) type).getNamespacedKey().toString();
++            } catch (final RuntimeException unknown) {
++                return type.getName();
++            }
++        }
++    };
++    /** The goals each type had so far, for people looking for a name to put into disabled-goals. */
++    private static final Map<EntityType<?>, Set<String>> SEEN_GOALS = new ConcurrentHashMap<>();
++
++    private static String nameOf(final Goal goal) {
++        return goal instanceof com.destroystokyo.paper.entity.ai.PaperCustomGoal<?> custom
++            ? custom.getKey().getNamespacedKey().toString() : GOAL_NAMES.get(goal.getClass());
++    }
++
++    /** Whether the goal may be added; also remembers its name. */
++    public boolean allows(final Mob mob, final Goal goal) {
++        final String name = nameOf(goal);
++        final Set<String> seen = SEEN_GOALS.computeIfAbsent(mob.getType(), k -> new ConcurrentSkipListSet<>());
++        if (!seen.contains(name)) {
++            seen.add(name);
++        }
++        return !this.disabledGoals.contains(name);
++    }
++
++    public static Set<String> seenGoals(final EntityType<?> type) {
++        return SEEN_GOALS.getOrDefault(type, Set.of());
++    }
++
++    // ---------------------------------------------------------------- cost
++
++    public static final int SAMPLE_MASK = 31;
++
++    private static final class Cost {
++        final LongAdder aiNanos = new LongAdder();
++        final LongAdder aiSamples = new LongAdder();
++        final LongAdder pathNanos = new LongAdder();
++        final LongAdder paths = new LongAdder();
++        final LongAdder found = new LongAdder();
++    }
++
++    private static final Map<EntityType<?>, Cost> COSTS = new ConcurrentHashMap<>();
++    private static volatile long since = System.nanoTime();
++
++    private static Cost cost(final Mob mob) {
++        final Cost cost = COSTS.get(mob.getType());
++        return cost != null ? cost : COSTS.computeIfAbsent(mob.getType(), k -> new Cost());
++    }
++
++    /** One of every {@code SAMPLE_MASK + 1} AI ticks is measured. */
++    public static void ticked(final Mob mob, final long nanos) {
++        final Cost cost = cost(mob);
++        cost.aiNanos.add(nanos);
++        cost.aiSamples.increment();
++    }
++
++    public static void searched(final Mob mob, final long nanos, final boolean found) {
++        final Cost cost = cost(mob);
++        cost.pathNanos.add(nanos);
++        cost.paths.increment();
++        if (found) {
++            cost.found.increment();
++        }
++    }
++
++    /** Milliseconds per second of all AI (paths included), of paths, paths per second, share that reached the target, mobs on average. */
++    public record Line(EntityType<?> type, double aiMillis, double pathMillis, double paths, double found, double mobs) {
++    }
++
++    public static double seconds() {
++        return (System.nanoTime() - since) / 1.0e9;
++    }
++
++    public static List<Line> report(final boolean reset) {
++        final double seconds = Math.max(0.05, seconds());
++        final List<Line> lines = new ArrayList<>();
++        COSTS.forEach((type, cost) -> {
++            final long samples = cost.aiSamples.sum();
++            final long paths = cost.paths.sum();
++            lines.add(new Line(type, cost.aiNanos.sum() * (SAMPLE_MASK + 1.0) / 1.0e6 / seconds, cost.pathNanos.sum() / 1.0e6 / seconds,
++                paths / seconds, paths == 0 ? 0.0 : cost.found.sum() / (double) paths, samples * (SAMPLE_MASK + 1.0) / 20.0 / seconds));
++        });
++        lines.sort(Comparator.comparingDouble((Line line) -> Math.max(line.aiMillis, line.pathMillis)).reversed());
++        if (reset) {
++            COSTS.clear();
++            since = System.nanoTime();
++        }
++        return lines;
++    }
++}
+diff --git a/src/main/java/io/papermc/paper/configuration/WorldConfiguration.java b/src/main/java/io/papermc/paper/configuration/WorldConfiguration.java
+index 4d93dc738d9440ce5ee632bc781d60bf5cfba8f6..98081e06a7d803813664ff122be114650519b506 100644
+--- a/src/main/java/io/papermc/paper/configuration/WorldConfiguration.java
++++ b/src/main/java/io/papermc/paper/configuration/WorldConfiguration.java
+@@ -63,6 +63,7 @@ import net.minecraft.world.level.block.Blocks;
+ import net.minecraft.world.level.levelgen.feature.Feature;
+ import org.slf4j.Logger;
+ import org.spigotmc.SpigotWorldConfig;
++import org.jspecify.annotations.Nullable;
+ import org.spongepowered.configurate.objectmapping.ConfigSerializable;
+ import org.spongepowered.configurate.objectmapping.meta.Comment;
+ import org.spongepowered.configurate.objectmapping.meta.PostProcess;
+@@ -550,6 +551,71 @@ public class WorldConfiguration extends ConfigurationPart {
+         public int maximum = 600;
+     }
+ 
++    // Foliage start - control over mob AI; the defaults behave like Paper
++    public MobAi mobAi;
++
++    public class MobAi extends ConfigurationPart {
++        @Comment("How often mobs decide what to do next (start and stop goals and behaviors). 1 = as often as vanilla, 2 = half as often, 3 = a third... Moving, looking and what they already do are not slowed down.")
++        @Constraints.Min(1)
++        public int decisionInterval = 1;
++        @Comment("Average ticks between two searches of a hostile mob for something to attack. 'default' keeps the interval of each mob (mostly 10).")
++        public IntOr.Default targetSearchInterval = IntOr.Default.USE_DEFAULT;
++        @Comment("Ticks between two searches of a villager for a bed, a job site or a meeting point (vanilla: 20, plus up to 20 at random).")
++        @Constraints.Min(1)
++        public int villagerPoiSearchInterval = 20;
++
++        public DistanceThrottle distanceThrottle;
++
++        public class DistanceThrottle extends ConfigurationPart {
++            @Comment("Mobs far from every player decide less often.")
++            public boolean enabled = false;
++            @Comment("Up to this distance (blocks) mobs decide as often as usual.")
++            public int startDistance = 32;
++            @Comment("Beyond it, each further step of this many blocks adds 1 to the interval.")
++            @Constraints.Min(1)
++            public int blocksPerStep = 16;
++            @Comment("The interval never gets longer than this.")
++            @Constraints.Min(1)
++            public int maxInterval = 8;
++            @Comment("Mobs that have a target are not slowed down.")
++            public boolean fullRateWithTarget = true;
++        }
++
++        public Pathfinding pathfinding;
++
++        public class Pathfinding extends ConfigurationPart {
++            @Comment("Without pathfinding mobs do not walk anywhere on their own.")
++            public boolean enabled = true;
++            @Comment("How many positions one search may look at, relative to vanilla. Lower is cheaper, but mobs give up on complicated ways sooner.")
++            public double nodeMultiplier = 1.0;
++            @Comment("Ticks before a path may be computed again because its target moved or blocks changed.")
++            public int recomputeInterval = 20;
++            @Comment("After more than this many failed searches in a row for a way to its target a mob waits failure-cooldown ticks.")
++            public int failuresBeforeCooldown = 10;
++            public int failureCooldown = 40;
++        }
++
++        @Comment("Settings for single entity types; what is not given here is taken from above. Example: zombie: {enabled: true, decision-interval: 2, target-search-interval: 20, distance-throttle: false, pathfinding: true, node-multiplier: 0.5, recompute-interval: 40}. enabled: false leaves mobs that only float and jump, like nerfed spawner mobs.")
++        public Map<EntityType<?>, PerType> perType = new IdentityHashMap<>();
++        @Comment("Goals mobs of a type do not get. /foliage ai <type> lists the names. Example: zombie: [remove_block, random_stroll]. Applies to mobs loaded afterwards.")
++        public Map<EntityType<?>, List<String>> disabledGoals = new IdentityHashMap<>();
++
++        @ConfigSerializable
++        public record PerType(
++            @Nullable BooleanOrDefault enabled, IntOr.@Nullable Default decisionInterval, IntOr.@Nullable Default targetSearchInterval,
++            @Nullable BooleanOrDefault distanceThrottle, @Nullable BooleanOrDefault pathfinding, DoubleOr.@Nullable Default nodeMultiplier,
++            IntOr.@Nullable Default recomputeInterval
++        ) {
++            public static final PerType NONE = new PerType(null, null, null, null, null, null, null);
++        }
++
++        @PostProcess
++        private void foliage$changed() {
++            io.github.clre20.foliage.ai.MobAi.changed();
++        }
++    }
++    // Foliage end
++
+     public TickRates tickRates;
+ 
+     public class TickRates extends ConfigurationPart {
