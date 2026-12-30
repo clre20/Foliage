@@ -1,0 +1,5 @@
+name: LockD
+version: 1
+main: d.LockD
+api-version: "1.21"
+depend: [LockA, LockB, LockC]

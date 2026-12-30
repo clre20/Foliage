@@ -2,17 +2,33 @@
 
 以 [Paper](https://github.com/PaperMC/Paper) 為基礎的 Minecraft 伺服器核心，目標是在**不修改任何 Paper 插件**的前提下，把主執行緒的工作分散到多核心。
 
-> 目前與 Paper 26.3 build 278 行為相同，只加上品牌與更新檢查，作為之後多核心修改的基底。
+> 基底是 Paper 26.3 build 278。所有 Paper 插件、設定檔與世界直接沿用，換上 jar 就能開服。
 
-## 規劃
-| 階段 | 內容 |
+## 特點
+| 功能 | 說明 |
 |---|---|
-| 1 | 錄製伺服器實際資料（玩家位置、各區塊負載），用 [時空光錐模擬器](tools/spacetime-sim) 估算可切分的時空數 |
-| 2 | 世界與區域平行 tick，加上 Paper 插件相容層（插件全域鎖、跨區操作排程） |
-| 3 | 依實體最大速度動態決定區域範圍（時空光錐） |
+| 平行區域 | 玩家分散在不同地方時，各區域同時在多條執行緒上運算；一處很卡不會拖慢其他地方 |
+| 插件相容 | 插件不用支援 Folia：每個插件有自己的鎖，跨區操作自動處理，行為和 Paper 一致 |
+| 光錐區域 | 依區域內最快的東西決定兩區要不要合併，玩家靠得更近也能分開運算 |
+| CPU 分配 | 有 CPU 額度的容器會替遊戲運算留下額度，減少整個伺服器被暫停 |
+| 生物 AI | 尋路最佳化、可調整的 AI 頻率，村民大廳可用多核心尋路 |
+| 狀態指令 | `/foliage` 直接看區域數、體感 TPS、卡頓玩家比例 |
 
-## 普通方式（序列模式）
-`main` 分支預設開啟。所有區域與全域只用一條 tick 執行緒依序執行，插件呼叫到其他區域的實體、方塊、區塊、物品欄或世界座標時，會暫時切換到該區域執行，效果與 Paper 相同：
+## 平行區域（階段 C，預設開啟）
+設定在 `config/paper-global.yml`（改完要重開服）：
+```yaml
+threaded-regions:
+  parallel:
+    enabled: true            # 各區域同時運算；false 則所有區域在一條執行緒上依序執行，等同 Paper
+    threads: -1              # 區域執行緒數：-1 自動（依可用 CPU，4 核用 4 條）
+    bridge-wait-millis: 1000
+```
+- 同一個插件的程式不會同時跑兩份；需要整個伺服器的操作（例如 `/kill @e`）會先讓其他區域停下來，和 Paper 的先後順序一致。
+- 效果要看玩家有多分散：全部擠在同一個區域時，和 Paper 差不多。
+- `/foliage plugins` 顯示每個插件的分類與等待時間。
+
+## 插件相容
+插件呼叫到其他區域的實體、方塊、區塊、物品欄或世界座標時，會切換到該區域執行，效果與 Paper 相同：
 - 所有 Paper 插件都能載入（不需要標示 folia-supported）。
 - BukkitScheduler 同步排程、同步傳送、計分板、建立與卸載世界都可以使用。
 - 這些包裝由 Foliage 在載入插件時改寫插件的位元組碼完成，插件本身不用修改。
@@ -22,14 +38,14 @@
 - Folia 關掉的原版與 Paper 功能都已恢復：指令方塊、定位條、片尾、`/reload`、`/restart`、`/mspt`、`/save-all`、`/tick`、`/waypoint`、`/datapack`、對話 API、終界珍珠跟著玩家存取，以及傳送、傳送門、換世界、重生事件；原版指令會立即執行並回傳正確結果。
 - 仍然沒有的：`/debug`、`/perf`（請改用 `/spark`）、`/test`（遊戲測試）、新世界的獎勵箱。
 
-測試用 `-Dfoliage.serial-mode=false` 可以關閉（之後只有標示 folia-supported 的插件能載入）。相容層的回歸測試插件在 [tools/compat-test](tools/compat-test)。
+測試用 `-Dfoliage.serial-mode=false` 可以關閉相容層（之後只有標示 folia-supported 的插件能載入）。相容層的回歸測試插件在 [tools/compat-test](tools/compat-test)。
 
-## 光錐區域（階段 B，預設關閉）
-在 `config/paper-global.yml` 打開（改完要重開服）：
+## 光錐區域（階段 B，預設開啟）
+設定在 `config/paper-global.yml`（改完要重開服）：
 ```yaml
 threaded-regions:
   light-cone:
-    enabled: true            # 啟用光錐區域
+    enabled: true            # false 則用 Folia 固定大小的區域
     gap-chunks: 2            # 每個區域在已載入範圍外保留幾個空區塊，兩區的留白會碰到就合併（Folia 固定為 8）
     section-exponent: 2      # 區段大小上限：2 = 4×4 區塊；gap-chunks 較小時會自動用更小的區段
     lookahead-ticks: 10      # 最快的實體往前推算幾 tick
@@ -75,7 +91,7 @@ threaded-regions:
 生物找床、找工作站、近戰追人的冷卻時間算的是自己活了幾 tick。原版 Paper 卡頓時世界時間會跟著變慢；Foliage 的世界時間不會，所以用世界時間算的話，超過負荷的區域裡每隻生物每 tick 都會重新尋路，越算越卡。
 
 ## 下載與安裝
-1. 到 [Releases](https://github.com/clre20/Foliage/releases) 下載 `Foliage-<Minecraft 版本>-<build>.jar`，例如 `Foliage-26.3-12.jar`。
+1. 到 [Releases](https://github.com/clre20/Foliage/releases) 下載 `Foliage-<Minecraft 版本>-<build>.jar`，例如 `Foliage-26.3-<build>.jar`。
 2. 取代原本的 Paper jar，啟動參數不變（需要 Java 25）。
 3. 所有 Paper 插件、設定檔與世界直接沿用。
 
@@ -109,7 +125,7 @@ threaded-regions:
 第一次開服會產生 `config/foliage-launcher.yml`。把 `enabled` 改成 `true` 後，核心會先用很小的 Java 啟動，再依設定開啟真正的伺服器，不必在面板寫一長串參數。面板的啟動指令請用：
 
 ```
-java -Xmx32m -jar Foliage-26.3-12.jar
+java -Xmx32m -jar Foliage-26.3-<build>.jar
 ```
 
 | 設定 | 預設 | 說明 |
